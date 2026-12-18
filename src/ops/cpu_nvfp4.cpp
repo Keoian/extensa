@@ -607,13 +607,14 @@ EXTENSA_FORCEINLINE uint16_t f32_to_f16_scalar_rn(float v) {
         return static_cast<uint16_t>(sign | ((mant + 0x1000u) >> 13));
     }
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+    // Add (not OR) the rounded mantissa: a carry out of the mantissa must bump the exponent.
+    return static_cast<uint16_t>(sign | ((static_cast<uint32_t>(exp) << 10) + ((mant + 0x1000u) >> 13)));
 }
 
 EXTENSA_FORCEINLINE void store_f32_to_f16_slice(const float* EXTENSA_RESTRICT src,
                                                 uint16_t* EXTENSA_RESTRICT dst,
                                                 uint32_t n) {
-#ifdef __F16C__
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
     const __m256 kLo = _mm256_set1_ps(-65504.0f);
     const __m256 kHi = _mm256_set1_ps(65504.0f);
     uint32_t i = 0u;

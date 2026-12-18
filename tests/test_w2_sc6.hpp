@@ -405,6 +405,12 @@ inline bool test_sc6_gpu_parity_and_bench() {
         std::fprintf(stderr, "FAIL: query_device_info: %s\n", err.c_str());
         return false;
     }
+    // SC6 is never enabled below cc 7 (config.cpp), and sm_61 dispatches grouped MoE to the sm61 kernel, which reads
+    // only the legacy layout; the forced-SC6 arms below are not meaningful there.
+    if (dev.cc_major > 0 && dev.cc_major < 7) {
+        std::printf("[w2_sc6] 3. SKIP (GPU < sm_70: SC6 GPU path disabled)\n");
+        return true;
+    }
 
     const uint32_t H = 2048u;
     const uint32_t I = 512u;

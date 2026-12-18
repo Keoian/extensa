@@ -67,6 +67,16 @@ inline float time_ms_events(cudaStream_t st, int warmup, int iters, auto&& fn) {
 inline void test_w2_clustered_lmhead_and_specvocab(cudaStream_t st) {
     using namespace extensa::ops;
     std::string err;
+    {
+        // The engine never enables the clustered lm_head on sm_61 (engine_init.cpp: !blas_.is_sm61()).
+        int dev = 0, major = 0;
+        (void) cudaGetDevice(&dev);
+        (void) cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        if (major > 0 && major < 7) {
+            std::printf("[w2-lmhead] clustered lm_head SKIP (GPU < sm_70: disabled on sm_61)\n");
+            return;
+        }
+    }
 
     // V=65536, H=2048 -> Q6Matrix ~100 MiB, index ~2.3 MiB, total < 130 MiB VRAM!
     constexpr uint32_t V = 65536u;

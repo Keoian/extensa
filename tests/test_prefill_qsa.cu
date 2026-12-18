@@ -22,6 +22,16 @@ static uint8_t pack_i4_pair_host(int q0, int q1) {
 // -----------------------------------------------------------------------------------------------
 static void test_w1_qmma_sf(cudaStream_t stream) {
     std::string err;
+    {
+        // INT4 FP8-TC QSA prefill kernels assert compute capability 7.0+ (see test_prefill_qsa.hpp, same skip).
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major < 7) {
+            std::printf("[SKIP] w1_qmma_sf on sm_%d%d (INT4 FP8-TC QSA prefill kernels need compute capability 7.0+)\n",
+                        prop.major, prop.minor);
+            return;
+        }
+    }
     constexpr uint32_t kHq = 16u;
     constexpr uint32_t kHkv = 2u;
     constexpr uint32_t kD = 256u;
