@@ -1,9 +1,9 @@
 # extensa on Windows with a Pascal GPU (GTX 1070 / 1080 / 1080 Ti)
 
-This branch (`local-1070`) runs extensa v0.7.3 with Qwen4-35B-A3B NVFP4 and the DFlash2 drafter on a
-GTX 1070 8 GB (sm_61, no tensor cores), an i5-12400 and 32 GB of RAM under Windows 11. Every change
-below was measured on that machine. The 1080 Ti (also sm_61) uses the same binary but has not been
-tested yet.
+This branch (`local-1070`) runs extensa v0.7.3 with Qwen4-35B-A3B NVFP4 and the DFlash2 drafter on Windows
+with a Pascal GPU. Every change below was measured on a reference system: GTX 1070 8 GB (sm_61, no tensor
+cores), Core i5-12400 and 32 GB of RAM under Windows 11. The GTX 1080 and 1080 Ti (also sm_61) use the same
+binary but have not been tested yet. Performance tables for all three cards are in the top-level README.
 
 ## Quick start for a new machine
 
@@ -39,7 +39,7 @@ tested yet.
 In the "x64 Native Tools Command Prompt for VS 2022":
 
 ```
-git clone -b local-1070 https://github.com/Keoian/extensa.git
+git clone -b local-1070 <URL of this repository> extensa
 cd extensa
 python configure.py --models=qwen4_moe --cuda-arch=61 --cuda-path "%CUDA_PATH%" --static --pcre2-dir C:\vcpkg\installed\x64-windows-static
 ninja
@@ -157,7 +157,9 @@ build\extensa.exe serve <models>\qwen4-35b-a3b-nvfp4 --dflash <models>\qwen4-35b
 
 - Quality on sm_61: extensa's own KLD gate (dump-logits against `EXTENSA_DENSE_BF16=1`) measures KL 0.099
   against a 0.025 limit (top-1 agreement 92%). About 0.095 of it comes from the 6.25-bit dense weight
-  format; a per-tensor-class bisect is in progress.
+  format. The gate saturates: adding just 0.1% random noise to the BF16 dense weights already scores 0.038,
+  and an 8-bit dense format scores 0.053, so the gate cannot rank dense formats on this model. The 6.25-bit
+  format is kept; only a task benchmark could justify the 2 GB (40% of expert slots) that BF16 dense would cost.
 - Output is not bit-reproducible run to run, mainly because the GPU down-projection sums with atomicAdd.
 - int4 KV is lossy. The auto-pick uses it only when the `--ctx` you ask for does not fit at int8, and it
   prints a warning when it does. Pass `--kv-mode int8` to keep int8 at any context.

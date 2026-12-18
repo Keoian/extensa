@@ -5,6 +5,161 @@
 [![Stack](https://img.shields.io/badge/C%2B%2B20%20%2B%20CUDA-Zero%20Python%20Runtime-f7a41d)](configure.py)
 [![Model](https://img.shields.io/badge/Model-Qwen4--35B--A3B%20NVFP4%20%2B%20DFlash2-8b5cf6)](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
 
+## This fork: Windows + GeForce GTX 10-series (Pascal), branch `local-1070`
+
+This branch runs extensa with Qwen4-35B-A3B NVFP4 and the DFlash2 drafter on Windows with a Pascal GPU. It was
+built and measured on a reference system with a **GTX 1070 8 GB, Intel Core i5-12400, 32 GB RAM and Windows 11**. The GTX 1080 and 1080 Ti use
+the same binary (all three are `sm_61`) but have not been tested; their numbers below are inferred from specs. No
+flags are needed: the engine picks the context size and KV cache format for the card it finds. Details, the change
+list and known issues are in [`docs/WINDOWS_PASCAL.md`](docs/WINDOWS_PASCAL.md). The rest of this README (after
+this section) is upstream's and describes an RTX 5060 laptop.
+
+### Build and run on Windows
+
+**You need:** Windows 10/11 64-bit; a GTX 1070, 1080 or 1080 Ti (compute capability 6.1, 8 GB+); NVIDIA driver
+576.57 or newer (528.33 is the hard floor); 32 GB RAM (16.9 GiB of experts stay pinned in RAM); a CPU with AVX2
+(Intel 4th gen+, any AMD Ryzen; 6 cores recommended, for example a Core i5-12400 or Ryzen 5 5500); about 50 GB free on an SSD (part of the model is read from disk for every token).
+
+**Install once:**
+1. Visual Studio 2022 (Community or Build Tools) with "Desktop development with C++". Not VS 2026 (version 18): its
+   compiler crashes CUDA's `cudafe++`.
+2. CUDA Toolkit 12.9 Update 1 (12.9.1).
+3. Python 3 (tick "Add python.exe to PATH"), then `pip install -U huggingface_hub ninja`.
+4. Git.
+5. vcpkg with PCRE2:
+   ```
+   git clone https://github.com/microsoft/vcpkg C:\vcpkg
+   C:\vcpkg\bootstrap-vcpkg.bat
+   C:\vcpkg\vcpkg install pcre2:x64-windows-static
+   ```
+
+**Build** (in the "x64 Native Tools Command Prompt for VS 2022"):
+```
+git clone -b local-1070 <URL of this repository> extensa
+cd extensa
+python configure.py --models=qwen4_moe --cuda-arch=61 --cuda-path "%CUDA_PATH%" --static --pcre2-dir C:\vcpkg\installed\x64-windows-static
+ninja
+```
+
+**Download the model** (from the `extensa` folder; 43.7 GiB + 0.74 GiB, rerun to resume):
+```
+hf download RadixArk/Qwen4-35B-A3B-NVFP4   --local-dir models\qwen4-35b-a3b-nvfp4
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models\qwen4-35b-a3b-dflash2
+```
+
+**Start:** run or double-click `tools\windows-chat\start-chat-auto.cmd`. A preflight checks RAM, AVX2, GPU,
+driver, CUDA DLLs, model files, disk and Python, and stops with an explanation if something is missing. The engine
+then loads (about a minute) on `127.0.0.1:8087` (OpenAI-compatible: `/v1/chat/completions`) and a chat page opens
+from `127.0.0.1:8088`. Close the launcher window to stop both.
+
+To run the engine by hand:
+```
+build\extensa.exe serve models\qwen4-35b-a3b-nvfp4 --dflash models\qwen4-35b-a3b-dflash2 --host 127.0.0.1 --port 8087
+```
+Without `--ctx` it picks the largest context whose int8 KV cache fits in VRAM and
+prints it; `--ctx N` and `--kv-mode int8|int4` override. int4 KV is lossy and is only picked automatically (with a
+warning) when an explicit `--ctx` does not fit at int8.
+
+**PC without the build tools:** `tools\windows-chat\make-package.cmd` (run in the VS 2022 x64 prompt after
+`ninja`) makes `build\package\extensa-windows.zip` (about 560 MB) with the exe, the three CUDA DLLs it needs and
+the launcher. The target PC then needs only the NVIDIA driver, Python 3 and the model.
+
+### Performance
+
+Default start with no flags: int8 KV cache, DFlash2 drafter on, one user through the chat server. **Read** =
+prompt processing (prefill), **write** = generation (decode), in tokens per second. Time to first token is
+roughly prompt length / read speed. "Experts on GPU / on CPU": the model has 10,240 experts (40 layers x 256);
+those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (see the notes below the tables).
+
+#### GTX 1070 8 GB: measured (reference system: Core i5-12400, 32 GB RAM)
+
+| Prompt | Read (tok/s) | Time to first token | Write (tok/s) | Experts on GPU / on CPU | Basis |
+|---|---|---|---|---|---|
+| 1920x1080 image + short question (~2K tokens) | - | **~20 s** (12 s image encoding) | 45.3 | 2,994 (29%) / 71% | measured |
+| 1.5K | 362 | ~4 s | 44.6 | 2,994 (29%) / 71% | measured |
+| 5.5K | 423 | ~13 s | 41.6 | 2,966 (29%) / 71% | measured |
+| 16K | 429 | ~38 s | 40.4 | 2,896 (28%) / 72% | measured |
+| 64K | ~400 | ~2.7 min | ~37 | 2,560 (25%) / 75% | estimate: an older build measured 323-334 / 36, plus measured gains since |
+| 128K | 356 | ~6 min | 33.1 | 2,126 (21%) / 79% | measured |
+| 250K | 269 | ~15.5 min | 31-37 | 1,293 (13%) / 87% | two single runs (36.6 and 31.5), before a 5% read-speed gain |
+| **263K (max, picked automatically)** | ~275 | ~16 min | ~30-35 | 1,209 (12%) / 88% | estimate |
+
+#### GTX 1080 8 GB: inferred from specs, not measured (assumes a 6-core AVX2 CPU and 32 GB RAM)
+
+| Prompt | Read (tok/s) | Time to first token | Write (tok/s) | Experts on GPU / on CPU |
+|---|---|---|---|---|
+| 1920x1080 image + short question (~2K tokens) | - | **~15-16 s** (9-10 s image encoding) | 50-54 | ~2,994 (29%) / 71% |
+| 1.5K | 450-490 | ~3.3 s | 49-54 | ~2,994 (29%) / 71% |
+| 5.5K | 530-570 | ~10 s | 46-50 | ~2,966 (29%) / 71% |
+| 16K | 535-580 | ~29 s | 44-48 | ~2,896 (28%) / 72% |
+| 64K | 500-540 | ~2.1 min | 41-44 | ~2,560 (25%) / 75% |
+| 128K | 445-480 | ~4.6 min | 36-40 | ~2,126 (21%) / 79% |
+| 250K | 350-380 | ~11.5 min | 34-42 | ~1,293 (13%) / 87% |
+| **~263K (max, est.)** | 345-370 | ~12.3 min | 33-41 | ~1,209 (12%) / 88% |
+
+#### GTX 1080 Ti 11 GB: inferred from specs, not measured (assumes a 6-core AVX2 CPU and 32 GB RAM)
+
+| Prompt | Read (tok/s) | Time to first token | Write (tok/s) | Experts on GPU / on CPU |
+|---|---|---|---|---|
+| 1920x1080 image + short question (~2K tokens) | - | **~12-14 s** (7-8 s image encoding) | 58-68 | ~4,814 (47%) / 53% |
+| 1.5K | 540-620 | ~3 s | 58-67 | ~4,814 (47%) / 53% |
+| 5.5K | 630-720 | ~8 s | 54-62 | ~4,786 (47%) / 53% |
+| 16K | 640-730 | ~24 s | 53-61 | ~4,716 (46%) / 54% |
+| 64K | 600-680 | ~1.7 min | 48-56 | ~4,380 (43%) / 57% |
+| 128K | 530-600 | ~3.7 min | 43-50 | ~3,946 (39%) / 61% |
+| 250K | 400-460 | ~9.5 min | 40-50 | ~3,113 (30%) / 70% |
+| 384K | 340-390 | ~18 min | 36-45 | ~2,140 (21%) / 79% |
+| **~420K (max, est.)** | 330-375 | ~20 min | 35-44 | ~1,937 (19%) / 81% |
+
+**How the other two cards were inferred** (all three are PCIe 3.0 x16):
+
+| | GTX 1070 | GTX 1080 | GTX 1080 Ti |
+|---|---|---|---|
+| FP32 compute (int8 dp4a is 4x) | 6.5 TFLOPS | 8.9 TFLOPS (1.37x) | 11.3 TFLOPS (1.75x) |
+| Memory bandwidth | 256 GB/s | 320 GB/s (1.25x) | 484 GB/s (1.89x) |
+| VRAM / expert slots | 8 GB / 3,008 (measured) | 8 GB / ~3,008 | 11 GB / ~4,830 |
+| Max context (int8 KV in VRAM) | 263K (measured) | ~263K | ~420K |
+| Read and image-encoding factor | 1x | 1.25-1.35x | 1.5-1.7x |
+| Write factor | 1x | 1.1-1.2x | 1.3-1.5x |
+
+- Read and image encoding are compute-bound on the 1070 (GPU 90-100% busy), so they scale with compute, minus
+  fixed costs such as the disk reads of the embedding table.
+- About 17% of each write step is CPU and driver overhead that does not get faster with the GPU; the rest is
+  memory-bandwidth-bound GPU work.
+- The engine prints the real slot count and context at startup. Expect less if the card also drives large or
+  multiple monitors. Factory clocks vary by card model (about +/-10%). Rows above 263K are the least certain.
+
+**CPU.** The CPU runs the experts that are not in VRAM and part of prompt processing, so it affects write speed
+more than read speed. Any AVX2 CPU works; 6 cores and dual-channel RAM are a good baseline. Reference examples:
+
+| CPU | Cores / threads | Role in these tables |
+|---|---|---|
+| Intel Core i5-12400 | 6 / 12, AVX2 + AVX-VNNI | measured system (GTX 1070) |
+| AMD Ryzen 5 5500 (Zen 3) | 6 / 12, AVX2 | assumed for the GTX 1080 Ti estimate (slightly slower per core, so its write factor is set a little lower) |
+
+The Windows build uses the plain AVX2 expert path on every CPU (AVX-VNNI is not used), so both run the same
+binary. A CPU with fewer or slower cores mainly lowers write speed at long context, where more experts run on the
+CPU.
+
+**Experts on GPU vs CPU.** The VRAM expert cache starts at 3,008 slots on an 8 GB card (~4,830 on the 1080 Ti).
+Context evicts experts from the GPU: every 1,024 tokens of int8 KV cache takes 7 expert slots, up to 60% of the
+slots, which is what sets the max context. Experts that are not on the GPU run on the CPU from RAM. The
+percentages count experts, not work: the engine keeps the most-used experts on the GPU and swaps hot ones back in,
+so the GPU does a larger share of the expert work than its share of experts. The 1080 Ti keeps more experts on
+the GPU at 250K than an 8 GB card has with an empty context, so it may hold its write speed better at long
+context than its table assumes.
+
+**Images are reduced to 1080p.** Any image larger than 1920x1080 (2,073,600 pixels) is scaled down to that size,
+keeping its aspect ratio; a 4K screenshot becomes 1920x1080. On the 8 GB 1070 a 4K image ran out of VRAM, and the
+cap keeps image time near 20 s. Small text survives: a 1080p screenshot of a system monitor was read correctly.
+Set `EXTENSA_IMAGE_MAX_PIXELS=<pixels>` before starting to change the cap (`0` = only the model's own limit). An
+image deep into a long conversation is not measured; image encoding borrows expert slots for its workspace.
+
+**Run to run:** write speed varies about +/-15% between identical runs (how many drafted tokens are accepted), and
+output is not bit-reproducible. Predictable text such as code usually writes faster (not measured here).
+
+---
+
 ### Run a 35B frontier model (36 GB of weights) at 161 tok/s average interactive chat (202–220 tok/s coding) and 5,200–5,659 tok/s cold prefill on an 8 GB laptop GPU, with up to 1M native context.
 
 [`Qwen4-35B-A3B`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) is over **4× larger** than the 8 GB of VRAM on a laptop RTX 5060: 16.9 GiB of MoE experts (even in NVFP4) plus a 19.1 GiB embedding table. Most inference engines either refuse to load it or crawl at around 10 tok/s while waiting on the CPU.
