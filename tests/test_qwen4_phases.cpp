@@ -6140,6 +6140,9 @@ void test_prefill_phase7a_fp8_dense_gemm() {
         auto* d_w_bf16 = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(M) * K * 2ull, 256));
         auto* d_y_ref = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * M * 4ull, 256));
         EXTENSA_ASSERT_MSG(blas.gemm_mxfp8_batch(w_mx, d_x_f32, d_y_ref, N, d_w_bf16, d_x_bf16, stream, err), err.c_str());
+        // The FP8 path below reads x as BF16. Convert it here: gemm_mxfp8_batch fills d_x_bf16 only as a side effect of
+        // its BF16-GEMM path; on sm_61 it uses an F32 SGEMM and leaves d_x_bf16 untouched (uninitialized input).
+        EXTENSA_ASSERT_MSG(blas.convert_f32_to_bf16(d_x_f32, d_x_bf16, N * K, stream, err), err.c_str());
 
         auto* d_w_fp8 = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(M) * K, 256));
         auto* d_w_sc = static_cast<float*>(arena.alloc(static_cast<size_t>(M) * 4ull, 256));

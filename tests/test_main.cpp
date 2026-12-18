@@ -22,6 +22,7 @@ int main(int argc, char** argv) {
     test_p1_iouring_timeout_and_pread_fallback();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_p1_ple_cache_layout();
+    test_qwen4_vram_kv_auto_fit();
     test_track_bc_stoch_tree_tvd_cpu();
 #endif
     test_stop_sequence_filter_and_host_mem();

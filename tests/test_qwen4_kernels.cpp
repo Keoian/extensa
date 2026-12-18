@@ -3534,8 +3534,14 @@ static void test_phase14a_dense_nvfp4_kernels() {
     }
 
     // 3. QSA NVFP4 (Q6Matrix with nvfp4_gscales: gemv_q6, gemv_q6_batch B=1..9, dequant_q6_to_fp8 + kQ6Fp8Alpha)
+    //    sm_61: resolve_dense_nvfp4_policy() never enables QSA NVFP4 below compute capability 7.0, so this layout and its
+    //    FP8-TC prefill contract are skipped there. gemv_q6_batch on it reaches gemv_nvfp4_batch -> the sm_61 dp4a kernel
+    //    that the DFlash2 drafter does use on sm_61; that kernel quantizes x to int8 per 32 columns (amax / 127), which
+    //    alone costs about 4.6e-3 relative L2 on this input, above the 3e-3 bound meant for f32/f16 activations. On
+    //    sm_61 its B > 1 results are checked against a reference with the same int8 activation quantization instead.
     {
         arena.reset();
+        const bool sm61 = blas.is_sm61();
         constexpr uint32_t R = 640u, C = 2048u, MAX_B = 9u;
         std::vector<float> h_w(R * C), h_x(MAX_B * C);
         fill_det(h_w, 1421u, 0.20f);
@@ -3568,7 +3574,32 @@ static void test_phase14a_dense_nvfp4_kernels() {
             }
         }
 
-        double max_rel = 0.0;
+        // sm_61 only: the same reference with x quantized like quantize_mixed_q8_per32_sm61_kernel.
+        std::vector<float> ref_y_q8;
+        if (sm61) {
+            ref_y_q8.assign(MAX_B * R, 0.0f);
+            std::vector<double> xq(C);
+            for (uint32_t b = 0; b < MAX_B; ++b) {
+                for (uint32_t g = 0; g < C / 32u; ++g) {
+                    float am = 0.0f;
+                    for (uint32_t t = 0; t < 32u; ++t) am = std::max(am, std::fabs(h_x[b * C + g * 32u + t]));
+                    const bool nz = am > 1e-30f;
+                    const float inv = nz ? (127.0f / am) : 0.0f;
+                    const double sc = nz ? static_cast<double>(am / 127.0f) : 1.0;
+                    for (uint32_t t = 0; t < 32u; ++t) {
+                        const int q = static_cast<int>(std::nearbyint(h_x[b * C + g * 32u + t] * inv));
+                        xq[g * 32u + t] = static_cast<double>(std::clamp(q, -127, 127)) * sc;
+                    }
+                }
+                for (uint32_t r = 0; r < R; ++r) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < C; ++k) acc += static_cast<double>(wq[r * C + k]) * xq[k];
+                    ref_y_q8[b * R + r] = static_cast<float>(acc);
+                }
+            }
+        }
+
+        double max_rel = 0.0, sm61_rel_q8 = 0.0, sm61_rel_f32 = 0.0;
         for (uint32_t B : {1u, 4u, 8u, 9u}) {
             if (B == 1u) {
                 EXTENSA_ASSERT_MSG(ops::gemv_q6(mq, d_x, d_y, nullptr, err), err.c_str());
@@ -3580,24 +3611,43 @@ static void test_phase14a_dense_nvfp4_kernels() {
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(got.data(), d_y, B * R * sizeof(float), err), err.c_str());
             std::vector<float> rr(ref_y.begin(), ref_y.begin() + B * R);
             const double rel = rel_l2(got, rr);
+            if (sm61 && B > 1u) {
+                std::vector<float> rq(ref_y_q8.begin(), ref_y_q8.begin() + B * R);
+                const double rel_q8 = rel_l2(got, rq);
+                sm61_rel_q8 = std::max(sm61_rel_q8, rel_q8);
+                sm61_rel_f32 = std::max(sm61_rel_f32, rel);
+                if (!(rel_q8 < 1e-3)) {
+                    std::fprintf(stderr, "sm_61 NVFP4 dp4a B=%u: rel_q8=%.6f rel_f32=%.6f\n", B, rel_q8, rel);
+                }
+                EXTENSA_ASSERT_MSG(rel_q8 < 1e-3, "sm_61 NVFP4 dp4a gemv_nvfp4_batch parity (int8-x reference) failed");
+                continue;
+            }
             max_rel = std::max(max_rel, rel);
+            if (!(rel < 3e-3)) std::fprintf(stderr, "QSA NVFP4 gemv B=%u: rel=%.6f\n", B, rel);
             EXTENSA_ASSERT_MSG(rel < 3e-3, "QSA NVFP4 gemv_q6_batch parity failed");
         }
 
-        // Verify Q6-prefill FP8-TC contract: dequant_q6_to_fp8 + gemm_fp8_raw(..., mq.row_scales, ..., kQ6Fp8Alpha)
-        auto* d_wfp8 = static_cast<uint8_t*>(arena.alloc(R * C, 256));
-        auto* d_xfp8 = static_cast<uint8_t*>(arena.alloc(MAX_B * C, 256));
-        auto* d_xsc = static_cast<float*>(arena.alloc(MAX_B * sizeof(float), 256));
-        EXTENSA_ASSERT_MSG(blas.dequant_q6_to_fp8(mq, d_wfp8, nullptr, err), err.c_str());
-        EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_rowwise(d_x, d_xfp8, d_xsc, MAX_B, C, nullptr, err), err.c_str());
-        EXTENSA_ASSERT_MSG(blas.gemm_fp8_raw(d_wfp8, mq.row_scales, d_xfp8, d_xsc, d_y, MAX_B, R, C,
-                                             ops::BlasContext::kQ6Fp8Alpha, nullptr, err), err.c_str());
-        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
-        std::vector<float> got_pf(MAX_B * R);
-        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_pf.data(), d_y, got_pf.size() * sizeof(float), err), err.c_str());
-        const double rel_pf = rel_l2(got_pf, ref_y);
-        EXTENSA_ASSERT_MSG(rel_pf < 0.05, "QSA NVFP4 FP8-TC prefill contract failed");
-        std::printf("[PASS] phase14a_qsa_nvfp4 (B=1..9, gemv_rel=%.5f, fp8_prefill_rel=%.5f)\n", max_rel, rel_pf);
+        if (sm61) {
+            std::printf("[SKIP] phase14a_qsa_nvfp4 on sm_61 (QSA NVFP4 is never enabled below compute capability 7.0); "
+                        "checked instead: B=1 gemv_nvfp4 rel=%.5f, B=4..9 sm_61 dp4a kernel (DFlash2 path, int8 x per 32) "
+                        "rel=%.6f vs int8-x reference, %.5f vs f32-x reference\n",
+                        max_rel, sm61_rel_q8, sm61_rel_f32);
+        } else {
+            // Verify Q6-prefill FP8-TC contract: dequant_q6_to_fp8 + gemm_fp8_raw(..., mq.row_scales, ..., kQ6Fp8Alpha)
+            auto* d_wfp8 = static_cast<uint8_t*>(arena.alloc(R * C, 256));
+            auto* d_xfp8 = static_cast<uint8_t*>(arena.alloc(MAX_B * C, 256));
+            auto* d_xsc = static_cast<float*>(arena.alloc(MAX_B * sizeof(float), 256));
+            EXTENSA_ASSERT_MSG(blas.dequant_q6_to_fp8(mq, d_wfp8, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_rowwise(d_x, d_xfp8, d_xsc, MAX_B, C, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(blas.gemm_fp8_raw(d_wfp8, mq.row_scales, d_xfp8, d_xsc, d_y, MAX_B, R, C,
+                                                 ops::BlasContext::kQ6Fp8Alpha, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+            std::vector<float> got_pf(MAX_B * R);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_pf.data(), d_y, got_pf.size() * sizeof(float), err), err.c_str());
+            const double rel_pf = rel_l2(got_pf, ref_y);
+            EXTENSA_ASSERT_MSG(rel_pf < 0.05, "QSA NVFP4 FP8-TC prefill contract failed");
+            std::printf("[PASS] phase14a_qsa_nvfp4 (B=1..9, gemv_rel=%.5f, fp8_prefill_rel=%.5f)\n", max_rel, rel_pf);
+        }
     }
 
     // 4. HC NVFP4 (hc_read_fused_q6_fp8_batch with NVFP4 down + up + block_inject & cached Fp8Matrix prefill)
@@ -3878,6 +3928,11 @@ void test_v08_b3_b7_vram_cache_parity() {
     }
 
     // 2. B5 file-backed PinnedArena mincore + advise_willneed_if_cold + advise_dontneed test
+    //    Linux only: on Windows PinnedArena::init_file_backed() always fails (--expert-store mmap is not supported there).
+#if defined(_WIN32)
+    std::printf("[SKIP] v08_b5_mmap_mincore_dontneed on Windows (the file-backed expert arena, --expert-store mmap, is "
+                "Linux-only)\n");
+#else
     {
         const fs::path tmp_path =
             fs::temp_directory_path() / ("extensa-b5-mmap-test-" + std::to_string(compat::current_pid()) + ".bin");
@@ -3900,6 +3955,7 @@ void test_v08_b3_b7_vram_cache_parity() {
         fs::remove(tmp_path, ec);
         std::printf("[PASS] v08_b5_mmap_mincore_dontneed\n");
     }
+#endif
 
     VramArena arena;
     EXTENSA_ASSERT_MSG(arena.init(64ull << 20, err), err.c_str());

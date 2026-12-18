@@ -257,6 +257,19 @@ inline void test_fused_radix12_indexer(cudaStream_t stream) {
 inline void test_qsa_merge16_and_4q_bn64(cudaStream_t stream) {
     namespace K = extensa::models::qwen4_moe::kernels;
     std::string err;
+    // The INT4 FP8-TC QSA prefill kernels tested here assert compute capability 7.0+, and the engine calls them only
+    // when the FP8 tensor-core prefill is on (BlasContext::fp8_tc_supported(): 8.9+). test_prefill_phase7c skips its
+    // own checks of these kernels on sm_61 the same way.
+    {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major < 7) {
+            std::printf("[SKIP] qsa_merge16_bitexact + qsa_4q_bn64_prefill on sm_%d%d (INT4 FP8-TC QSA prefill kernels "
+                        "need compute capability 7.0+; the engine uses them only with FP8 tensor cores, 8.9+)\n",
+                        prop.major, prop.minor);
+            return;
+        }
+    }
 
     constexpr uint32_t kHq = 16u;
     constexpr uint32_t kHkv = 2u;

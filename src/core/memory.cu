@@ -563,6 +563,7 @@ bool PinnedArena::init(uint64_t capacity_bytes,
                         pinned_bytes_ = aligned_cap;
                         pinned_ = true;
                         registered_ = true;
+                        slab_mapped_ = gpu_mapped;
                         if (gpu_mapped) {
                             void* dp = nullptr;
                             if (cudaHostGetDevicePointer(&dp, p, 0) == cudaSuccess) {
@@ -748,6 +749,7 @@ bool PinnedArena::finalize_thp_pin(bool gpu_mapped,
             pinned_bytes_ = capacity_;
             pinned_ = true;
             registered_ = true;
+            slab_mapped_ = gpu_mapped;
             if (gpu_mapped) {
                 void* dp = nullptr;
                 if (cudaHostGetDevicePointer(&dp, host_base_, 0) == cudaSuccess) {
@@ -948,9 +950,53 @@ void PinnedArena::release() {
     slab_bytes_ = 0;
     pre_fault_mem_avail_ = 0;
     registered_slabs_.clear();
+    released_slabs_.clear();
+    slab_mapped_ = false;
     pinned_ = false;
     registered_ = false;
     file_backed_ = false;
+}
+
+bool PinnedArena::unpin_last_slab() {
+    if (file_backed_ || host_base_ == nullptr || registered_slabs_.empty()) return false;
+    const RegisteredSlab s = registered_slabs_.back();
+    if (cudaHostUnregister(host_base_ + s.offset) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    registered_slabs_.pop_back();
+    released_slabs_.push_back(s);
+    pinned_bytes_ = s.offset;  // slabs are contiguous from 0, so the pinned range stays a prefix
+    pinned_ = false;
+    if (registered_slabs_.empty()) {
+        registered_ = false;
+        dev_base_ = nullptr;
+    }
+    return true;
+}
+
+uint32_t PinnedArena::repin_released_slabs() {
+    uint32_t n = 0;
+    while (!released_slabs_.empty() && host_base_ != nullptr) {
+        const RegisteredSlab s = released_slabs_.back();
+        const bool single = (registered_slabs_.empty() && released_slabs_.size() >= 1u && s.offset == 0 && s.bytes == capacity_);
+        const unsigned int rflags = (single && slab_mapped_) ? cudaHostRegisterMapped : cudaHostRegisterDefault;
+        if (cudaHostRegister(host_base_ + s.offset, s.bytes, rflags) != cudaSuccess) {
+            (void) cudaGetLastError();
+            break;
+        }
+        registered_slabs_.push_back(s);
+        released_slabs_.pop_back();
+        pinned_bytes_ = s.offset + s.bytes;
+        registered_ = true;
+        if (single && slab_mapped_) {
+            void* dp = nullptr;
+            if (cudaHostGetDevicePointer(&dp, host_base_, 0) == cudaSuccess) dev_base_ = static_cast<uint8_t*>(dp);
+        }
+        ++n;
+    }
+    pinned_ = released_slabs_.empty() && !registered_slabs_.empty() && pinned_bytes_ >= capacity_;
+    return n;
 }
 
 bool cuda_copy_h2d(void* dst_dev, const void* src_host, uint64_t bytes, std::string& err) {
@@ -984,6 +1030,10 @@ bool cuda_copy_d2d_async(void* dst_dev, const void* src_dev, uint64_t bytes, voi
     return check_cuda(cudaMemcpyAsync(dst_dev, src_dev, bytes, cudaMemcpyDeviceToDevice,
                                       static_cast<cudaStream_t>(stream)),
                       "cudaMemcpyAsync(D2D)", err);
+}
+
+bool cuda_malloc_dev(void** out_dev, uint64_t bytes, std::string& err) {
+    return check_cuda(cudaMalloc(out_dev, bytes), "cudaMalloc(scratch)", err);
 }
 
 bool cuda_memset_zero(void* dst_dev, uint64_t bytes, std::string& err) {
@@ -1042,13 +1092,22 @@ bool cuda_stream_sync(void* stream, std::string& err) {
 
 bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err) {
     out_host = nullptr;
-    return check_cuda(cudaHostAlloc(&out_host, bytes, cudaHostAllocDefault), "cudaHostAlloc(small)", err);
+    if (check_cuda(cudaHostAlloc(&out_host, bytes, cudaHostAllocDefault), "cudaHostAlloc(small)", err)) return true;
+    // A refused pinned allocation leaves cudaErrorMemoryAllocation as the last error; callers that fall back
+    // (hybrid CPU prefill) then failed the next kernel launch check ("replicate_embed launch: out of memory"). err keeps the reason.
+    out_host = nullptr;
+    (void) cudaGetLastError();
+    return false;
 }
 
 bool cuda_alloc_pinned_mapped(void*& out_host, void*& out_dev, uint64_t bytes, std::string& err) {
     out_host = nullptr;
     out_dev = nullptr;
-    if (!check_cuda(cudaHostAlloc(&out_host, bytes, cudaHostAllocMapped), "cudaHostAlloc(mapped)", err)) return false;
+    if (!check_cuda(cudaHostAlloc(&out_host, bytes, cudaHostAllocMapped), "cudaHostAlloc(mapped)", err)) {
+        out_host = nullptr;
+        (void) cudaGetLastError();  // clear the refusal: see cuda_alloc_pinned_small.
+        return false;
+    }
     if (!check_cuda(cudaHostGetDevicePointer(&out_dev, out_host, 0), "cudaHostGetDevicePointer", err)) {
         cudaFreeHost(out_host);
         out_host = nullptr;
@@ -1322,10 +1381,17 @@ bool cuda_graph_add_if_node(void* graph,
     cnp.conditional.handle = handle;
     cnp.conditional.type = cudaGraphCondTypeIf;
     cnp.conditional.size = want_else ? 2u : 1u;
+#if CUDART_VERSION >= 13000
     cnp.conditional.ctx = nullptr;
+#endif
 
     cudaGraphNode_t cond_node = nullptr;
-    if (!check_cuda(cudaGraphAddNode(&cond_node, g, &set_node, nullptr, 1, &cnp),
+#if CUDART_VERSION >= 13000
+    const cudaError_t add_cond_rc = cudaGraphAddNode(&cond_node, g, &set_node, nullptr, 1, &cnp);
+#else
+    const cudaError_t add_cond_rc = cudaGraphAddNode(&cond_node, g, &set_node, 1, &cnp);
+#endif
+    if (!check_cuda(add_cond_rc,
                     "cudaGraphAddNode(ConditionalIf)", err)) {
         return false;
     }

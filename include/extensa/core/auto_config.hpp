@@ -9,41 +9,17 @@ namespace extensa {
 
 // Hardware-aware zero-flag startup defaults (Phase 11).
 // Never overrides explicit user CLI flags or environment variables.
+// qwen4_moe --ctx auto / --kv-mode auto are decided in Qwen4Engine::init() once the VRAM expert slot count is known
+// (Qwen4Engine::compute_auto_fit).
 struct AutoConfigPolicy {
-    static constexpr uint64_t kLowVramThresholdBytes = 10ull << 30;       // <= 10 GiB VRAM
-    static constexpr uint32_t kInt4AutoCtxThreshold = 32768u;             // >= 32K ctx
     static constexpr uint64_t kDiskPrefixMinFreeBytes = 16ull << 30;      // >= 16 GiB free disk
     static constexpr uint64_t kDiskPrefixAutoBudgetMib = 2048ull;         // 2 GiB disk budget
-};
-
-struct KvModeSelection {
-    bool q4_kv{false};
-    bool auto_selected{false};
 };
 
 struct DiskPrefixAutoSelection {
     uint64_t disk_budget_mib{0};
     bool auto_selected{false};
 };
-
-// Choose QSA KV quantization mode (`int8` vs `int4`) for qwen4_moe `serve`/`generate`.
-// - Explicit `--kv-mode int8|int4` always wins.
-// - Otherwise, on <= 10 GiB VRAM GPUs with ctx >= 32,768, auto-selects `int4`
-//   (4 expert slots/1K page vs 7 for int8) while keeping default 16K runs on `int8`.
-inline KvModeSelection auto_select_kv_mode(bool kv_mode_explicit,
-                                           bool explicit_q4_kv,
-                                           uint64_t vram_total_bytes,
-                                           uint32_t ctx_tokens) {
-    if (kv_mode_explicit) {
-        return {explicit_q4_kv, false};
-    }
-    if (vram_total_bytes > 0 &&
-        vram_total_bytes <= AutoConfigPolicy::kLowVramThresholdBytes &&
-        ctx_tokens >= AutoConfigPolicy::kInt4AutoCtxThreshold) {
-        return {true, true};
-    }
-    return {false, false};
-}
 
 // Choose persistent NVMe Radix Prefix Cache budget (MiB) for qwen4_moe.
 // - Explicit `--prefix-cache-disk-mib` or `EXTENSA_PREFIX_CACHE_DISK_MIB` (including 0) always wins.

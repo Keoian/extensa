@@ -352,7 +352,7 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines):
         "link = link.exe",
         f"cxxflags = /nologo /std:c++20 /utf-8 {cxx_opt} /EHsc /GR- {crt_flag} /W3 {inc_flags} {def_cxx}",
         f"nvccflags = -std=c++20 {cu_opt} -gencode {gencode} --expt-relaxed-constexpr -allow-unsupported-compiler -Xcompiler {xcompiler} {cu_inc_flags} {def_cu}",
-        f"ldflags = {link_debug}{libpath_flags} cudart.lib cublas.lib cublasLt.lib {pcre2_lib} ws2_32.lib kernel32.lib",
+        f"ldflags = /STACK:67108864 {link_debug}{libpath_flags} cudart.lib cublas.lib cublasLt.lib {pcre2_lib} ws2_32.lib kernel32.lib",
         "",
         "rule cxx",
         "  deps = msvc",
