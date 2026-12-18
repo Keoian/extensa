@@ -16,10 +16,14 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace extensa::server {
@@ -276,7 +280,8 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     uint32_t drafter_num_taps,
                                                     bool hybrid_cpu_enabled = false,
                                                     uint32_t max_batch_cap = PrefillMegaBatchPlan::kHardMaxBatch,
-                                                    bool pf_f32 = false);
+                                                    bool pf_f32 = false,
+                                                    uint64_t expert_slot_bytes = Qwen4A3BShape::kExpertSlotBytes);
 
 struct PrefillMoeSplit {
     uint32_t cpu_experts{0u};
@@ -288,13 +293,213 @@ struct PrefillMoeSplit {
 // Split active missed experts (sorted ascending by token count) between CPU pool and GPU streaming.
 // env_cpu_share < 0 enables balanced auto-tuning (calibrated to pinned vs pageable PCIe and FP4 TC speed);
 // env_cpu_share == 0 disables CPU offload; (0, 1] enforces an explicit fraction of missed experts on CPU.
+// s57_cpu_pace (Stage 57 closed-loop pacing multiplier, default 1.0) scales the CPU budget dynamically
+// using observed t_cpu_ms / t_gpu_ms from previous layers so CPU misses finish in lockstep with GPU waves.
 PrefillMoeSplit plan_prefill_moe_split(const uint32_t* sorted_miss_cnts,
                                        uint32_t n_miss,
                                        uint32_t batch,
                                        uint32_t resident_pairs,
                                        float env_cpu_share,
                                        bool fp4_tc_active = false,
-                                       bool experts_pinned = true);
+                                       bool experts_pinned = true,
+                                       float s57_cpu_pace = 1.0f);
+
+// Wave 2 runtime toggles (all default to ON / 1 for paired A/B/B/A gating).
+bool prefix_logit_cache_enabled();
+bool prefix_no_oversplit_enabled();
+bool prefill_s57_pace_enabled();
+
+// Compact intermediate checkpoint boundaries to prevent cold multi-turn over-splitting:
+// When no_oversplit is true, keeps at most ONE high-value intermediate boundary (preferring the
+// pre-last-message / deepest valid boundary, or sys_prefix_hint) so a cold multi-turn prefill
+// executes in <= 2 contiguous forward_batch() calls instead of streaming 13 GB of experts per turn!
+std::vector<uint32_t> compact_prefill_ckpt_bounds(uint32_t start_off,
+                                                  uint32_t prompt_len,
+                                                  uint32_t sys_prefix_hint,
+                                                  const std::vector<uint32_t>& sorted_unique_bounds,
+                                                  bool no_oversplit = true);
+
+// Stage 57 Prefill CPU-Share Closed-Loop Pacing Controller:
+// Dynamically adjusts the CPU vs GPU expert split multiplier from previous layers' measured
+// (t_cpu_ms, t_gpu_ms) so CPU misses complete ~8% ahead of GPU waves (zero tail stall!).
+struct PrefillS57Pacer {
+    static constexpr float kTargetRatio = 0.92f;
+    static constexpr float kMinScale = 0.20f;
+    static constexpr float kMaxScale = 2.50f;
+
+    float pace_scale{1.0f};
+    double ema_cpu_ms{0.0};
+    double ema_gpu_ms{0.0};
+    uint32_t samples{0u};
+
+    void reset() {
+        pace_scale = 1.0f;
+        ema_cpu_ms = 0.0;
+        ema_gpu_ms = 0.0;
+        samples = 0u;
+    }
+
+    float observe(double cpu_ms, double gpu_ms) {
+        if (!(cpu_ms > 0.005 && gpu_ms > 0.05)) return pace_scale;
+        if (samples == 0u) {
+            ema_cpu_ms = cpu_ms;
+            ema_gpu_ms = gpu_ms;
+        } else {
+            ema_cpu_ms = 0.65 * ema_cpu_ms + 0.35 * cpu_ms;
+            ema_gpu_ms = 0.65 * ema_gpu_ms + 0.35 * gpu_ms;
+        }
+        ++samples;
+        const double ratio = std::clamp(cpu_ms / gpu_ms, 0.15, 4.0);
+        const double gain = (ratio > static_cast<double>(kTargetRatio)) ? 0.55 : 0.30;
+        const double mult = std::pow(static_cast<double>(kTargetRatio) / ratio, gain);
+        pace_scale = std::clamp(static_cast<float>(static_cast<double>(pace_scale) * mult), kMinScale, kMaxScale);
+        return pace_scale;
+    }
+};
+
+// Host-RAM (+ optional NVMe disk sidecar) exact-retry raw FP32 boundary logit cache (0 B VRAM!).
+// Stores 248,320 * 4 B = 993,280 B (~992 KB) bit-exact FP32 logits keyed by exact token sequence,
+// enabling <5 ms TTFT exact-retry / regeneration / multi-sample prefix cache hits with 0.00e+00 diff.
+class PrefixLogitCache {
+public:
+    static constexpr size_t kDefaultMaxEntries = 64u;
+
+    struct Entry {
+        uint64_t token_hash{0u};
+        std::vector<int32_t> tokens;
+        std::vector<float> logits;
+        uint64_t last_used_seq{0u};
+    };
+
+    explicit PrefixLogitCache(size_t max_entries = kDefaultMaxEntries) : max_entries_(max_entries) {}
+
+    void clear();
+    void store(const std::vector<int32_t>& tokens, const float* logits, size_t vocab_size);
+    const std::vector<float>* find_exact(const std::vector<int32_t>& tokens);
+
+    bool save_to_disk(const std::string& dir,
+                      uint64_t fingerprint,
+                      const std::vector<int32_t>& tokens,
+                      const float* logits,
+                      size_t vocab_size,
+                      std::string& err) const;
+    bool load_from_disk(const std::string& dir,
+                        uint64_t fingerprint,
+                        const std::vector<int32_t>& tokens,
+                        size_t expected_vocab,
+                        std::vector<float>& out_logits) const;
+
+    size_t size() const { return entries_.size(); }
+    uint64_t ram_bytes() const;
+    uint64_t hits() const { return hits_; }
+    uint64_t misses() const { return misses_; }
+    const std::vector<Entry>& entries() const { return entries_; }
+
+private:
+    size_t max_entries_{kDefaultMaxEntries};
+    uint64_t lru_seq_{0u};
+    uint64_t hits_{0u};
+    uint64_t misses_{0u};
+    std::vector<Entry> entries_;
+};
+
+// Persistent lightweight background worker for early async PLE NVMe io_uring submission
+// before Layer 0 (zero per-round thread spawn / heap allocation; RAII join on destruction).
+struct AsyncPleWorker {
+    using JobFn = bool (*)(void*, std::string&);
+
+    std::mutex mu;
+    std::condition_variable cv_start;
+    std::condition_variable cv_done;
+    std::thread th;
+    JobFn fn{nullptr};
+    void* ctx{nullptr};
+    uint64_t job_gen{0u};
+    uint64_t done_gen{0u};
+    bool in_flight{false};
+    bool stop{false};
+    bool last_ok{true};
+    std::string last_err;
+
+    AsyncPleWorker() = default;
+    ~AsyncPleWorker() { shutdown(); }
+    AsyncPleWorker(const AsyncPleWorker&) = delete;
+    AsyncPleWorker& operator=(const AsyncPleWorker&) = delete;
+
+    void submit(JobFn f, void* c) {
+        if (!th.joinable()) {
+            stop = false;
+            th = std::thread([this]() { run_loop(); });
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = f;
+            ctx = c;
+            last_ok = true;
+            last_err.clear();
+            in_flight = true;
+            ++job_gen;
+        }
+        cv_start.notify_one();
+    }
+
+    bool wait(std::string& err) {
+        std::unique_lock<std::mutex> lk(mu);
+        if (!in_flight) return true;
+        cv_done.wait(lk, [&]() { return done_gen == job_gen; });
+        in_flight = false;
+        const bool ok = last_ok;
+        if (!ok && err.empty()) err = last_err;
+        return ok;
+    }
+
+    void wait_ignore() {
+        std::unique_lock<std::mutex> lk(mu);
+        if (!in_flight) return;
+        cv_done.wait(lk, [&]() { return done_gen == job_gen; });
+        in_flight = false;
+    }
+
+    void shutdown() {
+        if (!th.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            ++job_gen;
+        }
+        cv_start.notify_one();
+        th.join();
+        in_flight = false;
+    }
+
+private:
+    void run_loop() {
+        uint64_t seen = 0u;
+        for (;;) {
+            JobFn cur_fn = nullptr;
+            void* cur_ctx = nullptr;
+            uint64_t cur_gen = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_start.wait(lk, [&]() { return job_gen != seen; });
+                if (stop) break;
+                seen = job_gen;
+                cur_gen = seen;
+                cur_fn = fn;
+                cur_ctx = ctx;
+            }
+            std::string jerr;
+            const bool ok = (cur_fn != nullptr) ? cur_fn(cur_ctx, jerr) : true;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                last_ok = ok;
+                last_err = std::move(jerr);
+                done_gen = cur_gen;
+            }
+            cv_done.notify_one();
+        }
+    }
+};
 
 class Qwen4Engine {
 public:
@@ -544,6 +749,7 @@ public:
         disk_cache_.fill_stats(st);
         return st;
     }
+    const PrefixLogitCache& prefix_logit_cache() const { return prefix_logit_cache_; }
     const EngineStats& stats() const { return stats_; }
     void reset_stats() { stats_ = {}; }
     void set_profile(bool enabled) { profile_ = enabled; }
@@ -583,10 +789,11 @@ private:
                                     uint8_t* dst_fp8,
                                     std::string& err);
     bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready = false);
-    bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready = false);
+    bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready = false,
+                                   uint16_t* mixed_f16_out = nullptr, bool inject_ready = false);
     bool resolve_and_run_moe(uint32_t layer_idx, std::string& err);
     bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode = false,
-                                   bool pre_moe_graphed = false);
+                                   bool pre_moe_graphed = false, bool mlp_x_f16_ready = false);
     bool forward_chunk(const int32_t* token_ids,
                        uint32_t batch,
                        bool compute_last_logits,
@@ -635,6 +842,7 @@ private:
     int32_t pos_{0};
     int32_t rope_delta_{0};
     bool has_multimodal_history_{false};
+    std::vector<ImageSpanKey> history_image_spans_;
     int32_t prev_tok1_{-1};
     int32_t prev_tok2_{-1};
     std::vector<int32_t> history_tokens_;
@@ -685,12 +893,33 @@ private:
                                  uint32_t min_len_exclusive,
                                  uint32_t& out_restored_tokens,
                                  std::string& err);
+    bool save_multimodal_checkpoint_entry(std::string& err);
+    PrefixCheckpoint* find_longest_multimodal_checkpoint(const std::vector<int32_t>& prompt,
+                                                         const std::vector<ImageSpanKey>& prompt_spans,
+                                                         bool allow_exact = false);
     static constexpr uint32_t kMaxCheckpoints = 64;
+    static constexpr uint32_t kMaxMultimodalCheckpoints = 4;
+    static constexpr uint32_t kMaxVisionEmbCacheEntries = 64;
+    static constexpr uint64_t kMaxVisionEmbCacheBytes = 256ull << 20;  // 256 MiB RAM cap for BF16 vision embeddings
     static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;  // 1.5 GiB unique-RAM cap (laptop-safe)
     static constexpr uint32_t kLazyStreamMinNewTokens = 16384u;
     static constexpr int64_t kLazyStreamMinIntervalSec = 60;
+    struct VisionEmbCacheEntry {
+        ImageGridTHW grid;
+        uint64_t hash_lo{0};
+        uint64_t hash_hi{0};
+        uint32_t token_count{0};
+        std::vector<uint16_t> embeddings_bf16;
+        uint64_t last_used_seq{0};
+    };
     RadixPrefixCache radix_cache_;
+    std::vector<std::unique_ptr<PrefixCheckpoint>> multimodal_checkpoints_;
+    std::vector<VisionEmbCacheEntry> vision_emb_cache_;
+    uint64_t vision_emb_lru_seq_{0};
     DiskPrefixCache disk_cache_;
+    PrefixLogitCache prefix_logit_cache_{kMaxCheckpoints};
+    std::string disk_cache_dir_;
+    uint64_t disk_cache_fingerprint_{0ull};
     bool has_stream_saved_{false};
     uint32_t last_stream_save_tokens_{0u};
     std::chrono::steady_clock::time_point last_stream_save_time_{};
@@ -733,12 +962,14 @@ private:
     float decode_miss_ema_{0.25f};
     uint32_t draft_oov_rej_{0};
     uint32_t draft_oov_rounds_{0};
-    // Track B1: Dual-stratum 7-warp online calibration ({0.55..1.15}) for (p=0, H<1.2 / H>=1.2) and (p>=1, H<1.2 / H>=1.2)
+    // Track B1: Dual-stratum 7-warp online calibration ({0.45..1.05} dual / {0.55..1.15} legacy)
+    // for (p=0, H<1.2 / H>=1.2) and (p>=1, H<1.2 / H>=1.2)
     std::array<std::array<float, kStochBetaGridSize>, 4> stoch_beta_ema_{};
     float stoch_beta_low_{0.75f};
     float stoch_beta_high_{0.85f};
     float stoch_beta_low_p1_{0.75f};
     float stoch_beta_high_p1_{0.85f};
+    AsyncPleWorker ple_worker_;
     std::mt19937_64 rng_{42};
     EngineStats stats_{};
     ops::CpuNvfp4Pool cpu_pool_;
@@ -1102,8 +1333,117 @@ private:
     std::vector<uint8_t> ple_cache_data_;
     std::vector<uint8_t> ple_mega_buf_;
 
+    // Wave 2: Exact Clustered Cauchy-Schwarz lm_head index (~9 MiB VRAM, allocated before expert cache)
+    ops::Q6LmHeadClusterIndex lmhead_cluster_idx_{};
+    VramArena lmhead_cluster_scratch_vram_;
+
     // Reusable host logits buffer (only used when temperature > 0)
     std::vector<float> h_logits_;
 };
 
 }  // namespace extensa::models::qwen4_moe
+
+// Wave 2 Blackwell prefill accelerator entrypoints (implemented in src/ops/gemm.cu & src/ops/gemv_dense_nvfp4.cu).
+namespace extensa::ops {
+
+// Toggle for T_hc=512 + full-rate QMMA.SF Basalt-style BM=128, BD=32 fused hc.up prefill
+// (EXTENSA_PREFILL_HC_QMMA_SF=1 default on sm_120a, 0 on older GPUs).
+bool prefill_hc_qmma_sf_enabled();
+
+// Full-rate QMMA.SF (2.0x FP8-TC) Basalt-style BM=128, BD=32 fused hc.up + pre_gated_mix (+ optional mixed_fp8):
+// Expects pre-quantized hc_lo_fp8[batch, 256] + hc_lo_scales[batch] (from silu_scale_quantize_f32_to_fp8).
+bool hc_up_mix_quant_prefill_qmma_sf(const Fp8Matrix& up,
+                                     const uint8_t* hc_lo_fp8_dev,
+                                     const float* hc_lo_scales_dev,
+                                     const uint16_t* xn_bf16_dev,
+                                     float* mixed_f32_dev,
+                                     uint16_t* mixed_bf16_dev,
+                                     uint8_t* mixed_fp8_dev,
+                                     float* mixed_scales_dev,
+                                     uint16_t* tmp_mixed_bf16_dev,
+                                     uint32_t batch,
+                                     uint32_t hidden,
+                                     uint32_t hc_count,
+                                     void* stream,
+                                     std::string& err,
+                                     bool discard_xn_l2 = false);
+
+// Toggle for Wave 2 Blackwell sm_120a optimized prefill MoE (1-term mxf4nvf4 exact tile table +
+// ldmatrix + L2 Evict::first + redux.sync.max.abs.f32 + opaque register pin) & dense QMMA.SF GEMM
+// (EXTENSA_PREFILL_MOE_OPT=1 default on sm_120a, 0 on older GPUs).
+bool prefill_moe_opt_enabled();
+
+inline uint64_t nvfp4_opt_act_scratch_bytes(uint32_t n_rows, uint32_t cols) {
+    const uint64_t c_b = (static_cast<uint64_t>(n_rows) * (cols >> 1) + 255ull) & ~255ull;
+    const uint64_t s_b = (static_cast<uint64_t>(n_rows) * (cols >> 4) + 255ull) & ~255ull;
+    const uint64_t r_b = (static_cast<uint64_t>(n_rows) * sizeof(float) + 255ull) & ~255ull;
+    return c_b + s_b + r_b;
+}
+
+inline uint64_t nvfp4_opt_inter_scratch_bytes(uint32_t max_pairs,
+                                              uint32_t inter_size,
+                                              uint32_t max_tiles = 2048u) {
+    const uint64_t c_b = (static_cast<uint64_t>(max_pairs) * (inter_size >> 1) + 255ull) & ~255ull;
+    const uint64_t s_b = (static_cast<uint64_t>(max_pairs) * (inter_size >> 4) + 255ull) & ~255ull;
+    const uint64_t b_b = (static_cast<uint64_t>(max_pairs) * (inter_size >> 6) * sizeof(float) + 255ull) & ~255ull;
+    const uint64_t t_b = (static_cast<uint64_t>(max_tiles) * 16ull + 256ull + 255ull) & ~255ull;
+    return c_b + s_b + b_b + t_b;
+}
+
+// Compute-bound 1-term Blackwell sm_120a mxf4nvf4 grouped MoE prefill kernel:
+// Exact GPU tile table (0 empty CTAs, handles ALL cnt >= 1 uniformly with 0 F16 fallback),
+// ldmatrix.x4/x2, L2 Evict::first weights, redux.sync.max.abs.f32 quantization, opaque() pin,
+// and coalesced float2 relaxed atomicAdd epilogue.
+bool nvfp4_experts_batch_grouped_opt(const uint8_t* const* unique_slots_dev,
+                                     const uint32_t* unique_off_dev,
+                                     const uint32_t* unique_cnt_dev,
+                                     uint32_t num_unique,
+                                     const uint32_t* pair_tok_dev,
+                                     const float* pair_w_dev,
+                                     const float* x_dev,
+                                     float* out_dev,
+                                     uint32_t batch,
+                                     uint32_t hidden_size,
+                                     uint32_t inter_size,
+                                     uint64_t gate_data_off,
+                                     uint64_t gate_scale_off,
+                                     uint64_t up_data_off,
+                                     uint64_t up_scale_off,
+                                     uint64_t down_data_off,
+                                     uint64_t down_scale_off,
+                                     uint64_t meta_off,
+                                     void* stream,
+                                     std::string& err,
+                                     bool zero_out,
+                                     float gate_softcap,
+                                     float up_softcap,
+                                     uint8_t* x_opt_scratch_dev,
+                                     bool x_opt_ready,
+                                     uint8_t* inter_opt_scratch_dev,
+                                     uint32_t wave_total_pairs);
+
+// Full-rate QMMA.SF (2.0x FP8-TC) dense prefill GEMM (M >= 64, long-K, zero-softmax, fused outer-vec scales):
+// Y[batch, rows] = alpha * (X_fp8[batch, cols] @ W_fp8[rows, cols]^T) * w_row_scales[rows] * x_tok_scales[batch].
+bool gemm_fp8_qmma_sf_dense(const uint8_t* w_fp8_dev,
+                            const float* w_row_scales_dev,
+                            const uint8_t* x_fp8_dev,
+                            const float* x_tok_scales_dev,
+                            void* y_dev,
+                            bool out_bf16,
+                            uint32_t batch,
+                            uint32_t rows,
+                            uint32_t cols,
+                            float alpha,
+                            void* stream,
+                            std::string& err);
+
+// Compute-bound Blackwell sm_120a mxf4nvf4 dense NVFP4 prefill GEMM (M >= 64, K % 128 == 0, N % 64 == 0).
+bool gemm_nvfp4_prefill_tc(const Nvfp4Matrix& w,
+                           const float* x_f32_dev,
+                           float* y_f32_dev,
+                           uint32_t batch,
+                           uint8_t* x_fp4_scratch_dev,
+                           void* stream,
+                           std::string& err);
+
+}  // namespace extensa::ops

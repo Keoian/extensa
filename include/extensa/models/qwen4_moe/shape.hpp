@@ -87,12 +87,30 @@ struct Qwen4A3BShape {
     static constexpr uint64_t kMetaOff = kDownScaleOff + kDownScaleBytes;
     static constexpr uint64_t kExpertSlotBytes = kMetaOff + kScalesMetaBytes;  // 1,769,728 B (~1.688 MiB)
 
+    // SC6 lossless 6-bit offset-packed UE4M3 scales (4 scales -> 3 bytes, -49,152 B = -48 KiB/expert -> +92..95 VRAM slots!)
+    static constexpr uint64_t kGateScaleSc6Bytes = (kGateScaleBytes * 3ull) / 4ull;  // 49,152 (256B aligned)
+    static constexpr uint64_t kUpScaleSc6Bytes = (kUpScaleBytes * 3ull) / 4ull;      // 49,152 (256B aligned)
+    static constexpr uint64_t kDownScaleSc6Bytes = (kDownScaleBytes * 3ull) / 4ull;  // 49,152 (256B aligned)
+
+    static constexpr uint64_t kSc6GateDataOff = 0;
+    static constexpr uint64_t kSc6GateScaleOff = kSc6GateDataOff + kGateDataBytes;        //   524,288
+    static constexpr uint64_t kSc6UpDataOff = kSc6GateScaleOff + kGateScaleSc6Bytes;      //   573,440
+    static constexpr uint64_t kSc6UpScaleOff = kSc6UpDataOff + kUpDataBytes;              // 1,097,728
+    static constexpr uint64_t kSc6DownDataOff = kSc6UpScaleOff + kUpScaleSc6Bytes;        // 1,146,880
+    static constexpr uint64_t kSc6DownScaleOff = kSc6DownDataOff + kDownDataBytes;        // 1,671,168
+    static constexpr uint64_t kSc6MetaOff = kSc6DownScaleOff + kDownScaleSc6Bytes;        // 1,720,320
+    static constexpr uint64_t kSc6ExpertSlotBytes = kSc6MetaOff + kScalesMetaBytes;       // 1,720,576 B (~1.641 MiB)
+
     static constexpr bool is_qsa_layer(uint32_t layer) {
         return ((layer + 1) % kFullAttnInterval) == 0;
     }
 
     static_assert(kNumGdnLayers + kNumQsaLayers == kNumLayers);
     static_assert(kExpertSlotBytes % 256 == 0, "Expert slot must be 256-byte aligned");
+    static_assert(kSc6GateScaleOff % 256 == 0 && kSc6UpDataOff % 256 == 0 && kSc6UpScaleOff % 256 == 0);
+    static_assert(kSc6DownDataOff % 256 == 0 && kSc6DownScaleOff % 256 == 0 && kSc6MetaOff % 256 == 0);
+    static_assert(kSc6ExpertSlotBytes % 256 == 0, "SC6 expert slot must be 256-byte aligned");
+    static_assert(kExpertSlotBytes - kSc6ExpertSlotBytes == 49152ull, "SC6 must save exact 48 KiB/expert");
     static_assert(kGdnKeyDim * 2 + kGdnValDim == kGdnQkvDim);
     static_assert(kPleNumHeads * kPleRowDim == kPleEmbedDim);
 };

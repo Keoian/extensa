@@ -577,8 +577,29 @@ void compute_prefix_hints_from_boundaries(const std::vector<tokenizer::ChatMessa
         }
     }
 
-    // Assistant turn boundaries for multi-turn conversation branching
-    if (msgs.size() > leading_sys + 2u) {
+    // Assistant turn boundaries for multi-turn conversation branching.
+    // Wave 2 fix (EXTENSA_PREFIX_NO_OVERSPLIT=1 default):
+    // Emitting EVERY historical assistant boundary forces prefill_cached() to split a cold multi-turn
+    // prompt into 5-20 separate forward_batch() calls, re-streaming 13 GB of PCIe MoE experts PER TURN!
+    // Instead, emit ONLY the single highest-value pre-last-message boundary (immediately preceding the
+    // final user/tool turn) so editing/regenerating the last turn hits the cache immediately while a
+    // cold multi-turn conversation executes in <= 2 contiguous prefill passes!
+    const bool no_oversplit = []() {
+        const char* env = std::getenv("EXTENSA_PREFIX_NO_OVERSPLIT");
+        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+    }();
+    if (no_oversplit) {
+        if (msgs.size() > leading_sys + 1u) {
+            // Pre-last-message boundary: end of message (msgs.size() - 2) right before the final message.
+            const size_t pre_last_bidx = tools_offset + (msgs.size() - 2u);
+            if (pre_last_bidx < turn_boundaries.size()) {
+                const uint32_t pos = turn_boundaries[pre_last_bidx];
+                if (pos > sys_prefix_hint + 64u && pos < prompt_len && seen.insert(pos).second) {
+                    extra_ckpt_hints.push_back(pos);
+                }
+            }
+        }
+    } else if (msgs.size() > leading_sys + 2u) {
         for (size_t k = leading_sys + 1u; k < msgs.size(); ++k) {
             if (msgs[k - 1u].role != "assistant") continue;
             const size_t bidx = tools_offset + (k - 1u);

@@ -6,6 +6,7 @@
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -160,17 +161,30 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
                                        float* out_probs,
                                        DraftPosDist* out_dists,
                                        float* out_conf = nullptr,
-                                       float* out_conf_exp = nullptr) {
+                                       float* out_conf_exp = nullptr,
+                                       float top_p_p0_high_h = 0.0f,
+                                       uint32_t eff_k_p0_override = 0u,
+                                       bool p0_kcand40 = false,
+                                       bool slot_shaping = false,
+                                       const OnlineSpecEntry* online_bias = nullptr,
+                                       float online_alpha = 0.0f) {
     std::vector<float> ph(rank);
-    const uint32_t eff_k = std::min<uint32_t>(std::max<uint32_t>(target_top_k, 1u),
-                                              std::min<uint32_t>(cand_stride, DraftPosDist::kMaxK));
-    const uint32_t n_bi = kcand32 ? std::min<uint32_t>(eff_k, 32u) : std::min<uint32_t>(eff_k, 16u);
+    const uint32_t eff_k_p1 = std::min<uint32_t>(std::max<uint32_t>(target_top_k, 1u),
+                                                 std::min<uint32_t>(cand_stride, DraftPosDist::kMaxK));
+    const uint32_t eff_k_p0 = (p0_kcand40 && eff_k_p0_override > 0u)
+                                  ? std::min<uint32_t>(std::max<uint32_t>(eff_k_p0_override, eff_k_p1),
+                                                       std::min<uint32_t>(cand_stride, DraftPosDist::kMaxK))
+                                  : eff_k_p1;
     const float t_eff = std::max(target_temp, 1e-4f);
     const float inv_target_t = 1.0f / t_eff;
     int32_t prev = anchor_tok;
     (void) cand_lse;
 
     for (uint32_t p = 0; p < n_pos; ++p) {
+        const uint32_t eff_k = (p == 0u) ? eff_k_p0 : eff_k_p1;
+        const uint32_t n_bi = (p == 0u && p0_kcand40)
+                                  ? eff_k
+                                  : (kcand32 ? std::min<uint32_t>(eff_k, 32u) : std::min<uint32_t>(eff_k, 16u));
         const uint16_t* pred_row = pred_cb + static_cast<size_t>(prev) * rank;
         const float* h_row = sel_h + static_cast<size_t>(p) * rank;
         for (uint32_t r = 0; r < rank; ++r) {
@@ -188,13 +202,19 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
             }
             sum_dot += dot;
             const float lp = cand_lp[static_cast<size_t>(p) * cand_stride + c];
-            scored[c] = {lp + dot, cid};
+            const float bias_add = (online_bias != nullptr && online_alpha > 0.0f && cid >= 0)
+                                       ? (online_alpha * online_spec_lookup(online_bias, cid))
+                                       : 0.0f;
+            scored[c] = {lp + dot + bias_add, cid};
         }
         const float mean_dot = sum_dot / static_cast<float>(n_bi);
         for (uint32_t c = n_bi; c < eff_k; ++c) {
             const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + c];
             const float lp = cand_lp[static_cast<size_t>(p) * cand_stride + c];
-            scored[c] = {lp + mean_dot, cid};
+            const float bias_add = (online_bias != nullptr && online_alpha > 0.0f && cid >= 0)
+                                       ? (online_alpha * online_spec_lookup(online_bias, cid))
+                                       : 0.0f;
+            scored[c] = {lp + mean_dot + bias_add, cid};
         }
         for (uint32_t i = 1u; i < eff_k; ++i) {
             const auto key = scored[i];
@@ -223,8 +243,9 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
 
         const float b_lo = (p == 0u) ? beta_low_h : beta_low_h_p1;
         const float b_hi = (p == 0u) ? beta_high_h : beta_high_h_p1;
-        float mult = (fixed_mult > 0.0f) ? std::clamp(fixed_mult, 0.1f, 2.0f)
-                                         : std::clamp((H_p < 1.2f) ? b_lo : b_hi, 0.35f, 1.25f);
+        const float base_mult = (fixed_mult > 0.0f) ? std::clamp(fixed_mult, 0.1f, 2.0f)
+                                                    : std::clamp((H_p < 1.2f) ? b_lo : b_hi, 0.35f, 1.25f);
+        const float mult = slot_shaping ? compute_slot_shaped_beta(p, H_p, base_mult) : base_mult;
         const float inv_t = 1.0f / std::max(mult * t_eff, 1e-4f);
 
         float probs[DraftPosDist::kMaxK];
@@ -237,11 +258,12 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
         for (uint32_t i = 0; i < eff_k; ++i) probs[i] *= inv_sum;
 
         uint32_t cut = eff_k;
-        if (top_p < 1.0f) {
+        const float eff_top_p = (p == 0u && H_p >= 1.2f && top_p_p0_high_h > 0.0f) ? top_p_p0_high_h : top_p;
+        if (eff_top_p < 1.0f) {
             float cum = 0.0f;
             for (uint32_t i = 0; i < eff_k; ++i) {
                 cum += probs[i];
-                if (cum >= top_p) {
+                if (cum >= eff_top_p) {
                     cut = i + 1u;
                     break;
                 }
@@ -299,6 +321,8 @@ void SpecCostModel::reset_acceptance() {
         draft_p_ema[j] = 0.65f;
         slot_obs[j] = 0u;
     }
+    dflash2_acc_ema = 0.0f;
+    dflash2_acc_obs = 0u;
 }
 
 void SpecCostModel::reset_all() {
@@ -335,6 +359,21 @@ float SpecCostModel::calibrated_slot_prob(uint32_t j, float raw_p) const {
     const float ratio = std::clamp(sigma[j] / std::max(draft_p_ema[j], 0.15f), 0.45f, 1.75f);
     const float cal = 1.0f + w * (ratio - 1.0f);
     return std::clamp(rp * cal, 0.02f, 0.99f);
+}
+
+float SpecCostModel::expected_accepted_drafts(uint32_t max_drafts) const {
+    const uint32_t lim = std::min<uint32_t>(max_drafts, kMaxSlots);
+    float cum = 1.0f;
+    float exp_acc = 0.0f;
+    for (uint32_t j = 0u; j < lim; ++j) {
+        cum *= std::clamp(sigma[j], 0.0f, 1.0f);
+        exp_acc += cum;
+    }
+    return exp_acc;
+}
+
+float SpecCostModel::expected_accepted_ema() const {
+    return (dflash2_acc_obs > 0u) ? dflash2_acc_ema : expected_accepted_drafts(7u);
 }
 
 uint32_t SpecCostModel::choose_verify_window(const float* draft_probs,
@@ -417,6 +456,11 @@ void SpecCostModel::observe_round(uint32_t W_verified,
             }
             ++slot_obs[j];
         }
+        const float alpha_e = (dflash2_acc_obs < 10u) ? (1.0f / static_cast<float>(dflash2_acc_obs + 1u)) : 0.08f;
+        const float obs_acc = static_cast<float>(matched_drafts);
+        dflash2_acc_ema =
+            (dflash2_acc_obs == 0u) ? obs_acc : ((1.0f - alpha_e) * dflash2_acc_ema + alpha_e * obs_acc);
+        ++dflash2_acc_obs;
     }
 }
 
@@ -592,12 +636,60 @@ bool df2_hi4_lmhead_enabled() {
     return false;
 }
 
+bool df2_specvocab_enabled() {
+    const char* env = std::getenv("EXTENSA_DF2_SPECVOCAB");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return false;
+}
+
 bool decode_fuse_v2_enabled() {
     const char* env = std::getenv("EXTENSA_DECODE_FUSE_V2");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
     return true;
+}
+
+bool causal_alpha_fix_enabled() {
+    const char* env = std::getenv("EXTENSA_CAUSAL_ALPHA_FIX");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return false;
+}
+
+bool no_det_branch_b_stoch_enabled() {
+    const char* env = std::getenv("EXTENSA_NO_DET_BRANCH_B_STOCH");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+bool dual_shaping_ema_enabled() {
+    const char* env = std::getenv("EXTENSA_DUAL_SHAPING_EMA");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return false;
+}
+
+bool suffix_stoch_guard_enabled() {
+    const char* env = std::getenv("EXTENSA_SUFFIX_STOCH_GUARD");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+bool ple_early_submit_enabled() {
+    const char* env = std::getenv("EXTENSA_PLE_EARLY_SUBMIT");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return false;
 }
 
 DFlash2Drafter::~DFlash2Drafter() { release(); }
@@ -640,6 +732,12 @@ void DFlash2Drafter::release() {
     d_tree_cfg_ = nullptr;
     d_out_tree_ = nullptr;
     d_commit_meta_ = nullptr;
+    d_online_bias_ = nullptr;
+    host_online_bias_.clear();
+    shadow_sam_.reset();
+    shadow_tok_.reset();
+    shadow_tok_dir_.clear();
+    shadow_tok_tried_ = false;
     h_anchor_pos_ = nullptr;
     d_anchor_pos_ = nullptr;
     h_supp_ids_ = nullptr;
@@ -1060,6 +1158,8 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     d_tree_cfg_ = static_cast<DraftTreeConfig*>(runtime_vram_.alloc(sizeof(DraftTreeConfig), 256));
     d_out_tree_ = static_cast<TreeSpecDesc*>(runtime_vram_.alloc(sizeof(TreeSpecDesc), 256));
     d_commit_meta_ = static_cast<DFlashCommitMeta*>(runtime_vram_.alloc(sizeof(DFlashCommitMeta), 256));
+    d_online_bias_ = static_cast<OnlineSpecEntry*>(
+        runtime_vram_.alloc(static_cast<uint64_t>(kOnlineSpecTableCap) * sizeof(OnlineSpecEntry), 256));
     d_topk_scratch_ = alloc_f32(dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, DraftPosDist::kMaxK));
     d_sp_logits_ = alloc_f32(static_cast<uint64_t>(B) * kMaxSuppTokens);
     d_anchor_pos_ = static_cast<int32_t*>(runtime_vram_.alloc(256, 256));
@@ -1091,12 +1191,45 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     pending_commit_ = {};
 
     if (!cuda_memset_zero(d_ring_base_, ring_total_bytes_, err)) return false;
+    if (!dflash2_kernels::online_spec_reset(d_online_bias_, nullptr, err)) return false;
+    if (!cuda_sync(err)) return false;
+    host_online_bias_.assign(kOnlineSpecTableCap, OnlineSpecEntry{});
+    shadow_sam_.reset();
 
     supp_bitset_.assign((cfg_.vocab_size + 7u) / 8u, static_cast<uint8_t>(0));
     loaded_ = true;
     reset_supplement();
     load_sec_ = std::chrono::duration<double>(Clock::now() - t0).count();
     return true;
+}
+
+void DFlash2Drafter::reset_online_bias_host() {
+    if (host_online_bias_.size() != kOnlineSpecTableCap) {
+        host_online_bias_.assign(kOnlineSpecTableCap, OnlineSpecEntry{});
+    } else {
+        for (auto& e : host_online_bias_) {
+            e.key = -1;
+            e.bias = 0.0f;
+        }
+    }
+}
+
+const tokenizer::TiktokenTokenizer* DFlash2Drafter::ensure_shadow_tokenizer(const std::string& model_dir) {
+    if (ext_shadow_tok_ != nullptr) return ext_shadow_tok_;
+    if (model_dir.empty()) return nullptr;
+    if (shadow_tok_tried_ && shadow_tok_dir_ == model_dir) {
+        return shadow_tok_.get();
+    }
+    shadow_tok_tried_ = true;
+    shadow_tok_dir_ = model_dir;
+    auto tok = std::make_unique<tokenizer::TiktokenTokenizer>();
+    std::string terr;
+    if (tok->load(model_dir, terr)) {
+        shadow_tok_ = std::move(tok);
+        return shadow_tok_.get();
+    }
+    shadow_tok_.reset();
+    return nullptr;
 }
 
 bool DFlash2Drafter::reset(void* stream, std::string& err) {
@@ -1109,6 +1242,11 @@ bool DFlash2Drafter::reset(void* stream, std::string& err) {
     sam_skip_stoch_.reset();
     last_alt_cont_len_ = 0u;
     pending_commit_ = {};
+    reset_online_bias_host();
+    shadow_sam_.reset();
+    if (d_online_bias_ != nullptr) {
+        if (!dflash2_kernels::online_spec_reset(d_online_bias_, stream, err)) return false;
+    }
     return cuda_memset_zero_async(d_ring_base_, ring_total_bytes_, stream, err);
 }
 
@@ -1268,7 +1406,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                            const DraftTreeConfig* tree_cfg,
                            TreeSpecDesc* out_tree,
                            float* out_conf,
-                           float* out_conf_exp) {
+                           float* out_conf_exp,
+                           float top_p_p0_high_h) {
     if (out_gpu_stoch_used) *out_gpu_stoch_used = false;
     if (out_pos0_alt_tok) *out_pos0_alt_tok = -1;
     if (out_pos0_alt_prob) *out_pos0_alt_prob = 0.0f;
@@ -1324,11 +1463,27 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         if (std::atoi(env_cpu) != 0) gpu_sel_active = false;
     }
     const bool kcand32 = stoch_kcand32_enabled();
+    const bool p0_kcand40 = stochastic && df2_p0_kcand40_enabled();
     const uint32_t k_cand = (stochastic && kcand32)
                                 ? std::min<uint32_t>(std::max<uint32_t>(cfg_.selector_top_k, 32u), DraftPosDist::kMaxK)
                                 : cfg_.selector_top_k;
+    const uint32_t row0_k_cand =
+        p0_kcand40 ? std::min<uint32_t>(std::max<uint32_t>(k_cand, 40u), DraftPosDist::kMaxK) : 0u;
+    const uint32_t cand_stride = (row0_k_cand > k_cand) ? row0_k_cand : k_cand;
     const uint32_t eff_k_clamped = std::min<uint32_t>(
         std::max<uint32_t>(target_top_k > 0u ? target_top_k : k_cand, 1u), k_cand);
+    const uint32_t eff_k_p0_clamped =
+        p0_kcand40
+            ? std::min<uint32_t>(std::max<uint32_t>(target_top_k > 0u ? target_top_k : row0_k_cand, eff_k_clamped),
+                                 row0_k_cand)
+            : eff_k_clamped;
+    const char* env_dtm = std::getenv("EXTENSA_DRAFT_T_MULT");
+    const char* env_dsc = std::getenv("EXTENSA_DRAFT_SCALE");
+    const bool explicit_mult_override =
+        (env_dtm != nullptr && env_dtm[0] != '\0') || (env_dsc != nullptr && env_dsc[0] != '\0');
+    const bool slot_shaping_active = stochastic && df2_slot_shaping_enabled() && !explicit_mult_override;
+    const bool online_bias_active = stochastic && online_spec_bias_enabled() && online_spec_alpha() > 0.0f;
+    const float online_alpha = online_bias_active ? online_spec_alpha() : 0.0f;
     const bool tree_mode = (stochastic && gpu_sel_active);
     if (stochastic && gpu_sel_active) {
         DraftStochParams sp{};
@@ -1337,6 +1492,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         sp.target_temp = draft_temp;
         sp.top_p = draft_top_p;
         sp.eff_k = eff_k_clamped;
+        sp.eff_k_p0 = eff_k_p0_clamped;
         sp.rep_penalty = rep_penalty;
         sp.n_pen = (pen_ids_dev && pen_counts_dev) ? n_pen : 0u;
         sp.beta_low_h = beta_low_h;
@@ -1344,7 +1500,15 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         sp.fixed_mult = fixed_mult;
         sp.beta_low_h_p1 = beta_low_h_p1;
         sp.beta_high_h_p1 = beta_high_h_p1;
-        sp.flags = (kcand32 ? 1u : 0u) | ((tree_cfg != nullptr && tree_cfg->tree_enabled != 0u) ? 2u : 0u);
+        const bool any_tree_en = (tree_cfg != nullptr &&
+                                  (tree_cfg->tree_enabled != 0u || tree_cfg->causal_6p2_enabled != 0u));
+        sp.flags = (kcand32 ? 1u : 0u) |
+                   (any_tree_en ? 2u : 0u) |
+                   ((!causal_alpha_fix_enabled()) ? 4u : 0u) |
+                   (p0_kcand40 ? 8u : 0u) |
+                   (slot_shaping_active ? 16u : 0u) |
+                   (online_bias_active ? 32u : 0u);
+        sp.top_p_p0_high_h = top_p_p0_high_h;
         *h_stoch_params_ = sp;
         if (!cuda_copy_h2d_async(d_stoch_params_, h_stoch_params_, sizeof(DraftStochParams), stream, err)) return false;
 
@@ -1354,6 +1518,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         } else {
             tc.tree_enabled = 0u;
         }
+        tc.online_spec_alpha = online_alpha;
         *h_tree_cfg_ = tc;
         if (!cuda_copy_h2d_async(d_tree_cfg_, h_tree_cfg_, sizeof(DraftTreeConfig), stream, err)) return false;
     }
@@ -1374,6 +1539,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     const bool reanchor_active = (!stochastic && gpu_sel_active && ReAnchorState::enabled());
     const bool df2_fast = df2_fast_enabled();
     const bool df2_hi4 = df2_hi4_lmhead_enabled();
+    const bool use_specvocab =
+        df2_specvocab_enabled() && ops::lmhead_cluster_enabled() && lmhead_cluster_idx_ != nullptr &&
+        lmhead_cluster_idx_->valid() && lmhead_cluster_scratch_dev_ != nullptr &&
+        target_w.lm_head.bf16_ref == nullptr && cand_stride <= 63u;
     last_alt_cont_len_ = 0u;
 
     void* graph_exec = nullptr;
@@ -1391,8 +1560,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             g.pen_ids == g_pen_ids &&
             g.pen_counts == g_pen_cnt &&
             g.k_cand == k_cand &&
+            g.row0_k_cand == row0_k_cand &&
             g.fused_commit == fused_commit &&
-            g.tree_mode == tree_mode) {
+            g.tree_mode == tree_mode &&
+            g.specvocab == use_specvocab) {
             graph_exec = g.exec;
             break;
         }
@@ -1507,10 +1678,20 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 }
             }
 
-            // 3. Score rows 1..7 through pruned Q6_32 (or opt-in zero-VRAM 4-bit Plane-0 under EXTENSA_DF2_HI4_LMHEAD=1)
+            // 3. Score rows 1..7 through SpecVocab (opt-in EXTENSA_DF2_SPECVOCAB=1), or pruned Q6_32
             //    lm_head + dynamic 1024-token supplement!
             //    Note: d_xn_ ALREADY holds RMSNorm(d_x_[1..B-1]) * norm_ from final layer's fused dyn_conv2_add_rmsnorm!
-            if (use_pruned) {
+            if (use_specvocab) {
+                if (!ops::gemv_q6_draft_specvocab_topk_batch(target_w.lm_head, *lmhead_cluster_idx_, d_xn_, D1,
+                                                             cand_stride, lmhead_cluster_scratch_dev_,
+                                                             d_cand_ids_, d_cand_lp_, stream, err, /*keep_ratio=*/0.15f)) {
+                    return false;
+                }
+                if (!dflash2_kernels::topk_vals_to_logprobs(d_cand_lp_, stochastic ? d_cand_lse_ : nullptr,
+                                                            D1, cand_stride, stream, err)) {
+                    return false;
+                }
+            } else if (use_pruned) {
                 if (df2_hi4) {
                     if (!dflash2_kernels::draft_lmhead_hi4_batch(target_w.lm_head, d_xn_, d_logits_buf, eff_vocab, D1,
                                                                  stream, err)) {
@@ -1529,7 +1710,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                                     d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err,
                                                     d_sp_logits_, 0u, kMaxSuppTokens,
                                                     d_supp_ids_, d_supp_count_, cfg_.vocab_size,
-                                                    stochastic ? d_cand_lse_ : nullptr)) {
+                                                    stochastic ? d_cand_lse_ : nullptr,
+                                                    row0_k_cand)) {
                     return false;
                 }
             } else {
@@ -1544,7 +1726,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, cfg_.vocab_size, k_cand,
                                                     d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err,
                                                     nullptr, 0u, 0u, nullptr, nullptr, 0u,
-                                                    stochastic ? d_cand_lse_ : nullptr)) {
+                                                    stochastic ? d_cand_lse_ : nullptr,
+                                                    row0_k_cand)) {
                     return false;
                 }
             }
@@ -1562,9 +1745,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                             static_cast<const uint16_t*>(d_pred_cb_mapped_),
                             static_cast<const uint16_t*>(d_succ_cb_mapped_),
                             d_anchor_pos_ + 1, d_stoch_params_, pen_ids_dev, pen_counts_dev,
-                            D1, k_cand, cfg_.selector_rank, cfg_.vocab_size,
+                            D1, cand_stride, cfg_.selector_rank, cfg_.vocab_size,
                             d_out_draft_, d_out_probs_, d_draft_dists_, stream, err,
-                            d_tree_cfg_, d_out_tree_, d_out_conf_, d_out_conf_exp_)) {
+                            d_tree_cfg_, d_out_tree_, d_out_conf_, d_out_conf_exp_,
+                            d_online_bias_)) {
                         return false;
                     }
                     if (!cuda_copy_d2h_async(h_out_tree_, d_out_tree_, sizeof(TreeSpecDesc), stream, err)) return false;
@@ -1581,7 +1765,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 }
                 if (!cuda_copy_d2h_async(h_out_draft_, d_out_draft_, 64u * sizeof(uint32_t), stream, err)) return false;
             } else {
-                const uint64_t cand_n = static_cast<uint64_t>(D1) * k_cand;
+                const uint64_t cand_n = static_cast<uint64_t>(D1) * cand_stride;
                 if (!cuda_copy_d2h_async(h_cand_ids_, d_cand_ids_, cand_n * sizeof(int32_t), stream, err)) return false;
                 if (!cuda_copy_d2h_async(h_cand_lp_, d_cand_lp_, cand_n * sizeof(float), stream, err)) return false;
                 if (stochastic) {
@@ -1627,8 +1811,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         entry.pen_ids = g_pen_ids;
         entry.pen_counts = g_pen_cnt;
         entry.k_cand = k_cand;
+        entry.row0_k_cand = row0_k_cand;
         entry.fused_commit = fused_commit;
         entry.tree_mode = tree_mode;
+        entry.specvocab = use_specvocab;
         draft_graphs_.push_back(entry);
         graph_exec = exec;
     }
@@ -1662,11 +1848,13 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         if (stochastic) {
             dflash2_sample_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_cand_lse_, h_sel_h_,
                                               pred_ptr, succ_ptr,
-                                              anchor_tok, pos, D1, k_cand, eff_k_clamped, cfg_.selector_rank,
+                                              anchor_tok, pos, D1, cand_stride, eff_k_clamped, cfg_.selector_rank,
                                               draft_temp, draft_top_p, draft_seed,
                                               beta_low_h, beta_high_h, fixed_mult,
                                               beta_low_h_p1, beta_high_h_p1, kcand32,
-                                              out_draft, out_probs, out_dists, out_conf, out_conf_exp);
+                                              out_draft, out_probs, out_dists, out_conf, out_conf_exp,
+                                              top_p_p0_high_h, eff_k_p0_clamped, p0_kcand40, slot_shaping_active,
+                                              online_bias_active ? online_bias_host() : nullptr, online_alpha);
         } else {
             dflash2_select_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_sel_h_,
                                               pred_ptr, succ_ptr,

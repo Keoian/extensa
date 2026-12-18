@@ -1555,7 +1555,8 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
                                       uint32_t* __restrict__ out_unique_cnt,
                                       uint32_t* __restrict__ out_pair_tok,
                                       float* __restrict__ out_pair_w,
-                                      uint32_t* __restrict__ out_num_unique_hits) {
+                                      uint32_t* __restrict__ out_num_unique_hits,
+                                      bool pack_weights_after_ids) {
     __shared__ int32_t s_ids[128];
     __shared__ float s_w[128];
     __shared__ uint32_t s_num_u;
@@ -1598,10 +1599,11 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
             const int32_t best_id = df2_order_key_to_id(best_k);
             const float best_v = df2_order_key_to_f32(best_k);
             if ((best_id & 31) == static_cast<int32_t>(lane)) {
-                keys[best_id >> 5] = 0ull;
-                lane_best = keys[0];
+                const uint32_t best_slot = static_cast<uint32_t>(best_id >> 5);
+                lane_best = 0ull;
 #pragma unroll
-                for (uint32_t i = 1u; i < 8u; ++i) {
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    if (i == best_slot) keys[i] = 0ull;
                     if (keys[i] > lane_best) lane_best = keys[i];
                 }
                 id_out[rank] = best_id;
@@ -1620,6 +1622,9 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
         if (lane < 8u) {
             const float wn = sel_w / sel_sum;
             w_out[lane] = wn;
+            if (pack_weights_after_ids && batch <= 8u) {
+                reinterpret_cast<float*>(ids + static_cast<size_t>(batch) * 8u)[b * 8u + lane] = wn;
+            }
             s_w[b * 8u + lane] = wn;
         }
     }
@@ -1824,12 +1829,14 @@ __global__ void topk_chunk_kernel(const float* __restrict__ logits,
                                   const int32_t* __restrict__ sp_ids,
                                   const uint32_t* __restrict__ sp_count_dev,
                                   uint32_t top_k,
+                                  uint32_t row0_top_k,
                                   uint32_t n_lo_chunks,
                                   uint32_t n_chunks,
                                   float* __restrict__ scratch) {
     const uint32_t chunk = blockIdx.x;
     const uint32_t row = blockIdx.y;
     const uint32_t tid = threadIdx.x;
+    const uint32_t row_k = (row == 0u && row0_top_k > top_k) ? row0_top_k : top_k;
     const bool is_sp = (sp_logits != nullptr && chunk == n_lo_chunks);
     const uint32_t i0 = is_sp ? sp_id_base : (chunk * kTopkChunk);
     ::extensa::pdl_wait();
@@ -1845,7 +1852,7 @@ __global__ void topk_chunk_kernel(const float* __restrict__ logits,
         if (tid == 0u) {
             part[0] = -FLT_MAX;
             part[1] = 0.0f;
-            for (uint32_t k = 0; k < top_k; ++k) {
+            for (uint32_t k = 0; k < row_k; ++k) {
                 reinterpret_cast<int32_t*>(part)[2u + k] = -1;
                 part[2u + kTopkMaxK + k] = -FLT_MAX;
             }
@@ -1893,7 +1900,7 @@ __global__ void topk_chunk_kernel(const float* __restrict__ logits,
 
     float pv = FLT_MAX;
     int32_t pi = -1;
-    for (uint32_t k = 0; k < top_k; ++k) {
+    for (uint32_t k = 0; k < row_k; ++k) {
         float bv = -FLT_MAX;
         int32_t bi = 0x7fffffff;
         for (uint32_t i = tid; i < n; i += 256u) {
@@ -1919,6 +1926,7 @@ __global__ void topk_chunk_kernel(const float* __restrict__ logits,
 // Stage 2: Grid (rows), Block 256. Merges all chunk partials in shared memory (~10 us!).
 __global__ void topk_merge_kernel(uint32_t vocab,
                                   uint32_t top_k,
+                                  uint32_t row0_top_k,
                                   uint32_t n_chunks,
                                   const float* __restrict__ scratch,
                                   int32_t* __restrict__ out_ids,
@@ -1926,6 +1934,8 @@ __global__ void topk_merge_kernel(uint32_t vocab,
                                   float* __restrict__ out_lse) {
     const uint32_t row = blockIdx.x;
     const uint32_t tid = threadIdx.x;
+    const uint32_t row_k = (row == 0u && row0_top_k > top_k) ? row0_top_k : top_k;
+    const uint32_t out_stride = (row0_top_k > top_k) ? row0_top_k : top_k;
     const float* parts = scratch + static_cast<size_t>(row) * n_chunks * kTopkPartStride;
 
     __shared__ float s_v[8];
@@ -1958,15 +1968,15 @@ __global__ void topk_merge_kernel(uint32_t vocab,
     __syncthreads();
     const float lse = s_lse;
 
-    const uint32_t total_cands = n_chunks * top_k;
+    const uint32_t total_cands = n_chunks * row_k;
     float pv = FLT_MAX;
     int32_t pi = -1;
-    for (uint32_t j = 0; j < top_k; ++j) {
+    for (uint32_t j = 0; j < row_k; ++j) {
         float bv = -FLT_MAX;
         int32_t bi = 0x7fffffff;
         for (uint32_t idx = tid; idx < total_cands; idx += 256u) {
-            const uint32_t c = idx / top_k;
-            const uint32_t k = idx - c * top_k;
+            const uint32_t c = idx / row_k;
+            const uint32_t k = idx - c * row_k;
             const float* part = parts + static_cast<size_t>(c) * kTopkPartStride;
             const int32_t id = reinterpret_cast<const int32_t*>(part)[2u + k];
             const float v = part[2u + kTopkMaxK + k];
@@ -1978,8 +1988,8 @@ __global__ void topk_merge_kernel(uint32_t vocab,
         }
         block_best_256(bv, bi, s_v, s_i, tid);
         if (tid == 0) {
-            out_ids[static_cast<size_t>(row) * top_k + j] = bi;
-            out_lp[static_cast<size_t>(row) * top_k + j] = bv - lse;
+            out_ids[static_cast<size_t>(row) * out_stride + j] = bi;
+            out_lp[static_cast<size_t>(row) * out_stride + j] = bv - lse;
         }
         pv = bv;
         pi = bi;
@@ -2223,7 +2233,8 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                            const DraftTreeConfig* __restrict__ tree_cfg_dev,
                            TreeSpecDesc* __restrict__ out_tree_dev,
                            float* __restrict__ out_conf,
-                           float* __restrict__ out_conf_exp) {
+                           float* __restrict__ out_conf_exp,
+                           const OnlineSpecEntry* __restrict__ online_bias_table) {
     const uint32_t tid = threadIdx.x;   // 0..511
     const uint32_t warp = tid >> 5;     // 0..15
     const uint32_t lane = tid & 31u;    // 0..31
@@ -2244,6 +2255,9 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
     __shared__ uint32_t s_kids[TreeSpecDesc::kMaxNodes];
     __shared__ uint8_t s_parents[TreeSpecDesc::kMaxNodes];
     __shared__ float s_top4_nom[4];
+    __shared__ float s_wred[2];
+    __shared__ float s_Hp_sh;
+    __shared__ float s_inv_nom_sh;
     __shared__ int32_t s_anc_toks[16];
     __shared__ uint32_t s_anc_cnt;
     __shared__ uint32_t s_eval_u;
@@ -2253,16 +2267,25 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
 
     ::extensa::pdl_wait();
     // Avoid copying DraftStochParams (64 B) onto every thread's local stack (qwengine 057977c!).
-    const uint32_t eff_k = min(max(params->eff_k, 1u), min(cand_stride, DraftPosDist::kMaxK));
     const uint32_t sp_flags = params->flags;
     const bool kcand32 = ((sp_flags & 1u) != 0u);
-    const uint32_t n_bi = kcand32 ? min(eff_k, 32u) : min(eff_k, 16u);
+    const bool legacy_noncausal_probs = ((sp_flags & 4u) != 0u);
+    const bool p0_kcand40 = ((sp_flags & 8u) != 0u);
+    const bool slot_shaping = ((sp_flags & 16u) != 0u);
+    const bool online_bias_on = ((sp_flags & 32u) != 0u) && (online_bias_table != nullptr) &&
+                                (tree_cfg_dev != nullptr && tree_cfg_dev->online_spec_alpha > 0.0f);
+    const float online_alpha = online_bias_on ? tree_cfg_dev->online_spec_alpha : 0.0f;
+    const uint32_t eff_k_p1 = min(max(params->eff_k, 1u), min(cand_stride, DraftPosDist::kMaxK));
+    const uint32_t eff_k_p0 = (p0_kcand40 && params->eff_k_p0 > 0u)
+                                  ? min(max(params->eff_k_p0, eff_k_p1), min(cand_stride, DraftPosDist::kMaxK))
+                                  : eff_k_p1;
     const float target_t = fmaxf(params->target_temp, 1e-4f);
     const float inv_target_t = 1.0f / target_t;
     const float rep_penalty = params->rep_penalty;
     const uint32_t n_pen = params->n_pen;
     const bool has_rp = (rep_penalty != 1.0f);
-    const bool tree_mode = (tree_cfg_dev != nullptr && tree_cfg_dev->tree_enabled != 0u);
+    const bool tree_mode = (tree_cfg_dev != nullptr &&
+                            (tree_cfg_dev->tree_enabled != 0u || tree_cfg_dev->causal_6p2_enabled != 0u));
 
     uint32_t linear_step = 0u;
     uint32_t tree_cursor = 0u;
@@ -2326,6 +2349,10 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
         const uint32_t cur_u = s_eval_u;
         const uint32_t p = s_eval_p;
         const int32_t prev = s_eval_prev;
+        const uint32_t eff_k = (p == 0u) ? eff_k_p0 : eff_k_p1;
+        const uint32_t n_bi = (p == 0u && p0_kcand40)
+                                  ? eff_k
+                                  : (kcand32 ? min(eff_k, 32u) : min(eff_k, 16u));
 
         if (tid < 256u) {
             const uint32_t prev_u =
@@ -2335,7 +2362,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
         }
         __syncthreads();
 
-        // B2: 16 warps loop over all n_bi (up to 32 when kcand32=1) candidates for exact rank-256 bilinear scores!
+        // B2 + Wave 2: 16 warps loop over n_bi candidates (40 at p=0 under p0_kcand40, 16 at p>=1) for exact bilinear dots!
         for (uint32_t c = warp; c < n_bi; c += 16u) {
             const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + c];
             const uint32_t cid_u =
@@ -2346,7 +2373,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
         }
         __syncthreads();
 
-        // Parallel score assembly + exact raw-logit repetition penalty along ancestor path
+        // Parallel score assembly + exact raw-logit repetition penalty + strictly-causal OnlineSPEC bias
         if (tid < eff_k) {
             const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + tid];
             float lp = cand_lp[static_cast<size_t>(p) * cand_stride + tid];
@@ -2375,7 +2402,11 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 for (uint32_t b = 0u; b < n_bi; ++b) sum_d += s_dot[b];
                 dot_val = sum_d / static_cast<float>(n_bi);
             }
-            s_score[tid] = lp + dot_val;
+            float bias_add = 0.0f;
+            if (online_bias_on && cid >= 0) {
+                bias_add = online_alpha * online_spec_lookup(online_bias_table, cid);
+            }
+            s_score[tid] = lp + dot_val + bias_add;
             s_lp[tid] = lp;
             s_cid[tid] = cid;
         }
@@ -2398,43 +2429,66 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 s_lp[j] = klp;
                 s_cid[j] = ki;
             }
+        }
+        __syncthreads();
 
-            // Compute nominal entropy H_p at target_temp for causal stratum selection & AdaEDL window proxy
-            const float max_s = s_score[0];
-            float sum_nom = 0.0f;
-            float* probs_nom = s_probs_nom;
-            for (uint32_t i = 0u; i < eff_k; ++i) {
-                const float ex = expf((s_score[i] - max_s) * inv_target_t);
-                probs_nom[i] = ex;
-                sum_nom += ex;
-            }
+        // Parallel 2-warp (64-thread) nominal softmax + entropy H_p + shaped softmax (eliminates 40x serial expf/logf!)
+        const float max_s = s_score[0];
+        if (tid < 64u) {
+            const float ex = (tid < eff_k) ? expf((s_score[tid] - max_s) * inv_target_t) : 0.0f;
+            if (tid < eff_k) s_probs_nom[tid] = ex;
+            const float wsum = warp_sum(ex);
+            if (lane == 0u) s_wred[warp] = wsum;
+        }
+        __syncthreads();
+        if (tid < 64u) {
+            const float sum_nom = s_wred[0] + s_wred[1];
             const float inv_nom = (sum_nom > 0.0f) ? (1.0f / sum_nom) : (1.0f / static_cast<float>(eff_k));
-            float H_p = 0.0f;
-            for (uint32_t i = 0u; i < eff_k; ++i) {
-                const float pi = probs_nom[i] * inv_nom;
-                if (pi > 1e-7f) H_p -= pi * logf(pi);
+            if (tid == 0u) s_inv_nom_sh = inv_nom;
+            float h_i = 0.0f;
+            if (tid < eff_k) {
+                const float pi = s_probs_nom[tid] * inv_nom;
+                if (pi > 1e-7f) h_i = -pi * logf(pi);
             }
-
-            // Draft temperature scaling: fixed_mult (qwengine 0.6 shaping or explicit override) or causal B1 stratum
+            const float wh = warp_sum(h_i);
+            if (lane == 0u) s_wred[warp] = wh;
+        }
+        __syncthreads();
+        if (tid < 64u) {
+            const float H_p_par = s_wred[0] + s_wred[1];
+            if (tid == 0u) s_Hp_sh = H_p_par;
             const float sp_fixed_mult = params->fixed_mult;
             const float b_lo = (p == 0u) ? params->beta_low_h : params->beta_low_h_p1;
             const float b_hi = (p == 0u) ? params->beta_high_h : params->beta_high_h_p1;
-            const float mult = (sp_fixed_mult > 0.0f)
-                                   ? fminf(2.0f, fmaxf(0.1f, sp_fixed_mult))
-                                   : fminf(1.25f, fmaxf(0.35f, (H_p < 1.2f) ? b_lo : b_hi));
+            const float base_mult = (sp_fixed_mult > 0.0f)
+                                        ? fminf(2.0f, fmaxf(0.1f, sp_fixed_mult))
+                                        : fminf(1.25f, fmaxf(0.35f, (H_p_par < 1.2f) ? b_lo : b_hi));
+            const float mult = slot_shaping ? compute_slot_shaped_beta(p, H_p_par, base_mult) : base_mult;
             const float inv_dt = 1.0f / fmaxf(mult * target_t, 1e-4f);
+            const float ex = (tid < eff_k) ? expf((s_score[tid] - max_s) * inv_dt) : 0.0f;
+            if (tid < eff_k) s_probs[tid] = ex;
+            const float wsum = warp_sum(ex);
+            if (lane == 0u) s_wred[warp] = wsum;
+        }
+        __syncthreads();
+        if (tid < eff_k) {
+            const float sum_p = s_wred[0] + s_wred[1];
+            const float inv_sum = (sum_p > 0.0f) ? (1.0f / sum_p) : (1.0f / static_cast<float>(eff_k));
+            s_probs[tid] *= inv_sum;
+            s_dist_ids[tid] = s_cid[tid];
+        }
+        __syncthreads();
 
+        if (tid == 0u) {
+            float* probs_nom = s_probs_nom;
+            const float inv_nom = s_inv_nom_sh;
+            const float H_p = s_Hp_sh;
             float* probs = s_probs;
-            float sum = 0.0f;
-            for (uint32_t i = 0u; i < eff_k; ++i) {
-                probs[i] = expf((s_score[i] - max_s) * inv_dt);
-                sum += probs[i];
-            }
-            const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : (1.0f / static_cast<float>(eff_k));
-            for (uint32_t i = 0u; i < eff_k; ++i) probs[i] *= inv_sum;
 
             uint32_t cut = eff_k;
-            const float sp_top_p = params->top_p;
+            const float sp_top_p = (p == 0u && H_p >= 1.2f && params->top_p_p0_high_h > 0.0f)
+                                       ? params->top_p_p0_high_h
+                                       : params->top_p;
             if (sp_top_p < 1.0f) {
                 float cum = 0.0f;
                 for (uint32_t i = 0u; i < eff_k; ++i) {
@@ -2454,7 +2508,6 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
 
             // C2: Opt-in lossless ReAnchor stochastic mixture q'_p = (1 - lambda) * q_df2 + lambda * p_rej
             int32_t* dist_ids = s_dist_ids;
-            for (uint32_t i = 0u; i < eff_k; ++i) dist_ids[i] = s_cid[i];
             if (tree_cfg_dev != nullptr && tree_cfg_dev->reanchor_count > 0u && p == 1u &&
                 prev == tree_cfg_dev->reanchor_tok && prev >= 0) {
                 const float lam = fminf(0.8f, fmaxf(0.0f, tree_cfg_dev->reanchor_lambda));
@@ -2524,8 +2577,11 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 const int32_t chosen_id = dist_ids[pick];
                 out_tokens[p] = chosen_id;
                 if (out_probs != nullptr) {
-                    // B2 fix: emit entropy-calibrated expected acceptance alpha_hat(H_p) (consistent with CPU selector)
-                    out_probs[p] = kcand32 ? alpha_hat : expf(fminf(0.0f, s_lp[min(pick, eff_k - 1u)]));
+                    // Preserve Wave 1 adaptive V=4..8 calibration (exp(s_lp[pick])) unless EXTENSA_CAUSAL_ALPHA_FIX=1
+                    // or kcand32=1 explicitly requests alpha_hat (DEAD_ENDS.md #12).
+                    out_probs[p] = (!legacy_noncausal_probs || kcand32)
+                                       ? alpha_hat
+                                       : expf(fminf(0.0f, s_lp[min(pick, eff_k - 1u)]));
                 }
                 if (out_conf != nullptr) out_conf[p] = probs[pick];
                 if (out_conf_exp != nullptr) {
@@ -2547,13 +2603,17 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                     if (out_probs != nullptr) out_probs[n_pos] = alt_pr;
                 }
             } else {
-                // C1: Tree mode — select optimal V<=8 topology at root, then sample siblings WITHOUT REPLACEMENT!
+                // C1 / Wave 2: Tree mode — select causal 5+2 tree (H0 > thresh) OR 6-template DP at root!
                 if (cur_u == 0u) {
                     const uint32_t t4 = min(eff_k, 4u);
                     for (uint32_t i = 0u; i < 4u; ++i) s_top4_nom[i] = (i < t4) ? (probs_nom[i] * inv_nom) : 0.0f;
                     uint32_t max_nodes_clamped = min(tree_cfg_dev->max_nodes, min(n_pos + 1u, TreeSpecDesc::kMaxNodes));
                     if (max_nodes_clamped < 2u) max_nodes_clamped = 2u;
-                    s_tree = select_optimal_tree_topology(*tree_cfg_dev, H_p, s_top4_nom, t4, max_nodes_clamped);
+                    if (tree_cfg_dev->causal_6p2_enabled != 0u) {
+                        s_tree = select_causal_6p2_tree(*tree_cfg_dev, H_p, max_nodes_clamped);
+                    } else {
+                        s_tree = select_optimal_tree_topology(*tree_cfg_dev, H_p, s_top4_nom, t4, max_nodes_clamped);
+                    }
                 }
 
                 // Collect stochastic children of cur_u in topological order (SMEM s_kids avoids local stack spill)
@@ -2618,7 +2678,11 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                             const uint32_t orig_i = orig_map[pick];
                             s_node_tok[c] = chosen_id;
                             out_tokens[d_idx] = chosen_id;
-                            if (out_probs != nullptr) out_probs[d_idx] = alpha_hat;
+                            if (out_probs != nullptr) {
+                                out_probs[d_idx] = (!legacy_noncausal_probs || kcand32)
+                                                       ? alpha_hat
+                                                       : expf(fminf(0.0f, s_lp[min(orig_i, eff_k - 1u)]));
+                            }
                             if (out_conf != nullptr) out_conf[d_idx] = qk_probs[pick];
                             if (out_conf_exp != nullptr) {
                                 float q2 = 0.0f;
@@ -2763,6 +2827,151 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
         }
     }
     ::extensa::pdl_trigger();
+}
+
+// Wave 2: Reset 32 KB OnlineSPEC open-addressed hash table (4,096 entries -> key=-1, bias=0.0f).
+__global__ void online_spec_reset_kernel(OnlineSpecEntry* __restrict__ table) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < kOnlineSpecTableCap) {
+        table[idx].key = -1;
+        table[idx].bias = 0.0f;
+    }
+}
+
+// Wave 2: Update 32 KB OnlineSPEC prompt-local logit-residual table from verified target top-K logits
+// and DFlash2 raw draft scores (1 CTA x 64 threads, < 8 us/round, L2-resident, 0% TVD drift!).
+__global__ void online_spec_update_kernel(OnlineSpecEntry* __restrict__ table,
+                                          const int32_t* __restrict__ tk_ids,
+                                          const float* __restrict__ tk_vals,
+                                          uint32_t V,
+                                          uint32_t eff_k,
+                                          const DraftPosDist* __restrict__ draft_dists,
+                                          uint32_t max_rows_to_update,
+                                          float temperature,
+                                          float top_p,
+                                          float alpha,
+                                          float eta,
+                                          TreeSpecDesc tree) {
+    if (table == nullptr || tk_ids == nullptr || tk_vals == nullptr ||
+        draft_dists == nullptr || V == 0u || eff_k == 0u) {
+        return;
+    }
+    constexpr uint32_t kMaxK = DraftPosDist::kMaxK;
+    const uint32_t tid = threadIdx.x;  // 0..63
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t K = min(eff_k, kMaxK);
+    const float inv_t = 1.0f / fmaxf(temperature, 1e-4f);
+    const bool is_tree = (tree.n_nodes > 1u && tree.has_branch());
+    const uint32_t n_rows = min(max_rows_to_update, min(V, 2u));
+
+    __shared__ int32_t s_p_ids[kMaxK];
+    __shared__ float s_p_probs[kMaxK];
+    __shared__ float s_q_probs[kMaxK];
+    __shared__ int32_t s_q_ids[kMaxK];
+    __shared__ float s_resid[kMaxK];
+    __shared__ float s_wred[2];
+    __shared__ uint32_t s_p_cut;
+
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        if (r == 1u) {
+            if (V < 3u) break;
+            if (is_tree && (tree.parent[2] != 1u || tree.is_det(2u))) break;
+        }
+        const DraftPosDist& qd = draft_dists[r];
+        const uint32_t rk = min(qd.raw_count, kMaxK);
+        if (rk == 0u) continue;
+
+        // 1. Parallel target top-K softmax + top-p renormalization
+        const size_t base = static_cast<size_t>(r) * eff_k;
+        const float ml_p = tk_vals[base];
+        float ep = 0.0f;
+        if (tid < K) {
+            s_p_ids[tid] = tk_ids[base + tid];
+            ep = expf((tk_vals[base + tid] - ml_p) * inv_t);
+            s_p_probs[tid] = ep;
+        }
+        const float wp = warp_sum(ep);
+        if (lane == 0u) s_wred[warp] = wp;
+        __syncthreads();
+        const float sum_p = s_wred[0] + s_wred[1];
+        const float inv_sp = (sum_p > 0.0f) ? (1.0f / sum_p) : (1.0f / static_cast<float>(K));
+        if (tid < K) s_p_probs[tid] *= inv_sp;
+        __syncthreads();
+
+        if (tid == 0u) {
+            uint32_t cut = K;
+            if (top_p < 1.0f) {
+                float cum = 0.0f;
+                for (uint32_t i = 0u; i < K; ++i) {
+                    cum += s_p_probs[i];
+                    if (cum >= top_p) {
+                        cut = i + 1u;
+                        break;
+                    }
+                }
+                float nsum = 0.0f;
+                for (uint32_t i = 0u; i < cut; ++i) nsum += s_p_probs[i];
+                if (nsum > 0.0f) {
+                    const float inv_n = 1.0f / nsum;
+                    for (uint32_t i = 0u; i < cut; ++i) s_p_probs[i] *= inv_n;
+                }
+            }
+            s_p_cut = cut;
+        }
+
+        // 2. Parallel unbiased draft raw softmax (subtracting previously applied alpha * b[t])
+        float raw_s = -FLT_MAX;
+        if (tid < rk) {
+            const int32_t id = qd.raw_ids[tid];
+            s_q_ids[tid] = id;
+            const float prev_b = (alpha > 0.0f && id >= 0) ? (alpha * online_spec_lookup(table, id)) : 0.0f;
+            raw_s = qd.raw_scores[tid] - prev_b;
+        }
+        const float wmax = warp_max_f(raw_s);
+        if (lane == 0u) s_wred[warp] = wmax;
+        __syncthreads();
+        const float ml_q = fmaxf(s_wred[0], s_wred[1]);
+        const float eq = (tid < rk) ? expf((raw_s - ml_q) * inv_t) : 0.0f;
+        if (tid < rk) s_q_probs[tid] = eq;
+        const float wq = warp_sum(eq);
+        if (lane == 0u) s_wred[warp] = wq;
+        __syncthreads();
+        const float sum_q = s_wred[0] + s_wred[1];
+        const float inv_sq = (sum_q > 0.0f) ? (1.0f / sum_q) : (1.0f / static_cast<float>(rk));
+        if (tid < rk) s_q_probs[tid] *= inv_sq;
+        __syncthreads();
+
+        // 3. Parallel match & log-residual computation across all K target tokens!
+        const uint32_t p_cut = s_p_cut;
+        if (tid < p_cut) {
+            const int32_t tok = s_p_ids[tid];
+            const float pt = s_p_probs[tid];
+            float qt = 1e-4f;
+            if (tok >= 0 && pt > 1e-6f) {
+                for (uint32_t j = 0u; j < rk; ++j) {
+                    if (s_q_ids[j] == tok) {
+                        qt = fmaxf(s_q_probs[j], 1e-4f);
+                        break;
+                    }
+                }
+                s_resid[tid] = logf(fmaxf(pt, 1e-6f)) - logf(qt);
+            } else {
+                s_resid[tid] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        // 4. Race-free deterministic hash-table EMA updates on thread 0 (<= 40 L2-hot entries!)
+        if (tid == 0u) {
+            for (uint32_t i = 0u; i < p_cut; ++i) {
+                const int32_t tok = s_p_ids[i];
+                if (tok < 0 || s_p_probs[i] <= 1e-6f) continue;
+                online_spec_update_entry(table, tok, s_resid[i], eta);
+            }
+        }
+        __syncthreads();
+    }
 }
 
 bool check_launch(const char* name, std::string& err) {
@@ -3081,9 +3290,10 @@ bool topk_logprobs(const float* logits_dev,
                    const int32_t* sp_ids_dev,
                    const uint32_t* sp_count_dev,
                    uint32_t total_vocab,
-                   float* out_lse_dev) {
-    if (top_k == 0 || top_k > kTopkMaxK) {
-        err = "topk_logprobs requires 1 <= top_k <= 64";
+                   float* out_lse_dev,
+                   uint32_t row0_top_k) {
+    if (top_k == 0 || top_k > kTopkMaxK || row0_top_k > kTopkMaxK) {
+        err = "topk_logprobs requires 1 <= top_k <= 64 and row0_top_k <= 64";
         return false;
     }
     const uint32_t n_lo_chunks = (vocab + kTopkChunk - 1u) / kTopkChunk;
@@ -3097,12 +3307,13 @@ bool topk_logprobs(const float* logits_dev,
     if (!::extensa::pdl_launch("topk_chunk", err, topk_chunk_kernel,
                                dim3(n_chunks, rows), dim3(256u), 0, cs,
                                logits_dev, vocab, max_valid_id, sp_logits_dev, sp_id_base, sp_count,
-                               sp_ids_dev, sp_count_dev, top_k, n_lo_chunks, n_chunks, scratch_dev)) {
+                               sp_ids_dev, sp_count_dev, top_k, row0_top_k, n_lo_chunks, n_chunks, scratch_dev)) {
         return false;
     }
     return ::extensa::pdl_launch("topk_merge", err, topk_merge_kernel,
                                  dim3(rows), dim3(256u), 0, cs,
-                                 max_valid_id, top_k, n_chunks, scratch_dev, out_ids_dev, out_lp_dev, out_lse_dev);
+                                 max_valid_id, top_k, row0_top_k, n_chunks, scratch_dev, out_ids_dev, out_lp_dev,
+                                 out_lse_dev);
 }
 
 bool lazy_select_candidate_path(const int32_t* cand_ids_dev,
@@ -3156,7 +3367,8 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                 const DraftTreeConfig* tree_cfg_dev,
                                 TreeSpecDesc* out_tree_dev,
                                 float* out_conf_dev,
-                                float* out_conf_exp_dev) {
+                                float* out_conf_exp_dev,
+                                const OnlineSpecEntry* online_bias_dev) {
     if (rank != 256u || cand_stride == 0u || cand_stride > DraftPosDist::kMaxK) {
         err = "lazy_sample_candidate_path requires rank == 256 and 1 <= cand_stride <= 64";
         return false;
@@ -3167,7 +3379,39 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                  cand_ids_dev, cand_lp_dev, cand_lse_dev, sel_h_dev, pred_cb_dev, succ_cb_dev, anchor_tok_dev,
                                  stoch_params_dev, pen_ids_dev, pen_counts_dev, n_pos, cand_stride, vocab_size,
                                  out_tokens_dev, out_probs_dev, out_dists_dev, tree_cfg_dev, out_tree_dev,
-                                 out_conf_dev, out_conf_exp_dev);
+                                 out_conf_dev, out_conf_exp_dev, online_bias_dev);
+}
+
+bool online_spec_reset(OnlineSpecEntry* table_dev, void* stream, std::string& err) {
+    if (table_dev == nullptr) return true;
+    constexpr uint32_t kThreads = 256u;
+    constexpr uint32_t kBlocks = (kOnlineSpecTableCap + kThreads - 1u) / kThreads;
+    online_spec_reset_kernel<<<kBlocks, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(table_dev);
+    return check_launch("online_spec_reset", err);
+}
+
+bool online_spec_update(OnlineSpecEntry* table_dev,
+                        const int32_t* tk_ids_dev,
+                        const float* tk_vals_dev,
+                        uint32_t V,
+                        uint32_t eff_k,
+                        const DraftPosDist* draft_dists_dev,
+                        uint32_t max_rows_to_update,
+                        float temperature,
+                        float top_p,
+                        float alpha,
+                        float eta,
+                        void* stream,
+                        std::string& err,
+                        TreeSpecDesc tree) {
+    if (table_dev == nullptr || tk_ids_dev == nullptr || tk_vals_dev == nullptr ||
+        draft_dists_dev == nullptr || V == 0u || eff_k == 0u || max_rows_to_update == 0u) {
+        return true;
+    }
+    online_spec_update_kernel<<<1u, 64u, 0, static_cast<cudaStream_t>(stream)>>>(
+        table_dev, tk_ids_dev, tk_vals_dev, V, eff_k, draft_dists_dev, max_rows_to_update,
+        temperature, top_p, alpha, eta, tree);
+    return check_launch("online_spec_update", err);
 }
 
 bool draft_lmhead_hi4_batch(const ops::Q6Matrix& w,
@@ -3260,7 +3504,8 @@ bool moe_router_top8_and_plan_batch(const float* logits_dev,
                                     float* out_pair_w_dev,
                                     uint32_t* out_num_unique_hits_dev,
                                     void* stream,
-                                    std::string& err) {
+                                    std::string& err,
+                                    bool pack_weights_after_ids) {
     if (batch == 0u || batch > 16u) {
         err = "moe_router_top8_and_plan_batch requires 1 <= batch <= 16";
         return false;
@@ -3270,7 +3515,8 @@ bool moe_router_top8_and_plan_batch(const float* logits_dev,
                                  logits_dev, ids_dev, weights_dev, layer_expert_to_slot_dev,
                                  cache_base, slot_bytes, batch,
                                  out_unique_slots_dev, out_unique_off_dev, out_unique_cnt_dev,
-                                 out_pair_tok_dev, out_pair_w_dev, out_num_unique_hits_dev);
+                                 out_pair_tok_dev, out_pair_w_dev, out_num_unique_hits_dev,
+                                 pack_weights_after_ids);
 }
 
 bool moe_combine_post_residual_rmsnorm(float* R_dev,
@@ -3305,6 +3551,56 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
                                  R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev, cpu_out_dev,
                                  has_gpu_mask, has_cpu_mask, inject_dev, next_gamma_dev, xn_out_dev,
                                  hidden, hc, eps);
+}
+
+__global__ void __launch_bounds__(64, 4)
+topk_vals_to_logprobs_kernel(float* __restrict__ vals,
+                             float* __restrict__ out_lse,
+                             uint32_t k) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    float* r = vals + static_cast<size_t>(row) * k;
+    __shared__ float s_v[64];
+    float v = (tid < k) ? r[tid] : -1e30f;
+    if (tid < 64u) s_v[tid] = v;
+    __syncthreads();
+
+    float mx = -1e30f;
+    if (tid == 0u) {
+        for (uint32_t i = 0u; i < k; ++i) mx = fmaxf(mx, s_v[i]);
+        double sum = 0.0;
+        for (uint32_t i = 0u; i < k; ++i) sum += exp(static_cast<double>(s_v[i] - mx));
+        const float lse = mx + static_cast<float>(log(fmax(sum, 1e-30)));
+        s_v[63] = lse;
+        if (out_lse != nullptr) out_lse[row] = lse;
+    }
+    (void) lane;
+    __syncthreads();
+    if (tid < k) {
+        r[tid] = v - s_v[63];
+    }
+}
+
+bool topk_vals_to_logprobs(float* vals_inplace_dev,
+                           float* out_lse_dev,
+                           uint32_t batch,
+                           uint32_t k,
+                           void* stream,
+                           std::string& err) {
+    if (batch == 0u || k == 0u) return true;
+    if (k > 63u) {
+        err = "topk_vals_to_logprobs requires k <= 63";
+        return false;
+    }
+    topk_vals_to_logprobs_kernel<<<batch, 64u, 0, static_cast<cudaStream_t>(stream)>>>(
+        vals_inplace_dev, out_lse_dev, k);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("topk_vals_to_logprobs: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
 }
 
 }  // namespace extensa::models::qwen4_moe::dflash2_kernels

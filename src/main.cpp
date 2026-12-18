@@ -644,6 +644,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
             std::fprintf(stderr, "dflash2 load error: %s\n", err.c_str());
             return 1;
         }
+        drafter.set_shadow_tokenizer(&tok);
         std::fprintf(stderr, "[extensa] dflash2 ready: %.1f MiB VRAM (block=%u, layers=%u, loaded in %.2fs)\n",
                      static_cast<double>(drafter.vram_bytes()) / (1024.0 * 1024.0),
                      drafter.block_size(), drafter.config().num_hidden_layers, drafter.load_sec());
@@ -1096,6 +1097,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
             auto df = std::make_unique<DFlash2Drafter>();
             std::fprintf(stderr, "[extensa] loading DFlash2 drafter from %s...\n", dflash_dir.c_str());
             if (!df->load(dflash_dir, werr)) return nullptr;
+            df->set_shadow_tokenizer(&tok);
             std::fprintf(stderr, "[extensa] dflash2 ready: %.1f MiB VRAM (loaded in %.2fs)\n",
                          static_cast<double>(df->vram_bytes()) / (1024.0 * 1024.0), df->load_sec());
             drafter = std::move(df);

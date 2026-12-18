@@ -3,6 +3,7 @@
 #include "extensa/core/memory.hpp"
 #include "extensa/ops/gemm.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -122,6 +123,55 @@ bool preprocess_image(const RgbImage& img,
                       PreprocessedImage& out,
                       std::string& err,
                       uint64_t max_pixels_override = 0);
+
+// Deterministic, conversation-length-invariant per-image max_pixels cap.
+// Independent of total image count and runtime elastic KV shrink so earlier images in multi-turn
+// sessions keep identical grids, 128-bit ImageSpanKeys, KV prefix hits, and vision embedding hits.
+inline uint64_t compute_stable_image_max_pixels(const VisionConfig& cfg,
+                                                uint32_t max_ctx,
+                                                uint64_t initial_vram_budget_bytes) {
+    const uint64_t patch_px = static_cast<uint64_t>(cfg.patch_size) * cfg.patch_size;
+    const uint64_t ms = cfg.spatial_merge_size;
+    const uint64_t px_per_tok = patch_px * ms * ms;
+    const uint64_t single_img_ctx_tok = std::max<uint64_t>(64ull, static_cast<uint64_t>(max_ctx) / 4ull);
+    uint64_t cap = std::min<uint64_t>(cfg.max_pixels, single_img_ctx_tok * px_per_tok);
+    const uint64_t usable_act = (initial_vram_budget_bytes > (180ull << 20))
+                                    ? (initial_vram_budget_bytes - (180ull << 20))
+                                    : (64ull << 20);
+    const uint64_t max_single_img_patches = std::clamp<uint64_t>(usable_act / 43008ull, 256ull, 16384ull);
+    cap = std::min<uint64_t>(cap, max_single_img_patches * patch_px);
+    return std::max<uint64_t>(cfg.min_pixels, cap);
+}
+
+struct VisionGpuChunk {
+    size_t start{0};
+    size_t count{0};
+    uint32_t total_patches{0};
+};
+
+// Partition per-image patch counts into contiguous GPU ViT batches bounded by `max_batch_patches`.
+// Always places at least one image per chunk so oversized single images still make progress.
+inline std::vector<VisionGpuChunk> plan_vision_gpu_chunks(const std::vector<uint32_t>& image_patches,
+                                                          uint32_t max_batch_patches) {
+    std::vector<VisionGpuChunk> chunks;
+    const uint32_t limit = std::max<uint32_t>(1u, max_batch_patches);
+    size_t i = 0u;
+    while (i < image_patches.size()) {
+        VisionGpuChunk c;
+        c.start = i;
+        c.count = 1u;
+        c.total_patches = image_patches[i];
+        ++i;
+        while (i < image_patches.size() &&
+               static_cast<uint64_t>(c.total_patches) + image_patches[i] <= limit) {
+            c.total_patches += image_patches[i];
+            ++c.count;
+            ++i;
+        }
+        chunks.push_back(c);
+    }
+    return chunks;
+}
 
 // Expand each single <|image_pad|> placeholder in `token_ids` to grid.merged_tokens() copies.
 bool expand_image_pads(std::vector<int32_t>& token_ids,

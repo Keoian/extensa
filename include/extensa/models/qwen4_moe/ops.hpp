@@ -1112,6 +1112,60 @@ bool qsa_prefill_i4_tc_fp8q_bf16_window(const uint8_t* q_fp8_dev,
                                         QsaKvView kv,
                                         bool compact_blocks = true);
 
+// Wave 2 runtime toggles (both default 1; override <0 = env/default, 0 = off, >0 = on):
+bool fuse_router_hc_enabled();
+void fuse_router_hc_set_override(int mode);
+
+bool gdn_fuse_tail_norm_enabled();
+void gdn_fuse_tail_norm_set_override(int mode);
+
+// Wave 2 Deliverable 3: Low-register (REG <= 48) sister-op fusion executed 40x/round at the MLP boundary:
+// Fuses router top-8 (+ optional GPU-hit route planner) + shared_expert_gate BF16 dot product +
+// optional interleaved Q8_16 activation quantizer + optional FP16 activation pre-convert in ONE launch!
+// Eliminates -40 to -120 kernel launches/round with 0 MiB extra VRAM and single read of `mixed_dev`.
+// Supports 1 <= batch <= 8, hidden == 2048. Any optional output group may be nullptr to skip that sub-op.
+bool moe_router_top8_gate_q8_plan_batch(const float* router_logits_dev,
+                                        const float* mixed_dev,
+                                        const uint16_t* shared_expert_gate_bf16_dev,
+                                        int32_t* router_ids_dev,
+                                        float* router_weights_dev,
+                                        float* shared_gate_scalar_dev,
+                                        uint32_t hidden,
+                                        uint32_t batch,
+                                        void* stream,
+                                        std::string& err,
+                                        const int32_t* layer_expert_to_slot_dev = nullptr,
+                                        const uint8_t* cache_base_dev = nullptr,
+                                        uint64_t slot_bytes = 0ull,
+                                        const uint8_t** out_unique_slots_dev = nullptr,
+                                        uint32_t* out_unique_off_dev = nullptr,
+                                        uint32_t* out_unique_cnt_dev = nullptr,
+                                        uint32_t* out_pair_tok_dev = nullptr,
+                                        float* out_pair_w_dev = nullptr,
+                                        uint32_t* out_num_unique_hits_dev = nullptr,
+                                        int8_t* q_even_dev = nullptr,
+                                        int8_t* q_odd_dev = nullptr,
+                                        int32_t* bias12_dev = nullptr,
+                                        float* q8_scales_dev = nullptr,
+                                        uint16_t* out_mixed_f16_dev = nullptr);
+
+// Wave 2 Deliverable 3 (HC sister-op): Fused post-residual + per-stream RMSNorm + inline HC block_inject
+// [4, 8192] BF16 dot product (REG <= 48, 0 MiB extra VRAM, reads R & writes xn ONCE while computing next_inject
+// directly from registers — eliminates block_inject tail CTAs and re-reading 8192 floats of xn!).
+bool gr_post_residual_rmsnorm_inject(float* R_dev,
+                                     const float* block_out_dev,
+                                     const float* prev_inject_dev,
+                                     const float* next_gamma_dev,
+                                     float* xn_out_dev,
+                                     const uint16_t* next_block_inject_bf16_dev,
+                                     float* next_inject_out_dev,
+                                     uint32_t hidden,
+                                     uint32_t hc,
+                                     float eps,
+                                     void* stream,
+                                     std::string& err,
+                                     uint32_t batch = 1);
+
 // MoE router (batched across `batch` tokens): softmax over 256 logits, top-8, renormalized to sum to 1.
 bool moe_router_top8(const float* logits_dev,
                      int32_t* ids_dev,

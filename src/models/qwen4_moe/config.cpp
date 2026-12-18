@@ -131,6 +131,12 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     const uint64_t q_mult = fp8_dense ? 1 : 2;
     const bool reclaim = fp8_dense && vram_reclaim_enabled();
     const bool reclaim_weights = reclaim && vram_reclaim_weights_enabled();
+    const bool reclaim_v2 = reclaim && []() {
+        if (const char* v = std::getenv("EXTENSA_VRAM_RECLAIM_V2"); v != nullptr && v[0] != '\0') {
+            return std::atoi(v) != 0;
+        }
+        return true;
+    }();
     const uint64_t gdn_mat = (static_cast<uint64_t>(S::kNumGdnLayers) *
                              (S::kGdnQkvDim + S::kGdnValDim + S::kGdnValDim) * S::kHiddenSize * q6_num) / q6_den;
     const uint64_t qsa_qo_weights = static_cast<uint64_t>(S::kNumQsaLayers) *
@@ -161,9 +167,15 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
                                        static_cast<uint64_t>(S::kNumLayers) * (2ull * S::kSharedInter + S::kHiddenSize) * sizeof(float))
                                     : ((shared_weights * mxfp8_num) / mxfp8_den);
     const uint64_t lm_head_mat = (static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * q6_num) / q6_den;
-    // Tightened small BF16/F32 tensors: 82 MiB baseline -> 58 MiB when router_gate is Q6_32 (-24.4 MiB = +14 slots!).
+    // Tightened small BF16/F32 tensors + Q6 row scales (verified exact usage: 80.7 MiB default, 56.35 MiB with reclaim_weights):
+    // Reclaim V2 trims slack safely (82 -> 81 MiB default, 58 -> 56.75 MiB with reclaim_weights; >= 300 KiB safety margin).
     const uint64_t nvfp4_align_slack = nvfp4.any() ? (256ull << 10) : 0ull;
-    const uint64_t small_bf16_and_scales = (fp8_dense ? (reclaim_weights ? (58ull << 20) : (82ull << 20)) : (128ull << 20)) + nvfp4_align_slack;
+    const uint64_t small_bf16_base = fp8_dense
+        ? (reclaim_weights
+               ? (reclaim_v2 ? ((56ull << 20) + (768ull << 10)) : (58ull << 20))
+               : (reclaim_v2 ? (81ull << 20) : (82ull << 20)))
+        : (128ull << 20);
+    const uint64_t small_bf16_and_scales = small_bf16_base + nvfp4_align_slack;
     p.dense_vram_bytes = gdn_mat + qsa_mat + hc_mat + shared_mat + lm_head_mat + small_bf16_and_scales;
 
     // Phase 9B GDN recurrent state: FP16 transposed (30 MiB across 30 layers) or FP32 fallback (60 MiB) + conv ring (4 MiB)
@@ -183,7 +195,13 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     // Runtime activations + scratch (with headroom for batched prefill).
     // B6 VRAM reclaim drops d_verify_gdn_qkv_ (-15.0 MiB), trims d_decode_pcie_stage_ (-3.38 MiB),
     // and shrinks DFlash2 KV ring BF16 -> INT8 (-5.16 MiB) = -23.54 MiB total.
-    p.workspace_vram_bytes = reclaim ? (24ull << 20) : (48ull << 20);
+    // Reclaim V2 (EXTENSA_VRAM_RECLAIM_V2=1) aliases d_decode_pcie_stage_ inside lifetime-disjoint d_logits_
+    // (-3.38 MiB, expanding staging 2 -> 4 slots for free) and trims runtime_vram_ scratch slack (-1.50 MiB).
+    p.workspace_vram_bytes = reclaim ? (reclaim_v2 ? (19ull << 20) : (24ull << 20)) : (48ull << 20);
+
+    const bool use_sc6 = sc6_scales_enabled() && (dev.cc_major == 0 || dev.cc_major >= 7);
+    p.sc6_scales = use_sc6;
+    p.expert_slot_bytes = use_sc6 ? S::kSc6ExpertSlotBytes : S::kExpertSlotBytes;
 
     const uint64_t fixed_vram = p.dense_vram_bytes + p.gdn_state_vram_bytes + p.qsa_kv_vram_bytes +
                                 p.workspace_vram_bytes + p.headroom_vram_bytes;
@@ -193,12 +211,12 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
         const uint64_t max_kv_pages = (static_cast<uint64_t>(ctx_tokens) + 1023ull) / 1024ull;
         const uint64_t slots_per_kv_page = q4_kv ? 4ull : 7ull;
         const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * slots_per_kv_page;
-        const uint32_t slots = static_cast<uint32_t>(std::min<uint64_t>(pool / S::kExpertSlotBytes, max_pool_slots));
+        const uint32_t slots = static_cast<uint32_t>(std::min<uint64_t>(pool / p.expert_slot_bytes, max_pool_slots));
         p.expert_cache_slots = slots;
-        p.expert_cache_vram_bytes = static_cast<uint64_t>(slots) * S::kExpertSlotBytes;
+        p.expert_cache_vram_bytes = static_cast<uint64_t>(slots) * p.expert_slot_bytes;
     }
 
-    p.pinned_experts_ram_bytes = static_cast<uint64_t>(S::kTotalExperts) * S::kExpertSlotBytes;
+    p.pinned_experts_ram_bytes = static_cast<uint64_t>(S::kTotalExperts) * p.expert_slot_bytes;
     p.host_embed_ram_bytes = static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * 2;
     p.ple_ssd_bytes = 20480500000ull;  // ~19.07 GiB (exact value updated from archive in inspect/load)
     return p;
@@ -236,9 +254,10 @@ void print_memory_plan(const MemoryPlan& p, const DeviceInfo& dev) {
                 p.ctx_tokens / 1024, p.q4_kv ? "INT4 elastic" : "INT8 elastic", mib(p.qsa_kv_vram_bytes),
                 p.q4_kv ? 4u : 7u);
     std::printf("  [VRAM] Workspace / scratch:       %6.1f MiB\n", mib(p.workspace_vram_bytes));
-    std::printf("  [VRAM] Unified Expert Cache:      %6.2f GiB (%u / %u slots = %.1f%%)\n",
+    std::printf("  [VRAM] Unified Expert Cache:      %6.2f GiB (%u / %u slots = %.1f%%%s)\n",
                 gib(p.expert_cache_vram_bytes), p.expert_cache_slots, Qwen4A3BShape::kTotalExperts,
-                100.0 * p.expert_cache_slots / Qwen4A3BShape::kTotalExperts);
+                100.0 * p.expert_cache_slots / Qwen4A3BShape::kTotalExperts,
+                p.sc6_scales ? ", SC6" : "");
     std::printf("  [VRAM] Planned Total / Headroom:  %6.2f GiB / %.0f MiB\n", gib(total_vram_used), mib(p.headroom_vram_bytes));
     std::printf("  [RAM ] Pinned NVFP4 Experts:      %6.2f GiB (GPU-mapped for dual-bus CPU+PCIe)\n", gib(p.pinned_experts_ram_bytes));
     std::printf("  [RAM ] Host embed_tokens (BF16):  %6.2f GiB\n", gib(p.host_embed_ram_bytes));

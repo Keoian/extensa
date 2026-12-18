@@ -93,6 +93,40 @@ struct LayerWeights {
     uint16_t* shared_expert_gate{nullptr};  // BF16 [1, 2048]
 };
 
+// Active per-expert slot geometry (either legacy 8-bit UE4M3 scales or SC6 lossless 6-bit scales).
+struct ExpertSlotLayout {
+    bool sc6{false};
+    uint64_t slot_bytes{Qwen4A3BShape::kExpertSlotBytes};
+    uint64_t gate_data_off{Qwen4A3BShape::kGateDataOff};
+    uint64_t gate_scale_off{Qwen4A3BShape::kGateScaleOff};
+    uint64_t gate_scale_bytes{Qwen4A3BShape::kGateScaleBytes};
+    uint64_t up_data_off{Qwen4A3BShape::kUpDataOff};
+    uint64_t up_scale_off{Qwen4A3BShape::kUpScaleOff};
+    uint64_t up_scale_bytes{Qwen4A3BShape::kUpScaleBytes};
+    uint64_t down_data_off{Qwen4A3BShape::kDownDataOff};
+    uint64_t down_scale_off{Qwen4A3BShape::kDownScaleOff};
+    uint64_t down_scale_bytes{Qwen4A3BShape::kDownScaleBytes};
+    uint64_t meta_off{Qwen4A3BShape::kMetaOff};
+
+    static constexpr ExpertSlotLayout legacy_u8() { return ExpertSlotLayout{}; }
+    static constexpr ExpertSlotLayout packed_sc6() {
+        ExpertSlotLayout l{};
+        l.sc6 = true;
+        l.slot_bytes = Qwen4A3BShape::kSc6ExpertSlotBytes;
+        l.gate_data_off = Qwen4A3BShape::kSc6GateDataOff;
+        l.gate_scale_off = Qwen4A3BShape::kSc6GateScaleOff;
+        l.gate_scale_bytes = Qwen4A3BShape::kGateScaleSc6Bytes;
+        l.up_data_off = Qwen4A3BShape::kSc6UpDataOff;
+        l.up_scale_off = Qwen4A3BShape::kSc6UpScaleOff;
+        l.up_scale_bytes = Qwen4A3BShape::kUpScaleSc6Bytes;
+        l.down_data_off = Qwen4A3BShape::kSc6DownDataOff;
+        l.down_scale_off = Qwen4A3BShape::kSc6DownScaleOff;
+        l.down_scale_bytes = Qwen4A3BShape::kDownScaleSc6Bytes;
+        l.meta_off = Qwen4A3BShape::kSc6MetaOff;
+        return l;
+    }
+};
+
 struct Qwen4Weights {
     Qwen4Weights();
     ~Qwen4Weights();
@@ -117,9 +151,17 @@ struct Qwen4Weights {
     float* ple_norm_query{nullptr};// F32 [8192] (+1.0f)
 
     uint32_t expert_cache_slots{0};
+    ExpertSlotLayout expert_layout{ExpertSlotLayout::legacy_u8()};
+    std::vector<uint8_t> expert_cpu_only;                      // [kTotalExperts]: 1 for rare SC6 span>63 outliers
+    std::vector<std::unique_ptr<uint8_t[]>> sc6_outlier_scales_;  // Persistent raw 8-bit [gate,up,down] for outliers
+    uint32_t sc6_outlier_count{0};
     DenseNvfp4Policy nvfp4_policy{};
     double dense_load_sec{0.0};
     double experts_load_sec{0.0};
+
+    bool is_expert_cpu_only(uint32_t gid) const {
+        return gid < expert_cpu_only.size() && expert_cpu_only[gid] != 0u;
+    }
 
     // Set before load(): ExpertStoreMode::Mmap maps experts from a derived cache file instead of host RAM.
     ExpertStoreOptions expert_store;

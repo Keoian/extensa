@@ -2377,14 +2377,15 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
                                      float* gate_scalar_dev,
                                      uint32_t batch,
                                      void* stream,
-                                     std::string& err) {
+                                     std::string& err,
+                                     bool x_f16_ready) {
     if (batch == 0u) return true;
     if (gate_w.bf16_ref == nullptr && up_w.bf16_ref == nullptr && down_w.bf16_ref == nullptr &&
         gate_w.is_nvfp4() && up_w.is_nvfp4() && down_w.is_nvfp4()) {
         return shared_expert_fused_nvfp4_batch(
             gate_w.as_nvfp4(), up_w.as_nvfp4(), down_w.as_nvfp4(),
             expert_gate_bf16, x_dev, x_f16_dev, inter_f16_dev, out_dev, gate_scalar_dev,
-            batch, stream, err, /*apply_sigmoid_gate=*/false);
+            batch, stream, err, /*apply_sigmoid_gate=*/false, x_f16_ready);
     }
     if (batch > 16u || (gate_w.cols & 31u) != 0 || (gate_w.rows & 31u) != 0 ||
         up_w.rows != gate_w.rows || up_w.cols != gate_w.cols ||
@@ -2399,8 +2400,10 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
             gate_w, up_w, down_w, expert_gate_bf16, x_dev, x_f16_dev, inter_f16_dev, out_dev, gate_scalar_dev, batch, cs, err);
     }
     const uint32_t total_x = batch * gate_w.cols;
-    // Always populate x_f16_dev (reused by nvfp4_experts_batch_grouped with x_f16_ready=true!).
-    f32_to_f16_vec_kernel<<<(total_x + 1023u) / 1024u, 256u, 0, cs>>>(x_dev, x_f16_dev, total_x);
+    // Populate x_f16_dev unless already emitted by hc_read_fused_q6_fp8_batch (reused by nvfp4_experts_batch_grouped!).
+    if (!x_f16_ready) {
+        f32_to_f16_vec_kernel<<<(total_x + 1023u) / 1024u, 256u, 0, cs>>>(x_dev, x_f16_dev, total_x);
+    }
 
     if (gate_w.bf16_ref != nullptr && up_w.bf16_ref != nullptr && down_w.bf16_ref != nullptr) {
         const uint32_t n_gu_blocks = (gate_w.rows + 3u) / 4u;

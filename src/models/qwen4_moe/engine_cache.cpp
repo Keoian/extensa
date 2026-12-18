@@ -19,10 +19,243 @@
 
 namespace extensa::models::qwen4_moe {
 
+bool prefix_logit_cache_enabled() {
+    if (const char* env = std::getenv("EXTENSA_PREFIX_LOGIT_CACHE"); env && env[0] != '\0') {
+        return !(env[0] == '0' && env[1] == '\0');
+    }
+    return true;
+}
+
+bool prefix_no_oversplit_enabled() {
+    if (const char* env = std::getenv("EXTENSA_PREFIX_NO_OVERSPLIT"); env && env[0] != '\0') {
+        return !(env[0] == '0' && env[1] == '\0');
+    }
+    return true;
+}
+
+bool prefill_s57_pace_enabled() {
+    if (const char* env = std::getenv("EXTENSA_PREFILL_S57_PACE"); env && env[0] != '\0') {
+        return !(env[0] == '0' && env[1] == '\0');
+    }
+    return true;
+}
+
+std::vector<uint32_t> compact_prefill_ckpt_bounds(uint32_t start_off,
+                                                  uint32_t prompt_len,
+                                                  uint32_t sys_prefix_hint,
+                                                  const std::vector<uint32_t>& sorted_unique_bounds,
+                                                  bool no_oversplit) {
+    std::vector<uint32_t> out;
+    if (start_off >= prompt_len || sorted_unique_bounds.empty()) return out;
+
+    if (!no_oversplit) {
+        uint32_t cur = start_off;
+        for (uint32_t b : sorted_unique_bounds) {
+            if (b <= cur || b >= prompt_len) continue;
+            const bool is_sys = (b == sys_prefix_hint);
+            if (!is_sys && (b - cur) < 128u) continue;
+            out.push_back(b);
+            cur = b;
+        }
+        return out;
+    }
+
+    // Cold/multi-turn no-oversplit compaction:
+    // Keep AT MOST ONE high-value intermediate boundary strictly inside (start_off, prompt_len),
+    // preferring the deepest meaningful boundary (pre-last-user-message / near-tail checkpoint)
+    // so multi-turn cold prompts execute in <= 2 contiguous forward_batch() calls instead of
+    // streaming 13 GB of PCIe experts per historical turn!
+    uint32_t best_bound = 0u;
+    for (uint32_t b : sorted_unique_bounds) {
+        if (b <= start_off || b >= prompt_len) continue;
+        const bool is_sys = (b == sys_prefix_hint);
+        const uint32_t min_prefix_delta = is_sys ? 8u : 64u;
+        if ((b - start_off) < min_prefix_delta) continue;
+        if ((prompt_len - b) < 8u) continue;
+        best_bound = b;  // sorted ascending -> deepest valid boundary wins
+    }
+    if (best_bound > start_off && best_bound < prompt_len) {
+        out.push_back(best_bound);
+    }
+    return out;
+}
+
+namespace {
+
+std::string logit_sidecar_path(const std::string& dir, uint64_t token_hash, size_t token_len) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "logits_%016llx_%zu.exlg",
+                  static_cast<unsigned long long>(token_hash), token_len);
+    if (dir.empty()) return std::string(buf);
+    const char last = dir.back();
+    if (last == '/' || last == '\\') return dir + buf;
+    return dir + "/" + buf;
+}
+
+}  // namespace
+
+void PrefixLogitCache::clear() {
+    entries_.clear();
+    lru_seq_ = 0u;
+    hits_ = 0u;
+    misses_ = 0u;
+}
+
+void PrefixLogitCache::store(const std::vector<int32_t>& tokens, const float* logits, size_t vocab_size) {
+    if (tokens.empty() || logits == nullptr || vocab_size == 0u || max_entries_ == 0u) return;
+    const uint64_t h = hash_token_prefix(tokens.data(), tokens.size());
+    for (auto& e : entries_) {
+        if (e.token_hash == h && e.tokens == tokens) {
+            e.logits.assign(logits, logits + vocab_size);
+            e.last_used_seq = ++lru_seq_;
+            return;
+        }
+    }
+    if (entries_.size() >= max_entries_) {
+        auto victim = std::min_element(entries_.begin(), entries_.end(),
+                                       [](const Entry& a, const Entry& b) { return a.last_used_seq < b.last_used_seq; });
+        if (victim != entries_.end()) {
+            victim->token_hash = h;
+            victim->tokens = tokens;
+            victim->logits.assign(logits, logits + vocab_size);
+            victim->last_used_seq = ++lru_seq_;
+            return;
+        }
+    }
+    Entry ne;
+    ne.token_hash = h;
+    ne.tokens = tokens;
+    ne.logits.assign(logits, logits + vocab_size);
+    ne.last_used_seq = ++lru_seq_;
+    entries_.push_back(std::move(ne));
+}
+
+const std::vector<float>* PrefixLogitCache::find_exact(const std::vector<int32_t>& tokens) {
+    if (tokens.empty()) {
+        ++misses_;
+        return nullptr;
+    }
+    const uint64_t h = hash_token_prefix(tokens.data(), tokens.size());
+    for (auto& e : entries_) {
+        if (e.token_hash == h && e.tokens == tokens) {
+            e.last_used_seq = ++lru_seq_;
+            ++hits_;
+            return &e.logits;
+        }
+    }
+    ++misses_;
+    return nullptr;
+}
+
+uint64_t PrefixLogitCache::ram_bytes() const {
+    uint64_t b = 0u;
+    for (const auto& e : entries_) {
+        b += e.tokens.size() * sizeof(int32_t) + e.logits.size() * sizeof(float);
+    }
+    return b;
+}
+
+bool PrefixLogitCache::save_to_disk(const std::string& dir,
+                                    uint64_t fingerprint,
+                                    const std::vector<int32_t>& tokens,
+                                    const float* logits,
+                                    size_t vocab_size,
+                                    std::string& err) const {
+    if (dir.empty() || tokens.empty() || logits == nullptr || vocab_size == 0u) return true;
+    const uint64_t h = hash_token_prefix(tokens.data(), tokens.size());
+    const std::string final_path = logit_sidecar_path(dir, h, tokens.size());
+    const std::string tmp_path = final_path + ".tmp";
+
+    FastHash64 csum(0x517cc1b727220a95ull);
+    csum.update(tokens.data(), tokens.size() * sizeof(int32_t));
+    csum.update(logits, vocab_size * sizeof(float));
+    const uint64_t checksum = csum.finish();
+
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        err = "failed to open logit sidecar for write: " + tmp_path;
+        return false;
+    }
+    const char magic[8] = {'E', 'X', 'L', 'G', '0', '0', '0', '1'};
+    const uint32_t tok_cnt = static_cast<uint32_t>(tokens.size());
+    const uint32_t voc_cnt = static_cast<uint32_t>(vocab_size);
+    ofs.write(magic, 8);
+    ofs.write(reinterpret_cast<const char*>(&fingerprint), sizeof(fingerprint));
+    ofs.write(reinterpret_cast<const char*>(&h), sizeof(h));
+    ofs.write(reinterpret_cast<const char*>(&tok_cnt), sizeof(tok_cnt));
+    ofs.write(reinterpret_cast<const char*>(&voc_cnt), sizeof(voc_cnt));
+    ofs.write(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
+    ofs.write(reinterpret_cast<const char*>(tokens.data()),
+              static_cast<std::streamsize>(tokens.size() * sizeof(int32_t)));
+    ofs.write(reinterpret_cast<const char*>(logits),
+              static_cast<std::streamsize>(vocab_size * sizeof(float)));
+    ofs.close();
+    if (!ofs) {
+        std::remove(tmp_path.c_str());
+        err = "failed to write logit sidecar: " + tmp_path;
+        return false;
+    }
+    if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        err = "failed to rename logit sidecar into place: " + final_path;
+        return false;
+    }
+    return true;
+}
+
+bool PrefixLogitCache::load_from_disk(const std::string& dir,
+                                      uint64_t fingerprint,
+                                      const std::vector<int32_t>& tokens,
+                                      size_t expected_vocab,
+                                      std::vector<float>& out_logits) const {
+    out_logits.clear();
+    if (dir.empty() || tokens.empty() || expected_vocab == 0u) return false;
+    const uint64_t h = hash_token_prefix(tokens.data(), tokens.size());
+    const std::string path = logit_sidecar_path(dir, h, tokens.size());
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return false;
+
+    char magic[8]{};
+    uint64_t file_fp = 0u, file_h = 0u, file_csum = 0u;
+    uint32_t tok_cnt = 0u, voc_cnt = 0u;
+    ifs.read(magic, 8);
+    ifs.read(reinterpret_cast<char*>(&file_fp), sizeof(file_fp));
+    ifs.read(reinterpret_cast<char*>(&file_h), sizeof(file_h));
+    ifs.read(reinterpret_cast<char*>(&tok_cnt), sizeof(tok_cnt));
+    ifs.read(reinterpret_cast<char*>(&voc_cnt), sizeof(voc_cnt));
+    ifs.read(reinterpret_cast<char*>(&file_csum), sizeof(file_csum));
+    if (!ifs || std::memcmp(magic, "EXLG0001", 8) != 0 || file_fp != fingerprint || file_h != h ||
+        tok_cnt != tokens.size() || voc_cnt != expected_vocab) {
+        return false;
+    }
+    std::vector<int32_t> file_toks(tok_cnt);
+    ifs.read(reinterpret_cast<char*>(file_toks.data()),
+             static_cast<std::streamsize>(file_toks.size() * sizeof(int32_t)));
+    if (!ifs || file_toks != tokens) return false;
+
+    out_logits.resize(expected_vocab);
+    ifs.read(reinterpret_cast<char*>(out_logits.data()),
+             static_cast<std::streamsize>(out_logits.size() * sizeof(float)));
+    if (!ifs) {
+        out_logits.clear();
+        return false;
+    }
+    FastHash64 csum(0x517cc1b727220a95ull);
+    csum.update(file_toks.data(), file_toks.size() * sizeof(int32_t));
+    csum.update(out_logits.data(), out_logits.size() * sizeof(float));
+    if (csum.finish() != file_csum) {
+        out_logits.clear();
+        return false;
+    }
+    return true;
+}
+
 bool Qwen4Engine::configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts,
                                               uint64_t model_fingerprint,
                                               std::string& err) {
     disk_cache_.close();
+    disk_cache_dir_.clear();
+    disk_cache_fingerprint_ = 0ull;
     has_stream_saved_ = false;
     last_stream_save_tokens_ = 0u;
     if (!opts.enabled()) return true;
@@ -34,7 +267,10 @@ bool Qwen4Engine::configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts
     ctx.kv_page_bytes = kv_page_bytes();
     ctx.dflash_ring_bytes = drafter_ ? drafter_->ring_checkpoint_bytes() : 0ull;
     ctx.check_dflash_bytes = true;
-    return disk_cache_.open(opts, ctx, err);
+    if (!disk_cache_.open(opts, ctx, err)) return false;
+    disk_cache_dir_ = opts.dir;
+    disk_cache_fingerprint_ = model_fingerprint;
+    return true;
 }
 
 bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushed) {
@@ -61,6 +297,16 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
     const bool ok = flush_radix_leaves_to_disk(radix_cache_, disk_cache_, ferr, &leaf_flushed,
                                                /*prune_superseded_ancestors=*/true);
     flushed += leaf_flushed;
+    // Also persist raw 992 KB boundary logit sidecars for cached leaf checkpoints on disk!
+    if (prefix_logit_cache_enabled() && !disk_cache_dir_.empty()) {
+        for (const auto& le : prefix_logit_cache_.entries()) {
+            if (le.tokens.size() >= disk_cache_.min_persist_tokens() && !le.logits.empty()) {
+                std::string lerr;
+                (void) prefix_logit_cache_.save_to_disk(disk_cache_dir_, disk_cache_fingerprint_,
+                                                        le.tokens, le.logits.data(), le.logits.size(), lerr);
+            }
+        }
+    }
     if (out_flushed) *out_flushed = flushed;
     if (flushed > 0u) {
         const auto rc = radix_cache_stats();
@@ -268,6 +514,147 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     return true;
 }
 
+PrefixCheckpoint* Qwen4Engine::find_longest_multimodal_checkpoint(const std::vector<int32_t>& prompt,
+                                                                  const std::vector<ImageSpanKey>& prompt_spans,
+                                                                  bool allow_exact) {
+    if (prompt.empty() || multimodal_checkpoints_.empty()) return nullptr;
+    PrefixCheckpoint* best = nullptr;
+    for (auto& cp : multimodal_checkpoints_) {
+        if (!cp || cp->tokens.empty() || cp->image_spans.empty()) continue;
+        const size_t len = cp->tokens.size();
+        if (len > prompt.size() || (!allow_exact && len == prompt.size())) continue;
+        if (best && len <= best->tokens.size()) continue;
+        if (!std::equal(cp->tokens.begin(), cp->tokens.end(), prompt.begin())) continue;
+        if (!image_spans_match_prefix(cp->image_spans, prompt_spans, len)) continue;
+        best = cp.get();
+    }
+    if (best) {
+        best->last_used_seq = radix_cache_.next_lru();
+    }
+    return best;
+}
+
+bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err) {
+    using KV = kernels::QsaKvView;
+    if (!has_multimodal_history_ || history_tokens_.empty() || pos_ <= 0 || history_image_spans_.empty()) {
+        return true;
+    }
+    if (!sync_commit_stream(err)) return false;
+    if (!cuda_stream_sync(stream_, err)) return false;
+
+    const uint32_t n_pages = (static_cast<uint32_t>(pos_) + KV::kPageTokens - 1u) / KV::kPageTokens;
+    if (n_pages > allocated_kv_pages_) return true;
+
+    // If this exact multimodal prefix is already checkpointed, just bump its LRU!
+    for (auto& existing : multimodal_checkpoints_) {
+        if (existing && existing->tokens.size() == history_tokens_.size() &&
+            existing->image_spans == history_image_spans_ &&
+            std::equal(existing->tokens.begin(), existing->tokens.end(), history_tokens_.begin())) {
+            existing->last_used_seq = radix_cache_.next_lru();
+            return true;
+        }
+    }
+
+    // Deduplicate completed 1,024-token KV pages against the deepest matching ancestor checkpoint
+    // in either multimodal_checkpoints_ or pure-text radix_cache_ (strictly before first vision token).
+    PrefixCheckpoint* parent_cp = find_longest_multimodal_checkpoint(history_tokens_, history_image_spans_, false);
+    const size_t first_img = history_image_spans_.front().start_pos;
+    if (first_img > 0u) {
+        std::vector<int32_t> text_prefix(history_tokens_.begin(),
+                                         history_tokens_.begin() + static_cast<ptrdiff_t>(first_img));
+        PrefixCheckpoint* text_parent = radix_cache_.find_longest_prefix(text_prefix, /*allow_exact=*/true);
+        if (text_parent && (!parent_cp || text_parent->tokens.size() > parent_cp->tokens.size())) {
+            parent_cp = text_parent;
+        }
+    }
+
+    uint32_t shared_full_pages = 0u;
+    if (parent_cp && parent_cp->pos > 0) {
+        shared_full_pages = std::min<uint32_t>(
+            n_pages, std::min<uint32_t>(static_cast<uint32_t>(parent_cp->pos) / KV::kPageTokens,
+                                        static_cast<uint32_t>(parent_cp->kv_page_data.size())));
+    }
+    const uint64_t page_bytes = kv_page_bytes();
+    const uint64_t layer_stride = kv_layer_stride();
+    const uint64_t idx_pool_off = kv_idx_pool_off();
+    const uint64_t idx_layer_stride = kv_idx_layer_stride();
+    const uint32_t new_pages = n_pages - shared_full_pages;
+    const uint64_t new_bytes = state_zero_bytes_ + static_cast<uint64_t>(new_pages) * page_bytes;
+
+    const HostMemInfo hmem = query_host_mem_info();
+    const uint64_t ram_cap =
+        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30)) ? (384ull << 20) : kMaxCheckpointRamBytes;
+    const bool fits_ram =
+        (new_bytes <= ram_cap) &&
+        (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20));
+    if (!fits_ram) return true;
+
+    // Enforce small multimodal RAM cap (evict oldest multimodal entry when full, never touching parent_cp).
+    while (multimodal_checkpoints_.size() >= kMaxMultimodalCheckpoints) {
+        size_t victim = multimodal_checkpoints_.size();
+        uint64_t oldest_seq = UINT64_MAX;
+        for (size_t i = 0; i < multimodal_checkpoints_.size(); ++i) {
+            auto& c = multimodal_checkpoints_[i];
+            if (!c || c.get() == parent_cp) continue;
+            if (c->last_used_seq < oldest_seq) {
+                oldest_seq = c->last_used_seq;
+                victim = i;
+            }
+        }
+        if (victim >= multimodal_checkpoints_.size()) break;
+        multimodal_checkpoints_.erase(multimodal_checkpoints_.begin() + static_cast<ptrdiff_t>(victim));
+    }
+
+    auto cp = std::make_unique<PrefixCheckpoint>();
+    cp->tokens = history_tokens_;
+    cp->pos = pos_;
+    cp->rope_delta = rope_delta_;
+    cp->prev_tok1 = prev_tok1_;
+    cp->prev_tok2 = prev_tok2_;
+    cp->image_spans = history_image_spans_;
+    cp->last_used_seq = radix_cache_.next_lru();
+    cp->state_bytes.resize(state_zero_bytes_);
+    if (!cuda_copy_d2h_async(cp->state_bytes.data(), d_state_base_, state_zero_bytes_, stream_, err)) return false;
+    if (drafter_) {
+        if (!drafter_->flush_pending_commit(stream_, err)) return false;
+        if (!drafter_->save_ring_checkpoint(cp->dflash_ring_bytes, stream_, err)) return false;
+    }
+    cp->kv_pages = n_pages;
+    cp->kv_page_data.resize(n_pages);
+    for (uint32_t p = 0; p < shared_full_pages; ++p) {
+        cp->kv_page_data[p] = parent_cp->kv_page_data[p];
+    }
+    for (uint32_t p = shared_full_pages; p < n_pages; ++p) {
+        auto pg = std::make_shared<std::vector<uint8_t>>(page_bytes);
+        if (kv_pages_[p].in_vram) {
+            if (!cuda_copy_d2h_async(pg->data(), kv_pages_[p].dev_ptr, page_bytes, stream_, err)) return false;
+        } else if (kv_pages_[p].host_ptr) {
+            std::memcpy(pg->data(), kv_pages_[p].host_ptr, page_bytes);
+            if (kv_pages_[p].idx_vram_ptr != nullptr) {
+                for (uint32_t ql = 0u; ql < Qwen4A3BShape::kNumQsaLayers; ++ql) {
+                    const uint8_t* src_idx = kv_pages_[p].idx_vram_ptr + static_cast<size_t>(ql) * idx_layer_stride;
+                    uint8_t* dst_idx = pg->data() + static_cast<size_t>(ql) * layer_stride + idx_pool_off;
+                    if (!cuda_copy_d2h_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) return false;
+                }
+            } else if (kv_pages_[p].idx_host_ptr != nullptr) {
+                const auto* idx_src = static_cast<const uint8_t*>(kv_pages_[p].idx_host_ptr);
+                for (uint32_t ql = 0u; ql < Qwen4A3BShape::kNumQsaLayers; ++ql) {
+                    std::memcpy(pg->data() + static_cast<size_t>(ql) * layer_stride + idx_pool_off,
+                                idx_src + static_cast<size_t>(ql) * idx_layer_stride,
+                                static_cast<size_t>(idx_layer_stride));
+                }
+            }
+        } else if (kv_pages_[p].nvme_slot >= 0) {
+            if (!read_live_kv_page(p, pg->data(), err)) return false;
+        }
+        cp->kv_page_data[p] = std::move(pg);
+    }
+    if (!cuda_stream_sync(stream_, err)) return false;
+
+    multimodal_checkpoints_.push_back(std::move(cp));
+    return true;
+}
+
 bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                                           bool allow_exact,
                                           uint32_t min_len_exclusive,
@@ -336,6 +723,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         pos_ = info.pos;
         rope_delta_ = 0;
         has_multimodal_history_ = false;
+        history_image_spans_.clear();
         prev_tok1_ = info.prev_tok1;
         prev_tok2_ = info.prev_tok2;
         if (drafter_) {
@@ -437,8 +825,9 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     history_tokens_ = cp.tokens;
     ngram_rebuild();
     pos_ = cp.pos;
-    rope_delta_ = 0;
-    has_multimodal_history_ = false;
+    rope_delta_ = cp.rope_delta;
+    has_multimodal_history_ = !cp.image_spans.empty();
+    history_image_spans_ = cp.image_spans;
     prev_tok1_ = cp.prev_tok1;
     prev_tok2_ = cp.prev_tok2;
     cp.last_used_seq = radix_cache_.next_lru();
@@ -546,14 +935,17 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
         if (!std::isfinite(s) || s < 0.0f) s = 0.0f;
     }
 
-    // Sort all 10,240 experts by descending historical frequency
-    std::vector<uint32_t> order(S::kTotalExperts);
-    std::iota(order.begin(), order.end(), 0u);
+    // Sort all 10,240 experts by descending historical frequency (skipping rare SC6 CPU-only outliers!)
+    std::vector<uint32_t> order;
+    order.reserve(S::kTotalExperts);
+    for (uint32_t gid = 0; gid < S::kTotalExperts; ++gid) {
+        if (!w_->is_expert_cpu_only(gid)) order.push_back(gid);
+    }
     std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return scores[a] > scores[b]; });
 
     const uint32_t n_slots = active_expert_slots_;
     uint32_t to_load = 0;
-    while (to_load < n_slots && to_load < S::kTotalExperts && scores[order[to_load]] > 0.0f) ++to_load;
+    while (to_load < n_slots && to_load < order.size() && scores[order[to_load]] > 0.0f) ++to_load;
     if (to_load == 0) return true;
 
     const float max_sc = scores[order[0]];
@@ -579,6 +971,7 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
 
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
+    const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
 
     // --expert-store mmap (MADV_RANDOM): pipeline readahead with a bounded sliding window (~54 MiB)
     // so large warm caches do not over-prefetch and evict early pages before the copy loop reaches them.
@@ -587,8 +980,8 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     if (file_backed) {
         const uint32_t init_n = std::min(to_load, kWarmLookahead);
         for (uint32_t slot = 0; slot < init_n; ++slot) {
-            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot]) * S::kExpertSlotBytes,
-                                               S::kExpertSlotBytes);
+            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot]) * slot_bytes,
+                                               slot_bytes);
         }
     }
 
@@ -597,22 +990,22 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     uint32_t bounce_seq = 0u;
     for (uint32_t slot = 0; slot < to_load; ++slot) {
         if (file_backed && slot + kWarmLookahead < to_load) {
-            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot + kWarmLookahead]) * S::kExpertSlotBytes,
-                                               S::kExpertSlotBytes);
+            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot + kWarmLookahead]) * slot_bytes,
+                                               slot_bytes);
         }
         const uint32_t gid = order[slot];
-        const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+        const uint64_t exp_off = static_cast<uint64_t>(gid) * slot_bytes;
         const uint8_t* src_host = host_base + exp_off;
-        uint8_t* dst_vram = cache_base + static_cast<uint64_t>(slot) * S::kExpertSlotBytes;
-        if (w_->pinned_experts.is_range_fully_pinned(exp_off, S::kExpertSlotBytes)) {
-            if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, S::kExpertSlotBytes, copy_stream_, err)) return false;
+        uint8_t* dst_vram = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
+        if (w_->pinned_experts.is_range_fully_pinned(exp_off, slot_bytes)) {
+            if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, slot_bytes, copy_stream_, err)) return false;
         } else {
             auto& ps = promo_ring_[bounce_seq % kPromoRing];
             if (bounce_seq >= kPromoRing) {
                 if (!cuda_event_sync(ps.ev_done, err)) return false;
             }
-            std::memcpy(ps.h_bounce, src_host, S::kExpertSlotBytes);
-            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, S::kExpertSlotBytes, copy_stream_, err)) return false;
+            std::memcpy(ps.h_bounce, src_host, slot_bytes);
+            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, slot_bytes, copy_stream_, err)) return false;
             if (!cuda_event_record(ps.ev_done, copy_stream_, err)) return false;
             ++bounce_seq;
         }
@@ -623,8 +1016,8 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     // B5: Free duplicate OS page cache for all VRAM-resident experts (~5.45 GiB on 16 GB laptops).
     if (file_backed) {
         for (uint32_t slot = 0; slot < to_load; ++slot) {
-            w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(order[slot]) * S::kExpertSlotBytes,
-                                               S::kExpertSlotBytes);
+            w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(order[slot]) * slot_bytes,
+                                               slot_bytes);
         }
     }
     free_slot_cursor_ = to_load;
@@ -878,7 +1271,7 @@ void Qwen4Engine::apply_deferred_round_bookkeeping() {
             const uint32_t cnt = static_cast<uint32_t>(log.miss_cnt[i]);
             expert_lrfu_[gid] += static_cast<float>(static_cast<double>(lrfu_sublinear_weight(cnt)) * scale);
 
-            if (active_expert_slots_ < S::kTopK || expert_to_slot_[gid] >= 0) continue;
+            if (active_expert_slots_ < S::kTopK || expert_to_slot_[gid] >= 0 || (w_ && w_->is_expert_cpu_only(gid))) continue;
             const uint32_t prev_step = expert_last_miss_step_[gid];
             expert_last_miss_step_[gid] = cur_step;
             const uint32_t steps_since =
@@ -967,7 +1360,8 @@ void Qwen4Engine::seed_promo_backlog(const std::vector<float>& prompt_hits) {
     std::vector<uint32_t> cand;
     cand.reserve(512u);
     for (uint32_t g = 0u; g < S::kTotalExperts; ++g) {
-        if (expert_to_slot_[g] < 0 && g < prompt_hits.size() && prompt_hits[g] > 0.0f && expert_lrfu_[g] > 0.0f) {
+        if (expert_to_slot_[g] < 0 && !(w_ && w_->is_expert_cpu_only(g)) &&
+            g < prompt_hits.size() && prompt_hits[g] > 0.0f && expert_lrfu_[g] > 0.0f) {
             cand.push_back(g);
         }
     }
@@ -985,6 +1379,7 @@ void Qwen4Engine::publish_in_place_promos() {
     using S = Qwen4A3BShape;
     if (in_place_round_promos_.empty()) return;
     const bool file_backed = (w_ != nullptr && w_->pinned_experts.is_file_backed());
+    const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
     for (const auto& pp : in_place_round_promos_) {
         promo_queued_bit_[pp.expert_gid] = 0;
         miss_seen_bit_[pp.expert_gid] = 0;
@@ -997,8 +1392,8 @@ void Qwen4Engine::publish_in_place_promos() {
             heap_push(pp.vram_slot);
             device_expert_map_dirty_ = true;
             if (file_backed) {
-                w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * S::kExpertSlotBytes,
-                                                   S::kExpertSlotBytes);
+                w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * slot_bytes,
+                                                   slot_bytes);
             }
         }
     }
@@ -1023,6 +1418,7 @@ bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
         return true;
     }
     const bool file_backed = (w_ != nullptr && w_->pinned_experts.is_file_backed());
+    const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
     for (const auto& pp : pending_round_promos_) {
         if (pp.vram_slot < active_expert_slots_) {
             slot_to_expert_[pp.vram_slot] = static_cast<int32_t>(pp.expert_gid);
@@ -1033,8 +1429,8 @@ bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
             heap_push(pp.vram_slot);
             device_expert_map_dirty_ = true;
             if (file_backed) {
-                w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * S::kExpertSlotBytes,
-                                                   S::kExpertSlotBytes);
+                w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * slot_bytes,
+                                                   slot_bytes);
             }
         }
     }
@@ -1128,6 +1524,7 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
                                           : (severe_spike ? 1.02f : 1.05f);
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
+    const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
 
     bool waited_stream = false;
     uint32_t launched = 0u;
@@ -1140,9 +1537,9 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         size_t adv_n = 0u;
         for (size_t qi = 0; qi < active_q.size() && adv_n < kMmapLookahead; ++qi) {
             const uint32_t g = active_q[qi];
-            if (expert_to_slot_[g] < 0) {
-                w_->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(g) * S::kExpertSlotBytes,
-                                                           S::kExpertSlotBytes);
+            if (expert_to_slot_[g] < 0 && !w_->is_expert_cpu_only(g)) {
+                w_->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(g) * slot_bytes,
+                                                           slot_bytes);
                 ++adv_n;
             }
         }
@@ -1152,21 +1549,21 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
     for (size_t qi = 0; qi < active_q.size(); ++qi) {
         const uint32_t gid = active_q[qi];
         if (launched >= max_burst) break;
-        if (expert_to_slot_[gid] >= 0) {
+        if (expert_to_slot_[gid] >= 0 || w_->is_expert_cpu_only(gid)) {
             promo_queued_bit_[gid] = 0;
             continue;
         }
 
         if (file_backed && qi + kMmapLookahead < active_q.size()) {
             const uint32_t fg = active_q[qi + kMmapLookahead];
-            if (expert_to_slot_[fg] < 0) {
-                w_->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(fg) * S::kExpertSlotBytes,
-                                                           S::kExpertSlotBytes);
+            if (expert_to_slot_[fg] < 0 && !w_->is_expert_cpu_only(fg)) {
+                w_->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(fg) * slot_bytes,
+                                                           slot_bytes);
             }
         }
 
-        const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
-        const bool exp_pinned = w_->pinned_experts.is_range_fully_pinned(exp_off, S::kExpertSlotBytes);
+        const uint64_t exp_off = static_cast<uint64_t>(gid) * slot_bytes;
+        const bool exp_pinned = w_->pinned_experts.is_range_fully_pinned(exp_off, slot_bytes);
         uint32_t ring_idx = 0u;
         if (!exp_pinned) {
             bool found_ring = false;
@@ -1237,16 +1634,16 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
             if (!cuda_stream_wait_event(copy_stream_, ev_promo_wait_, err)) { finalize_queue(true); return false; }
             waited_stream = true;
         }
-        uint8_t* dst_vram = cache_base + static_cast<uint64_t>(victim) * S::kExpertSlotBytes;
+        uint8_t* dst_vram = cache_base + static_cast<uint64_t>(victim) * slot_bytes;
         if (exp_pinned) {
-            pinned_batch.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, S::kExpertSlotBytes});
+            pinned_batch.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, slot_bytes});
         } else {
             auto& ps = promo_ring_[ring_idx];
             if (bounce_seq >= kPromoRing) {
                 if (!cuda_event_sync(ps.ev_done, err)) { finalize_queue(true); return false; }
             }
-            std::memcpy(ps.h_bounce, host_base + exp_off, S::kExpertSlotBytes);
-            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, S::kExpertSlotBytes, copy_stream_, err)) {
+            std::memcpy(ps.h_bounce, host_base + exp_off, slot_bytes);
+            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, slot_bytes, copy_stream_, err)) {
                 finalize_queue(true);
                 return false;
             }

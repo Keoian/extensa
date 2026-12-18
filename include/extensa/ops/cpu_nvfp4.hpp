@@ -18,15 +18,102 @@ struct CpuTopologyPlan {
     std::vector<uint32_t> all_cpus;       // physical_cpus followed by remaining logical CPUs (for explicit overrides)
     uint32_t p_core_count{0};             // Number of leading physical_cpus that are P-cores (0 on non-hybrid CPUs)
     uint32_t default_threads{1};
+    uint32_t hybrid_default_active{1};    // Active worker default on hybrid Intel CPUs: P + min(4, E/2) (e.g. 6P+4E=10 on 255H)
 };
 
-// Worker wait policy configured via EXTENSA_CPU_SPIN_MODE=auto|legacy|tpause|short (default: auto).
+// Worker wait policy configured via EXTENSA_CPU_SPIN_MODE=auto|hybrid|legacy|tpause|waitpkg|short.
+// Default (unset / auto) uses Hybrid mode on WaitPkg-capable CPUs (P-core short-spin before UMWAIT/TPAUSE).
 enum class CpuSpinMode : uint8_t {
     Auto = 0,
     Legacy = 1,
     Tpause = 2,
     Short = 3,
+    Hybrid = 4,
 };
+
+// Load-verified 1-bit-per-tensor fast UE4M3->FP32 scale decode metadata stored in ExpertMeta::pad[0]
+// (offset +24 bytes into 256-byte ExpertMetaPod). Magic-guarded so zero-initialized/unscanned slots
+// cleanly take the full subnormal/zero/NaN scale decode path (100% bit-exact!).
+inline constexpr uint32_t kExpertScaleFlagsMagicMask = 0xFFFFFF00u;
+inline constexpr uint32_t kExpertScaleFlagsMagic     = 0x45585300u;  // "EXS\0"
+inline constexpr uint32_t kExpertScaleFastGate       = 1u << 0;
+inline constexpr uint32_t kExpertScaleFastUp         = 1u << 1;
+inline constexpr uint32_t kExpertScaleFastDown       = 1u << 2;
+inline constexpr uint32_t kExpertScaleFastAll        = kExpertScaleFastGate | kExpertScaleFastUp | kExpertScaleFastDown;
+inline constexpr uint32_t kExpertScalePackedSc6      = 1u << 3;  // Scales at gate/up/down_scale_off are 6-bit SC6 packed
+inline constexpr uint32_t kExpertScaleOutlierCpuOnly = 1u << 4;  // Outlier (span > 63): raw 8-bit scales at pad[2..3] ptr
+inline constexpr uint32_t kExpertSc6BasesTag         = 0xC6000000u;
+
+struct Sc6ScanResult {
+    uint8_t min_val{0};
+    uint8_t max_val{0};
+    bool fits_sc6{false};    // (max_val - min_val) <= 63
+    bool all_normal{false};  // min_val >= 0x08 && max_val <= 0x7E
+};
+
+// Scan UE4M3 scale tensor to find exact [min, max] and check SC6 (span <= 63) + normal [0x08..0x7E] eligibility.
+Sc6ScanResult sc6_scan_scales(const uint8_t* scales, size_t nbytes);
+
+// Bit-exact 6-bit offset packing: 4 scales [base..base+63] -> 3 bytes (little-endian 24-bit word).
+// `n_scales` must be a multiple of 4.
+void sc6_pack_scales(const uint8_t* src_u8, size_t n_scales, uint8_t base_u8, uint8_t* dst_sc6);
+
+// Bit-exact inverse of sc6_pack_scales(): `(n_scales * 3) / 4` SC6 bytes -> `n_scales` raw UE4M3 bytes.
+void sc6_unpack_scales(const uint8_t* src_sc6, size_t n_scales, uint8_t base_u8, uint8_t* dst_u8);
+
+// Pack one expert's gate/up/down 8-bit scale tensors into SC6 inside `sc6_slot` and stamp ExpertMeta::pad[0..1].
+// Returns true if all 3 tensors fit in 6-bit offset range (span <= 63).
+// Returns false if any tensor exceeds span 63 (outlier: caller keeps raw 8-bit scales and calls stamp_expert_sc6_outlier).
+bool pack_expert_slot_sc6(uint8_t* sc6_slot,
+                          const uint8_t* gate_scales_u8,
+                          uint64_t gate_scale_u8_bytes,
+                          uint64_t sc6_gate_scale_off,
+                          const uint8_t* up_scales_u8,
+                          uint64_t up_scale_u8_bytes,
+                          uint64_t sc6_up_scale_off,
+                          const uint8_t* down_scales_u8,
+                          uint64_t down_scale_u8_bytes,
+                          uint64_t sc6_down_scale_off,
+                          uint64_t sc6_meta_off);
+
+// Stamp a rare outlier expert (span > 63) in an SC6 arena to point to its persistent contiguous raw 8-bit scale table
+// `[gate_u8, up_u8, down_u8]` in host RAM (CPU-only, 100% bit-exact!).
+void stamp_expert_sc6_outlier(uint8_t* sc6_slot,
+                              uint64_t sc6_meta_off,
+                              const uint8_t* outlier_scales_u8_contiguous,
+                              uint64_t gate_scale_u8_bytes,
+                              uint64_t up_scale_u8_bytes,
+                              uint64_t down_scale_u8_bytes);
+
+// Returns true iff every UE4M3 scale byte in [scales, scales + nbytes) lies strictly in [0x08..0x7E]
+// (zero 0x00, zero subnormals 0x01..0x07, zero NaN 0x7F, zero >=0x80), proving the 3-instruction F16C
+// decode (vpsllw 7 + vpaddw 0x2000 + vcvtph2ps) is 100% bit-exact.
+bool ue4m3_scales_all_normal(const uint8_t* scales, size_t nbytes);
+
+// Scan one expert's gate/up/down scale tensors and stamp magic-guarded flags into ExpertMeta::pad[0].
+// Returns the stamped flag word.
+uint32_t stamp_expert_scale_flags(uint8_t* host_slot,
+                                  uint64_t gate_scale_off,
+                                  uint64_t gate_scale_bytes,
+                                  uint64_t up_scale_off,
+                                  uint64_t up_scale_bytes,
+                                  uint64_t down_scale_off,
+                                  uint64_t down_scale_bytes,
+                                  uint64_t meta_off);
+
+// Scan and stamp all experts in a writable host expert arena in parallel (~15 ms for 10,240 experts).
+void stamp_all_expert_scale_flags(uint8_t* host_base,
+                                  uint64_t slot_stride,
+                                  uint32_t num_experts,
+                                  uint64_t gate_scale_off,
+                                  uint64_t gate_scale_bytes,
+                                  uint64_t up_scale_off,
+                                  uint64_t up_scale_bytes,
+                                  uint64_t down_scale_off,
+                                  uint64_t down_scale_bytes,
+                                  uint64_t meta_off,
+                                  uint32_t num_threads = 0,
+                                  uint32_t* out_fast_tensors = nullptr);
 
 // Runtime CPUID Leaf 7 Subleaf 0 ECX bit 5 check for Intel WaitPkg (UMONITOR/UMWAIT/TPAUSE).
 bool cpu_supports_waitpkg();
@@ -227,8 +314,14 @@ public:
                                      float up_softcap = 0.0f);
 
     uint32_t num_threads() const { return num_threads_; }
+    uint32_t active_threads() const { return active_threads_; }
+    uint32_t pcore_spin_us() const { return pcore_spin_us_; }
     CpuSpinMode spin_mode() const { return spin_mode_; }
     bool moe_v2_enabled() const { return moe_v2_; }
+    bool fast_scales_enabled() const { return fast_scales_; }
+    bool hybrid_auto_enabled() const { return hybrid_auto_eligible_; }
+    bool micro_v3_enabled() const { return micro_v3_; }
+    bool k43_micro_enabled() const { return k43_micro_; }
 
 private:
     struct Job {
@@ -252,6 +345,7 @@ private:
         uint32_t num_experts{0};
         uint32_t hidden_size{0};
         uint32_t inter_size{0};
+        uint32_t active_threads{1};
         uint64_t gate_data_off{0};
         uint64_t gate_scale_off{0};
         uint64_t up_data_off{0};
@@ -261,18 +355,39 @@ private:
         uint64_t meta_off{0};
         float gate_softcap{0.0f};
         float up_softcap{0.0f};
-        int stage{0};  // 1=decode g+u, 2=decode down, 3=single g+u, 4=single down, 5=grouped g+u, 6=grouped down
+        int stage{0};  // 1=decode g+u, 2=decode down, 3=single g+u, 4=single down, 56=grouped v1, 57=prefill, 58=grouped v2
     };
 
     void worker_loop(uint32_t tid);
     void run_stage_slice(uint32_t tid, const Job& job);
-    void dispatch_stage(int stage);
+    void dispatch_stage(int stage, uint32_t active_t = 0u);
+    void plan_v2_partitions(uint32_t num_unique, uint32_t hidden_size, uint32_t inter_size, uint32_t active_t);
+    uint32_t select_hybrid_active_threads(uint32_t num_unique, bool& out_measure);
+    void record_hybrid_probe_sample(uint32_t used_threads, double dt_ms, double bytes_gb);
 
     uint32_t num_threads_{0};
+    uint32_t active_threads_{0};
+    uint32_t last_dispatched_active_{0};
     uint32_t num_pcores_{0};
+    uint32_t pcore_spin_us_{35};
     CpuSpinMode spin_mode_{CpuSpinMode::Auto};
     bool use_waitpkg_{false};
+    bool use_hybrid_spin_{false};
     bool moe_v2_{true};
+    bool fast_scales_{true};
+    bool micro_v3_{true};
+    bool k43_micro_{true};
+    bool explicit_threads_{false};
+    bool hybrid_auto_eligible_{false};
+    uint32_t hybrid_low_threads_{0};
+    uint32_t hybrid_high_threads_{0};
+    uint32_t hybrid_chosen_threads_{0};
+    uint32_t hybrid_probe_phase_{0};  // 0=warmup, 1=probing, 2=steady
+    uint32_t hybrid_probe_step_{0};
+    double hybrid_low_ms_{0.0};
+    double hybrid_low_gb_{0.0};
+    double hybrid_high_ms_{0.0};
+    double hybrid_high_gb_{0.0};
     uint64_t tsc_per_us_{3000};
     std::vector<uint32_t> worker_cpus_;
     std::vector<uint32_t> s5_start_;
@@ -303,6 +418,7 @@ private:
     alignas(64) std::atomic<uint64_t> epoch_{0};
     alignas(64) std::atomic<uint32_t> done_count_{0};
     alignas(64) std::atomic<uint32_t> sleeping_{0};
+    alignas(64) std::atomic<uint32_t> active_threads_atomic_{0};
     alignas(64) std::atomic<uint32_t> next_work_{0};
     alignas(64) std::atomic<uint32_t> next_xq_{0};
     alignas(64) std::atomic<uint32_t> xq_done_{0};

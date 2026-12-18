@@ -1,6 +1,7 @@
 #include "test_common.hpp"
 #include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -391,7 +392,22 @@ void test_top3_radix_prefix_cache() {
     EXTENSA_ASSERT(cache.find_exact(sys_toks) != nullptr);
     const auto st2 = cache.stats();
     EXTENSA_ASSERT(st2.checkpoints == 3u && st2.evictions == 3u);
-    std::printf("[PASS] top3_radix_prefix_cache (6 branches, %u->%u unique KV pages dedup, leaf-LRU evict OK)\n",
+
+    // Multimodal ImageSpanKey prefix-matching invariants (exact match, new image after prefix, straddle/hash mismatch)
+    {
+        const ImageSpanKey img1{100u, 768u, 0x1111ull, 0x2222ull};
+        const ImageSpanKey img2{1500u, 768u, 0x3333ull, 0x4444ull};
+        const ImageSpanKey img1_diff{100u, 768u, 0x9999ull, 0x2222ull};
+        EXTENSA_ASSERT(image_spans_match_prefix({img1}, {img1}, 1200u));
+        EXTENSA_ASSERT(image_spans_match_prefix({img1}, {img1, img2}, 1200u));        // new image strictly after prefix
+        EXTENSA_ASSERT(!image_spans_match_prefix({img1}, {img1, img2}, 1600u));       // img2 straddles prefix_len
+        EXTENSA_ASSERT(!image_spans_match_prefix({img1}, {img1_diff}, 1200u));        // image content hash changed
+        EXTENSA_ASSERT(!image_spans_match_prefix({img1, img2}, {img1}, 1200u));       // cached has extra image
+        EXTENSA_ASSERT(!image_spans_match_prefix({}, {img1}, 1200u));                 // cached missing image in prefix
+        EXTENSA_ASSERT(image_spans_match_prefix({}, {img1}, 100u));                   // pure-text prefix right before img1
+    }
+
+    std::printf("[PASS] top3_radix_prefix_cache (6 branches, %u->%u unique KV pages dedup, leaf-LRU + multimodal spans OK)\n",
                 st.logical_kv_pages, st.unique_kv_pages);
 }
 
@@ -3046,7 +3062,8 @@ void test_p1_cpu_topology_physical_cores() {
             }
         };
 
-        CpuNvfp4Pool pool;
+        auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+        auto& pool = *pool_storage;
         pool.init(0);
         EXTENSA_ASSERT(pool.num_threads() == live.default_threads);
         const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
@@ -3156,7 +3173,10 @@ void test_p1_cpu_topology_physical_cores() {
             std::vector<float> out_v1(static_cast<size_t>(B) * H, 123.0f);
             std::vector<float> out_v2(static_cast<size_t>(B) * H, -456.0f);
 
-            CpuNvfp4Pool p1, p2;
+            auto p1_storage = std::make_unique<CpuNvfp4Pool>();
+            auto p2_storage = std::make_unique<CpuNvfp4Pool>();
+            auto& p1 = *p1_storage;
+            auto& p2 = *p2_storage;
             extensa::compat::set_env("EXTENSA_CPU_MOE_V2", "0");
             p1.init(threads);
             EXTENSA_ASSERT(!p1.moe_v2_enabled());

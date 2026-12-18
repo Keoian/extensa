@@ -1,5 +1,9 @@
 #include "ops_common.cuh"
+#include "../../ops/gemv_common.cuh"
 
+#include <cooperative_groups.h>
+#include <atomic>
+#include <cstdlib>
 #include <type_traits>
 
 namespace extensa::models::qwen4_moe::kernels {
@@ -342,12 +346,12 @@ gr_pre_gated_mix_bf16_xn_gate_quant_kernel(const uint16_t* __restrict__ xn_bf16,
     if (mixed_fp8 != nullptr) {
         float amax = fmaxf(fmaxf(fabsf(acc0.x), fabsf(acc0.y)), fmaxf(fabsf(acc0.z), fabsf(acc0.w)));
         amax = fmaxf(amax, fmaxf(fmaxf(fabsf(acc1.x), fabsf(acc1.y)), fmaxf(fabsf(acc1.z), fabsf(acc1.w))));
-        amax = warp_max(amax);
+        amax = ::extensa::ops::detail::warp_reduce_max_abs_f32(amax);
         __shared__ float sm[8];
         if ((tid & 31u) == 0u) sm[tid >> 5] = amax;
         __syncthreads();
         if (tid < 32u) {
-            float m = warp_max((tid < 8u) ? sm[tid] : 0.0f);
+            float m = ::extensa::ops::detail::warp_reduce_max_abs_f32((tid < 8u) ? sm[tid] : 0.0f);
             if (tid == 0u) sm[0] = m;
         }
         __syncthreads();
@@ -454,7 +458,7 @@ gr_rmsnorm_fp8_inject_kernel(float* __restrict__ R,
             make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
     }
 
-    amax = warp_max(amax);
+    amax = ::extensa::ops::detail::warp_reduce_max_abs_f32(amax);
     if (lane == 0u) sm_amax[wid] = amax;
 
     if constexpr (kHasInject) {
@@ -478,7 +482,7 @@ gr_rmsnorm_fp8_inject_kernel(float* __restrict__ R,
 
     if (wid == 0u) {
         float m = (lane < 16u) ? sm_amax[lane] : 0.0f;
-        m = warp_max(m);
+        m = ::extensa::ops::detail::warp_reduce_max_abs_f32(m);
         if (lane == 0u) sm_amax[0] = m;
     }
     if constexpr (kHasInject) {
@@ -1054,11 +1058,11 @@ __global__ void moe_router_top8_kernel(const float* __restrict__ logits,
         const int32_t best_id = order_key_to_id(best_k);
         const float best_v = order_key_to_f32(best_k);
         if ((best_id & 31) == static_cast<int32_t>(lane)) {
-            keys[best_id >> 5] = 0ull;
-            // Only the winning lane recomputes its local max!
-            lane_best = keys[0];
+            const uint32_t win_slot = static_cast<uint32_t>(best_id >> 5);
+            lane_best = 0ull;
 #pragma unroll
-            for (uint32_t i = 1; i < 8u; ++i) {
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                if (i == win_slot) keys[i] = 0ull;
                 if (keys[i] > lane_best) lane_best = keys[i];
             }
             id_out[rank] = best_id;
@@ -1121,7 +1125,7 @@ swiglu_quantize_f32_to_fp8_warp512_kernel(const float* __restrict__ gate,
         v[i] = make_float4(x0, x1, x2, x3);
         amax = fmaxf(amax, fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
     }
-    const float rmax = warp_max(amax);
+    const float rmax = ::extensa::ops::detail::warp_reduce_max_abs_f32(amax);
     const float sc = (rmax > 0.0f) ? fmaxf(rmax * (1.0f / 448.0f), 1e-30f) : 1.0f;
     const float inv = (rmax > 0.0f) ? (1.0f / sc) : 0.0f;
     if (lane == 0u) dst_scales[row] = sc;
@@ -1150,12 +1154,12 @@ __global__ void swiglu_quantize_f32_to_fp8_block_kernel(const float* __restrict_
         const float v = (g * sigmoidf(g)) * up[base + c];
         amax = fmaxf(amax, fabsf(v));
     }
-    amax = warp_max(amax);
+    amax = ::extensa::ops::detail::warp_reduce_max_abs_f32(amax);
     __shared__ float sm[8];
     if ((tid & 31u) == 0u) sm[tid >> 5] = amax;
     __syncthreads();
     if (tid < 32u) {
-        float m = warp_max((tid < 8u) ? sm[tid] : 0.0f);
+        float m = ::extensa::ops::detail::warp_reduce_max_abs_f32((tid < 8u) ? sm[tid] : 0.0f);
         if (tid == 0u) sm[0] = m;
     }
     __syncthreads();
@@ -1671,11 +1675,7 @@ __device__ __forceinline__ bool topk20_tile_fast(const float* __restrict__ lr,
     if (lane == w0) m = neg_inf;
     const uint32_t w1 = warp_argmax_lane(m);
     if (lane == w1) m = neg_inf;
-    float m3 = m;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        m3 = fmaxf(m3, __shfl_xor_sync(0xffffffffu, m3, off, 32));
-    }
+    float m3 = ::extensa::ops::detail::warp_reduce_max_f32(m);
     if (lane == 0u) s_w3[wid] = m3;
     if (tid == 0u) s_cnt = 0u;
     __syncthreads();
@@ -1861,7 +1861,9 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
                                                 TreeSpecDesc tree,
                                                 float spec_relaxed_tau,
                                                 float spec_relaxed_entropy,
-                                                bool greedy_relaxed) {
+                                                bool greedy_relaxed,
+                                                bool dual_shaping_ema,
+                                                float shaped_top_p) {
     constexpr uint32_t kMaxV = 16u;
     constexpr uint32_t kMaxK = 64u;
     __shared__ int32_t s_p_ids[kMaxV][kMaxK];
@@ -1918,8 +1920,10 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
     // 2. B1: Warps 1..7 compute 7-grid counterfactual overlap for BOTH p=0 AND p>=1 in parallel with Warp 0!
     if (wid >= 1u && wid <= 7u && lane == 0u) {
         const uint32_t m = wid - 1u;
-        constexpr float kDevBetaGrid[7] = {0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f, 1.15f};
-        const float inv_dt = 1.0f / fmaxf(kDevBetaGrid[m] * temperature, 1e-4f);
+        constexpr float kLegacyBetaGrid[7] = {0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f, 1.15f};
+        constexpr float kDualBetaGrid[7]   = {0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f};
+        const float beta_m = dual_shaping_ema ? kDualBetaGrid[m] : kLegacyBetaGrid[m];
+        const float inv_dt = 1.0f / fmaxf(beta_m * temperature, 1e-4f);
 
         auto compute_ov = [&](uint32_t target_row, uint32_t dist_idx) -> float {
             if (!has_stoch_draft || draft_dists == nullptr || target_row >= V || dist_idx >= n_draft) return 0.0f;
@@ -1935,12 +1939,14 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
             }
             const float inv_qs = (qsum > 0.0f) ? (1.0f / qsum) : (1.0f / static_cast<float>(rk));
             for (uint32_t i = 0u; i < rk; ++i) qp[i] *= inv_qs;
+            const float eff_q_top_p =
+                (dual_shaping_ema && !(dist_idx == 0u && qd.entropy >= 1.2f)) ? shaped_top_p : top_p;
             uint32_t qcut = rk;
-            if (top_p < 1.0f) {
+            if (eff_q_top_p < 1.0f) {
                 float cum = 0.0f;
                 for (uint32_t i = 0u; i < rk; ++i) {
                     cum += qp[i];
-                    if (cum >= top_p) {
+                    if (cum >= eff_q_top_p) {
                         qcut = i + 1u;
                         break;
                     }
@@ -2505,9 +2511,542 @@ moe_plan_route_batch_kernel(const int32_t* __restrict__ router_ids,
     }
 }
 
+// =============================================================================
+// Wave 2 Deliverable 3: Low-Register (REG <= 48) Sister-Op Fusions
+// =============================================================================
+// Fusion 3A: Single-launch sister-op fusion at the 40x/round MoE boundary:
+//   - CTA 0 (256t): router top-8 (8 warps = 1 warp/token, B<=8) + optional inline GPU-hit route planner
+//   - CTAs 1..batch (256t each, parallel!): single coalesced read of mixed[b, 0..hidden-1] producing:
+//       * optional shared_expert_gate BF16 dot product -> shared_gate_scalar[b]
+//       * optional interleaved Q8_16 activation quantizer (bit-exact with quantize_f32_to_q8_16_interleaved)
+//       * optional clamped FP16 pre-convert -> out_mixed_f16[b, 0..hidden-1]
+__global__ void __launch_bounds__(256, 4)
+moe_router_top8_gate_q8_plan_batch_kernel(const float* __restrict__ router_logits,
+                                          const float* __restrict__ mixed,
+                                          const uint16_t* __restrict__ shared_expert_gate_bf16,
+                                          int32_t* __restrict__ router_ids,
+                                          float* __restrict__ router_weights,
+                                          float* __restrict__ shared_gate_scalar,
+                                          uint32_t hidden,
+                                          uint32_t batch,
+                                          const int32_t* __restrict__ layer_expert_to_slot,
+                                          const uint8_t* cache_base,
+                                          uint64_t slot_bytes,
+                                          const uint8_t** __restrict__ out_unique_slots,
+                                          uint32_t* __restrict__ out_unique_off,
+                                          uint32_t* __restrict__ out_unique_cnt,
+                                          uint32_t* __restrict__ out_pair_tok,
+                                          float* __restrict__ out_pair_w,
+                                          uint32_t* __restrict__ out_num_unique_hits,
+                                          int8_t* __restrict__ q_even,
+                                          int8_t* __restrict__ q_odd,
+                                          int32_t* __restrict__ bias12,
+                                          float* __restrict__ q8_scales,
+                                          uint16_t* __restrict__ out_mixed_f16) {
+    const uint32_t tid = threadIdx.x;
+    pdl_wait();
 
+    if (blockIdx.x == 0u) {
+        __shared__ int32_t s_ids[64];
+        __shared__ float s_w[64];
+        __shared__ uint32_t s_num_u;
+        __shared__ uint32_t s_tot_p;
+
+        const uint32_t b = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        if (b < batch) {
+            const float* lr = router_logits + static_cast<size_t>(b) * 256u;
+            int32_t* id_out = router_ids + static_cast<size_t>(b) * 8u;
+            float* w_out = router_weights + static_cast<size_t>(b) * 8u;
+            uint64_t keys[8];
+            uint64_t lane_best = 0ull;
+#pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                float v = lr[lane + i * 32u];
+                if (isnan(v)) v = -FLT_MAX;
+                keys[i] = f32_id_order_key(v, lane + i * 32u);
+                if (keys[i] > lane_best) lane_best = keys[i];
+            }
+            float sel_logit = -FLT_MAX;
+            for (uint32_t rank = 0u; rank < 8u; ++rank) {
+                uint64_t best_k = lane_best;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const uint64_t ok = __shfl_xor_sync(0xffffffffu, best_k, off, 32);
+                    if (ok > best_k) best_k = ok;
+                }
+                const int32_t best_id = order_key_to_id(best_k);
+                const float best_v = order_key_to_f32(best_k);
+                if ((best_id & 31) == static_cast<int32_t>(lane)) {
+                    const uint32_t win_slot = static_cast<uint32_t>(best_id >> 5);
+                    lane_best = 0ull;
+#pragma unroll
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        if (i == win_slot) keys[i] = 0ull;
+                        if (keys[i] > lane_best) lane_best = keys[i];
+                    }
+                    id_out[rank] = best_id;
+                    s_ids[b * 8u + rank] = best_id;
+                }
+                if (rank == lane) sel_logit = best_v;
+            }
+            const float max_l = __shfl_sync(0xffffffffu, sel_logit, 0, 32);
+            const float sel_w = (lane < 8u) ? expf(sel_logit - max_l) : 0.0f;
+            float sel_sum = sel_w;
+            sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 4, 32);
+            sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 2, 32);
+            sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 1, 32);
+            sel_sum = fmaxf(sel_sum, 6.103515625e-5f);
+            if (lane < 8u) {
+                const float wn = sel_w / sel_sum;
+                w_out[lane] = wn;
+                s_w[b * 8u + lane] = wn;
+            }
+        }
+
+        if (layer_expert_to_slot != nullptr) {
+            if (tid == 0u) {
+                s_num_u = 0u;
+                s_tot_p = 0u;
+            }
+            const int32_t slot = layer_expert_to_slot[tid];
+            __syncthreads();
+            const uint32_t total_pairs = batch * 8u;
+            if (slot >= 0) {
+                uint32_t cnt = 0u;
+                for (uint32_t i = 0u; i < total_pairs; ++i) {
+                    if (s_ids[i] == static_cast<int32_t>(tid)) ++cnt;
+                }
+                if (cnt > 0u) {
+                    const uint32_t u = atomicAdd(&s_num_u, 1u);
+                    uint32_t base = atomicAdd(&s_tot_p, cnt);
+                    out_unique_slots[u] = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
+                    out_unique_off[u] = base;
+                    out_unique_cnt[u] = cnt;
+                    for (uint32_t i = 0u; i < total_pairs; ++i) {
+                        if (s_ids[i] == static_cast<int32_t>(tid)) {
+                            out_pair_tok[base] = i >> 3;
+                            out_pair_w[base] = s_w[i];
+                            ++base;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (tid == 0u) *out_num_unique_hits = s_num_u;
+        }
+        pdl_trigger();
+        return;
+    }
+
+    // CTAs 1..batch: process token b = blockIdx.x - 1 with ONE coalesced pass over mixed[b, 0..hidden-1].
+    const uint32_t b = blockIdx.x - 1u;
+    if (b >= batch) {
+        pdl_trigger();
+        return;
+    }
+    const uint32_t ng = hidden >> 4;
+    const uint32_t lane16 = tid & 15u;
+    const uint32_t g_base = tid >> 4;  // 0..15 (16 groups processed per iteration)
+    const bool do_gate = (shared_expert_gate_bf16 != nullptr && shared_gate_scalar != nullptr);
+    const bool do_q8 = (q_even != nullptr && q_odd != nullptr && bias12 != nullptr && q8_scales != nullptr);
+    const bool do_f16 = (out_mixed_f16 != nullptr);
+
+    const float* x_row = mixed + static_cast<size_t>(b) * hidden;
+    float gate_acc = 0.0f;
+
+    for (uint32_t g = g_base; g < ng; g += 16u) {
+        const uint32_t col = g * 16u + lane16;
+        const float v = x_row[col];
+        if (do_gate) {
+            gate_acc = fmaf(bf16_to_f32(shared_expert_gate_bf16[col]), v, gate_acc);
+        }
+        if (do_f16) {
+            const float vc = fmaxf(-65504.0f, fminf(65504.0f, v));
+            const __half h = __float2half_rn(vc);
+            out_mixed_f16[static_cast<size_t>(b) * hidden + col] = *reinterpret_cast<const uint16_t*>(&h);
+        }
+        if (do_q8) {
+            float amax = fabsf(v);
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 16));
+            }
+            const bool nz = (amax > 1e-30f);
+            const float sc = nz ? (amax / 127.0f) : 0.0f;
+            const float inv = nz ? (127.0f / amax) : 0.0f;
+            const float scaled = fminf(127.0f, fmaxf(-127.0f, v * inv));
+            const int32_t q = __float2int_rn(scaled);
+            int32_t sum_q = q;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                sum_q += __shfl_xor_sync(0xffffffffu, sum_q, off, 16);
+            }
+            const size_t bg = static_cast<size_t>(b) * ng + g;
+            if ((lane16 & 1u) == 0u) {
+                q_even[bg * 8u + (lane16 >> 1)] = static_cast<int8_t>(q);
+            } else {
+                q_odd[bg * 8u + (lane16 >> 1)] = static_cast<int8_t>(q);
+            }
+            if (lane16 == 0u) {
+                const uint32_t base = g & ~7u;
+                const uint32_t slot = (base + 8u > ng) ? g : (base | ((g & 3u) << 1) | ((g >> 2) & 1u));
+                const size_t bs = static_cast<size_t>(b) * ng + slot;
+                bias12[bs] = sum_q * 12;
+                q8_scales[bs] = sc * 0.5f;
+            }
+        }
+    }
+
+    if (do_gate) {
+        gate_acc = warp_sum(gate_acc);
+        __shared__ float s_gsum[8];
+        if ((tid & 31u) == 0u) s_gsum[tid >> 5] = gate_acc;
+        __syncthreads();
+        if (tid < 32u) {
+            float tot = warp_sum((tid < 8u) ? s_gsum[tid] : 0.0f);
+            if (tid == 0u) shared_gate_scalar[b] = tot;
+        }
+    }
+    pdl_trigger();
+}
+
+// Standalone low-register fallback helper for shared_expert_gate BF16 dot product (1 CTA/token, 256t).
+__global__ void __launch_bounds__(256, 4)
+shared_expert_gate_bf16_batch_kernel(const uint16_t* __restrict__ w_bf16,
+                                     const float* __restrict__ x,
+                                     float* __restrict__ out,
+                                     uint32_t hidden) {
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const float* xr = x + static_cast<size_t>(b) * hidden;
+    float acc = 0.0f;
+    for (uint32_t d = tid; d < hidden; d += 256u) {
+        acc = fmaf(bf16_to_f32(w_bf16[d]), xr[d], acc);
+    }
+    acc = warp_sum(acc);
+    __shared__ float sm[8];
+    if ((tid & 31u) == 0u) sm[tid >> 5] = acc;
+    __syncthreads();
+    if (tid < 32u) {
+        const float tot = warp_sum((tid < 8u) ? sm[tid] : 0.0f);
+        if (tid == 0u) out[b] = tot;
+    }
+}
+
+// Fusion 3B: Low-register (REG <= 48) post-residual + per-stream RMSNorm + inline HC block_inject [4, 8192]
+// using 4-CTA DSMEM cluster reduction on sm_90+ (grid = (4, batch), cluster = (4, 1, 1), 256t/CTA).
+// Keeps xn[b, c, d] in registers while dotting against block_inject[j, c*2048 + d], eliminating re-read of xn!
+__global__ void __launch_bounds__(256, 4)
+gr_post_residual_rmsnorm_inject_cluster_kernel(float* __restrict__ R,
+                                               const float* __restrict__ block_out,
+                                               const float* __restrict__ prev_inject,
+                                               const float* __restrict__ next_gamma,
+                                               float* __restrict__ xn_out,
+                                               const uint16_t* __restrict__ next_block_inject_bf16,
+                                               float* __restrict__ next_inject_out,
+                                               float eps) {
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kHc = 4u;
+    const uint32_t c = blockIdx.x;
+    const uint32_t b = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const size_t gamma_base = static_cast<size_t>(c) * kHidden;
+    const size_t r_base = (static_cast<size_t>(b) * kHc + c) * kHidden;
+    const size_t bo_base = static_cast<size_t>(b) * kHidden;
+
+    pdl_wait();
+    const float w = 2.0f * sigmoidf(prev_inject[static_cast<size_t>(b) * kHc + c] * 0.25f);
+
+    const uint32_t d0 = tid * 4u;
+    const uint32_t d1 = d0 + 1024u;
+    const float4 r0 = *reinterpret_cast<const float4*>(R + r_base + d0);
+    const float4 r1 = *reinterpret_cast<const float4*>(R + r_base + d1);
+    const float4 bo0 = *reinterpret_cast<const float4*>(block_out + bo_base + d0);
+    const float4 bo1 = *reinterpret_cast<const float4*>(block_out + bo_base + d1);
+    const float4 rv0 = make_float4(fmaf(bo0.x, w, r0.x), fmaf(bo0.y, w, r0.y), fmaf(bo0.z, w, r0.z), fmaf(bo0.w, w, r0.w));
+    const float4 rv1 = make_float4(fmaf(bo1.x, w, r1.x), fmaf(bo1.y, w, r1.y), fmaf(bo1.z, w, r1.z), fmaf(bo1.w, w, r1.w));
+    *reinterpret_cast<float4*>(R + r_base + d0) = rv0;
+    *reinterpret_cast<float4*>(R + r_base + d1) = rv1;
+
+    float sum_sq = rv0.x * rv0.x + rv0.y * rv0.y + rv0.z * rv0.z + rv0.w * rv0.w +
+                   rv1.x * rv1.x + rv1.y * rv1.y + rv1.z * rv1.z + rv1.w * rv1.w;
+    __shared__ float smem[8];
+    __shared__ float s_inv_rms;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    __shared__ float s_inj_w[4][8];
+    __shared__ float s_inj_c[4];
+#endif
+    sum_sq = warp_sum(sum_sq);
+    if (lane == 0u) smem[wid] = sum_sq;
+    __syncthreads();
+    if (wid == 0u) {
+        const float tot = warp_sum((lane < 8u) ? smem[lane] : 0.0f);
+        if (lane == 0u) s_inv_rms = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+
+    const float sc = s_inv_rms;
+    const float4 g0 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d0);
+    const float4 g1 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d1);
+    const float4 y0 = make_float4(rv0.x * sc * g0.x, rv0.y * sc * g0.y, rv0.z * sc * g0.z, rv0.w * sc * g0.w);
+    const float4 y1 = make_float4(rv1.x * sc * g1.x, rv1.y * sc * g1.y, rv1.z * sc * g1.z, rv1.w * sc * g1.w);
+    *reinterpret_cast<float4*>(xn_out + r_base + d0) = y0;
+    *reinterpret_cast<float4*>(xn_out + r_base + d1) = y1;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const uint16_t* wj = next_block_inject_bf16 + static_cast<size_t>(j) * 8192u + gamma_base;
+        const uint2 raw0 = *reinterpret_cast<const uint2*>(wj + d0);
+        const uint2 raw1 = *reinterpret_cast<const uint2*>(wj + d1);
+        const float2 f00 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw0.x));
+        const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw0.y));
+        const float2 f10 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw1.x));
+        const float2 f11 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw1.y));
+        float dot = fmaf(y0.x, f00.x, fmaf(y0.y, f00.y, fmaf(y0.z, f01.x, y0.w * f01.y)));
+        dot = fmaf(y1.x, f10.x, fmaf(y1.y, f10.y, fmaf(y1.z, f11.x, fmaf(y1.w, f11.y, dot))));
+        dot = warp_sum(dot);
+        if (lane == 0u) s_inj_w[j][wid] = dot;
+    }
+    __syncthreads();
+    if (wid < 4u) {
+        const float tot = warp_sum((lane < 8u) ? s_inj_w[wid][lane] : 0.0f);
+        if (lane == 0u) s_inj_c[wid] = tot;
+    }
+    __syncthreads();
+
+    namespace cg = cooperative_groups;
+    cg::cluster_group cl = cg::this_cluster();
+    cl.sync();
+    if (c == 0u && tid < 4u) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float* remote = cl.map_shared_rank(s_inj_c, r);
+            acc += remote[tid];
+        }
+        next_inject_out[static_cast<size_t>(b) * 4u + tid] = acc;
+    }
+    cl.sync();
+#else
+    (void)next_block_inject_bf16;
+    (void)next_inject_out;
+#endif
+    pdl_trigger();
+}
+
+// Fallback BF16 block_inject [4, hc*hidden] dot xn [batch, hc*hidden] (4 CTAs/token, 128t).
+__global__ void __launch_bounds__(128, 4)
+hc_block_inject_bf16_batch_kernel(const uint16_t* __restrict__ block_inject_bf16,
+                                  const float* __restrict__ xn,
+                                  float* __restrict__ out,
+                                  uint32_t hc_dim) {
+    const uint32_t j = blockIdx.x;
+    const uint32_t b = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint16_t* wj = block_inject_bf16 + static_cast<size_t>(j) * hc_dim;
+    const float* xr = xn + static_cast<size_t>(b) * hc_dim;
+    float acc = 0.0f;
+    for (uint32_t d = tid; d < hc_dim; d += 128u) {
+        acc = fmaf(bf16_to_f32(wj[d]), xr[d], acc);
+    }
+    acc = warp_sum(acc);
+    __shared__ float sm[4];
+    if ((tid & 31u) == 0u) sm[tid >> 5] = acc;
+    __syncthreads();
+    if (tid < 32u) {
+        const float tot = warp_sum((tid < 4u) ? sm[tid] : 0.0f);
+        if (tid == 0u) out[static_cast<size_t>(b) * 4u + j] = tot;
+    }
+}
+
+std::atomic<int> g_fuse_router_hc_override{-1};
+
+bool hc_cluster4_supported() {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cached = 0;
+        return false;
+    }
+    int major = 0, cl_ok = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&cl_ok, cudaDevAttrClusterLaunch, dev);
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gr_post_residual_rmsnorm_inject_cluster_kernel)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cached = 0;
+        return false;
+    }
+    cached = (major >= 9 && cl_ok != 0 && fa.binaryVersion >= 90) ? 1 : 0;
+    return cached != 0;
+#else
+    return false;
+#endif
+}
 
 }  // namespace
+
+bool fuse_router_hc_enabled() {
+    const int ov = g_fuse_router_hc_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    const char* env = std::getenv("EXTENSA_FUSE_ROUTER_HC");
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    return true;
+}
+
+void fuse_router_hc_set_override(int mode) {
+    g_fuse_router_hc_override.store(mode, std::memory_order_relaxed);
+}
+
+bool moe_router_top8_gate_q8_plan_batch(const float* router_logits_dev,
+                                        const float* mixed_dev,
+                                        const uint16_t* shared_expert_gate_bf16_dev,
+                                        int32_t* router_ids_dev,
+                                        float* router_weights_dev,
+                                        float* shared_gate_scalar_dev,
+                                        uint32_t hidden,
+                                        uint32_t batch,
+                                        void* stream,
+                                        std::string& err,
+                                        const int32_t* layer_expert_to_slot_dev,
+                                        const uint8_t* cache_base_dev,
+                                        uint64_t slot_bytes,
+                                        const uint8_t** out_unique_slots_dev,
+                                        uint32_t* out_unique_off_dev,
+                                        uint32_t* out_unique_cnt_dev,
+                                        uint32_t* out_pair_tok_dev,
+                                        float* out_pair_w_dev,
+                                        uint32_t* out_num_unique_hits_dev,
+                                        int8_t* q_even_dev,
+                                        int8_t* q_odd_dev,
+                                        int32_t* bias12_dev,
+                                        float* q8_scales_dev,
+                                        uint16_t* out_mixed_f16_dev) {
+    if (batch == 0u) return true;
+    if (batch > 8u || (hidden & 15u) != 0u) {
+        err = "moe_router_top8_gate_q8_plan_batch requires 1 <= batch <= 8 and hidden % 16 == 0";
+        return false;
+    }
+    const bool do_gate = (shared_expert_gate_bf16_dev != nullptr && shared_gate_scalar_dev != nullptr);
+    const bool do_q8 = (q_even_dev != nullptr && q_odd_dev != nullptr && bias12_dev != nullptr && q8_scales_dev != nullptr);
+    const bool do_f16 = (out_mixed_f16_dev != nullptr);
+    const bool do_plan = (layer_expert_to_slot_dev != nullptr && out_unique_slots_dev != nullptr &&
+                          out_unique_off_dev != nullptr && out_unique_cnt_dev != nullptr &&
+                          out_pair_tok_dev != nullptr && out_pair_w_dev != nullptr &&
+                          out_num_unique_hits_dev != nullptr);
+    const bool has_mixed_ops = (mixed_dev != nullptr) && (do_gate || do_q8 || do_f16);
+    auto cs = static_cast<cudaStream_t>(stream);
+
+    if (!fuse_router_hc_enabled()) {
+        if (!moe_router_top8(router_logits_dev, router_ids_dev, router_weights_dev, stream, err, batch)) return false;
+        if (do_plan) {
+            if (!moe_plan_route_batch(router_ids_dev, router_weights_dev, layer_expert_to_slot_dev,
+                                      cache_base_dev, slot_bytes, batch,
+                                      out_unique_slots_dev, out_unique_off_dev, out_unique_cnt_dev,
+                                      out_pair_tok_dev, out_pair_w_dev, out_num_unique_hits_dev, stream, err)) {
+                return false;
+            }
+        }
+        if (do_gate && mixed_dev != nullptr) {
+            shared_expert_gate_bf16_batch_kernel<<<batch, 256u, 0, cs>>>(
+                shared_expert_gate_bf16_dev, mixed_dev, shared_gate_scalar_dev, hidden);
+            if (!check_launch("shared_expert_gate_bf16_batch", err)) return false;
+        }
+        if (do_q8 && mixed_dev != nullptr) {
+            if (!quantize_f32_to_q8_16_interleaved(mixed_dev, q_even_dev, q_odd_dev, bias12_dev, q8_scales_dev,
+                                                   hidden, batch, stream, err)) {
+                return false;
+            }
+        }
+        if (do_f16 && mixed_dev != nullptr) {
+            ::extensa::ops::detail::launch_f32_to_f16_vec(mixed_dev, out_mixed_f16_dev, batch * hidden, cs);
+            if (!check_launch("moe_router_f32_to_f16_fallback", err)) return false;
+        }
+        return true;
+    }
+
+    const uint32_t grid_x = has_mixed_ops ? (1u + batch) : 1u;
+    return pdl_launch("moe_router_top8_gate_q8_plan_batch", err,
+                      moe_router_top8_gate_q8_plan_batch_kernel,
+                      dim3(grid_x), dim3(256u), 0, cs,
+                      router_logits_dev, mixed_dev,
+                      do_gate ? shared_expert_gate_bf16_dev : nullptr,
+                      router_ids_dev, router_weights_dev,
+                      do_gate ? shared_gate_scalar_dev : nullptr,
+                      hidden, batch,
+                      do_plan ? layer_expert_to_slot_dev : nullptr,
+                      cache_base_dev, slot_bytes,
+                      out_unique_slots_dev, out_unique_off_dev, out_unique_cnt_dev,
+                      out_pair_tok_dev, out_pair_w_dev, out_num_unique_hits_dev,
+                      do_q8 ? q_even_dev : nullptr,
+                      do_q8 ? q_odd_dev : nullptr,
+                      do_q8 ? bias12_dev : nullptr,
+                      do_q8 ? q8_scales_dev : nullptr,
+                      do_f16 ? out_mixed_f16_dev : nullptr);
+}
+
+bool gr_post_residual_rmsnorm_inject(float* R_dev,
+                                     const float* block_out_dev,
+                                     const float* prev_inject_dev,
+                                     const float* next_gamma_dev,
+                                     float* xn_out_dev,
+                                     const uint16_t* next_block_inject_bf16_dev,
+                                     float* next_inject_out_dev,
+                                     uint32_t hidden,
+                                     uint32_t hc,
+                                     float eps,
+                                     void* stream,
+                                     std::string& err,
+                                     uint32_t batch) {
+    if (batch == 0u) return true;
+    const bool do_inject = (next_block_inject_bf16_dev != nullptr && next_inject_out_dev != nullptr);
+    auto cs = static_cast<cudaStream_t>(stream);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    if (do_inject && hidden == 2048u && hc == 4u && fuse_router_hc_enabled() && hc_cluster4_supported()) {
+        cudaLaunchAttribute attrs[2]{};
+        attrs[0].id = cudaLaunchAttributeClusterDimension;
+        attrs[0].val.clusterDim = {4u, 1u, 1u};
+        int num_attrs = 1;
+        if (::extensa::pdl_enabled()) {
+            attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attrs[1].val.programmaticStreamSerializationAllowed = 1;
+            num_attrs = 2;
+        }
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(4u, batch);
+        cfg.blockDim = dim3(256u);
+        cfg.dynamicSmemBytes = 0;
+        cfg.stream = cs;
+        cfg.attrs = attrs;
+        cfg.numAttrs = num_attrs;
+        const cudaError_t e = cudaLaunchKernelEx(&cfg, gr_post_residual_rmsnorm_inject_cluster_kernel,
+                                                 R_dev, block_out_dev, prev_inject_dev, next_gamma_dev,
+                                                 xn_out_dev, next_block_inject_bf16_dev, next_inject_out_dev, eps);
+        if (e != cudaSuccess) {
+            err = std::string("gr_post_residual_rmsnorm_inject cluster launch: ") + cudaGetErrorString(e);
+            return false;
+        }
+        return true;
+    }
+#endif
+    if (!gr_post_residual_rmsnorm(R_dev, block_out_dev, prev_inject_dev, next_gamma_dev, xn_out_dev,
+                                  hidden, hc, eps, stream, err, batch)) {
+        return false;
+    }
+    if (do_inject) {
+        hc_block_inject_bf16_batch_kernel<<<dim3(hc, batch), 128u, 0, cs>>>(
+            next_block_inject_bf16_dev, xn_out_dev, next_inject_out_dev, hc * hidden);
+        return check_launch("hc_block_inject_bf16_batch", err);
+    }
+    return true;
+}
 
 bool replicate_embed_bf16_to_hc(const uint16_t* emb_bf16_dev, float* R_dev, uint32_t hidden, uint32_t hc,
                                 void* stream, std::string& err, uint32_t batch) {
@@ -2922,10 +3461,13 @@ bool verify_accept_stochastic_batch_ex(const int32_t* tk_ids_dev,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
+    const bool dual_ema = dual_shaping_ema_enabled();
+    const float shaped_top_p = (dual_ema && draft_shaping_enabled()) ? fminf(top_p, draft_shaping_top_p()) : top_p;
     verify_accept_stochastic_kernel<<<1u, 256u, 0, cs>>>(
         tk_ids_dev, tk_vals_dev, V, eff_k, draft_ids_dev, draft_dists_dev,
         has_stoch_draft, use_block_verify, temperature, top_p, seed, base_pos,
-        eos_id, eot_id, out_res_dev, tree, spec_relaxed_tau, spec_relaxed_entropy, greedy_relaxed);
+        eos_id, eot_id, out_res_dev, tree, spec_relaxed_tau, spec_relaxed_entropy, greedy_relaxed,
+        dual_ema, shaped_top_p);
     return check_launch("verify_accept_stochastic_batch", err);
 }
 

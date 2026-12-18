@@ -18,11 +18,42 @@ namespace extensa {
 // - Deduplicates completed 1,024-token KV pages across sibling/child branches via shared_ptr
 //   (10 branches sharing a 32K repo prompt store those 32 KV pages ONCE instead of 10x!).
 // - Evicts stale LRU leaf checkpoints first so hot shared ancestor prompts stay resident.
+// Content-addressed span describing a single expanded image inside a multimodal prompt.
+struct ImageSpanKey {
+    uint32_t start_pos{0};     // index of first image_token_id in expanded token sequence
+    uint32_t token_count{0};   // number of image_token_id tokens for this image
+    uint64_t hash_lo{0};       // 128-bit FastHash64 over (grid.t, grid.h, grid.w, preprocessed patches)
+    uint64_t hash_hi{0};
+
+    bool operator==(const ImageSpanKey& o) const {
+        return start_pos == o.start_pos && token_count == o.token_count &&
+               hash_lo == o.hash_lo && hash_hi == o.hash_hi;
+    }
+    bool operator!=(const ImageSpanKey& o) const { return !(*this == o); }
+};
+
+// Returns true iff `cached_spans` matches the exact prefix of `prompt_spans` lying strictly inside
+// [0, prefix_len) and no image in `prompt_spans` straddles `prefix_len`.
+inline bool image_spans_match_prefix(const std::vector<ImageSpanKey>& cached_spans,
+                                     const std::vector<ImageSpanKey>& prompt_spans,
+                                     size_t prefix_len) {
+    size_t matched = 0u;
+    for (const auto& sp : prompt_spans) {
+        if (sp.start_pos >= prefix_len) break;
+        if (static_cast<size_t>(sp.start_pos) + sp.token_count > prefix_len) return false;
+        if (matched >= cached_spans.size() || cached_spans[matched] != sp) return false;
+        ++matched;
+    }
+    return matched == cached_spans.size();
+}
+
 struct PrefixCheckpoint {
     std::vector<int32_t> tokens;
     int32_t pos{0};
+    int32_t rope_delta{0};
     int32_t prev_tok1{-1};
     int32_t prev_tok2{-1};
+    std::vector<ImageSpanKey> image_spans;  // empty for pure-text checkpoints
     std::vector<uint8_t> state_bytes;
     std::vector<uint8_t> dflash_ring_bytes;
     uint32_t kv_pages{0};

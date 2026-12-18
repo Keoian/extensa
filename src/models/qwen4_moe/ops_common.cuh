@@ -162,11 +162,29 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+template <bool UseQmmaSf = true>
 __device__ __forceinline__ void mma_m16n8k32_fp8(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
 ) {
+#if __CUDA_ARCH__ >= 1200
+    if constexpr (UseQmmaSf) {
+        // Consumer Blackwell (sm_120a): block-scaled MXFP8 MMA with constant UE8M0 unit scales (0x7f = 1.0)
+        // emits full-rate QMMA.SF (2.0x FP8 Tensor Core throughput vs half-rate plain QMMA) with identical math.
+        constexpr uint32_t kUnitScaleUe8m0 = 0x7f7f7f7fu;
+        asm volatile(
+            "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
+            "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+            "%10, {0, 0}, %11, {0, 0};\n"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+              "r"(kUnitScaleUe8m0), "r"(kUnitScaleUe8m0)
+        );
+        return;
+    }
+#endif
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"

@@ -202,6 +202,8 @@ void Qwen4Engine::release() {
     if (commit_stream_) { cuda_stream_destroy(commit_stream_); commit_stream_ = nullptr; }
     if (copy_stream_) { cuda_stream_destroy(copy_stream_); copy_stream_ = nullptr; }
     if (stream_) {
+        std::string ignore_err;
+        (void) reset_stream_l2_persist_window(stream_, ignore_err);
         cuda_stream_destroy(stream_);
         stream_ = nullptr;
     }
@@ -258,6 +260,9 @@ void Qwen4Engine::release() {
     in_place_round_promos_.clear();
     d_decode_pcie_stage_ = nullptr;
     d_p_unique_slots_ = nullptr;
+    ops::q6_lmhead_cluster_free(lmhead_cluster_idx_);
+    lmhead_cluster_scratch_vram_.release();
+    if (drafter_) drafter_->set_lmhead_cluster_index(nullptr, nullptr);
     runtime_vram_.release();
     vk_igpu_.release();
     w_ = nullptr;
@@ -325,6 +330,24 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         cpu_check_mode_ = (v >= 2) ? 2u : (v == 1 ? 1u : 0u);
         if (cpu_check_mode_ != 0u) std::fprintf(stderr, "[cpu_check] EXTENSA_CPU_CHECK=%u enabled (slow, sync per expert)\n", cpu_check_mode_);
     }
+    const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
+    // Deliverable 3: Best-effort 2 MiB Transparent Hugepages (EXTENSA_CPU_THP=1 default) on RAM expert arena.
+    if (w_ != nullptr && w_->pinned_experts.host_base() != nullptr && !w_->pinned_experts.is_file_backed()) {
+        (void) w_->pinned_experts.apply_cpu_thp(cpu_thp_enabled());
+    }
+    // Load-verified 1-bit no_subnorm_scales fast F16C scale decode stamp (~15 ms across 10,240 experts in RAM).
+    // Skipped for read-only file-backed mmap expert stores AND for SC6 arenas (already scanned/stamped during SC6 pack!).
+    if (w_ != nullptr && w_->pinned_experts.host_base() != nullptr && !w_->pinned_experts.is_file_backed() &&
+        !w_->expert_layout.sc6 &&
+        w_->pinned_experts.capacity() >= static_cast<uint64_t>(S::kTotalExperts) * slot_bytes &&
+        cpu_pool_.fast_scales_enabled()) {
+        ops::stamp_all_expert_scale_flags(
+            w_->pinned_experts.host_base(), slot_bytes, S::kTotalExperts,
+            w_->expert_layout.gate_scale_off, w_->expert_layout.gate_scale_bytes,
+            w_->expert_layout.up_scale_off, w_->expert_layout.up_scale_bytes,
+            w_->expert_layout.down_scale_off, w_->expert_layout.down_scale_bytes,
+            w_->expert_layout.meta_off, cpu_pool_.active_threads());
+    }
 
     // Compute exact runtime VRAM requirement (Phase 9B FP16 transposed GDN state halves 60 -> 30 MiB!).
     gdn_state_fp16_ = true;
@@ -360,6 +383,12 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     const uint64_t idx_scores_bytes =
         align_up(static_cast<uint64_t>(kMaxLogitsRows) * d_idx_scores_static_cap_blocks_ * sizeof(float), 256);
     vram_reclaim_ = vram_reclaim_enabled();
+    const bool vram_reclaim_v2 = vram_reclaim_ && []() {
+        if (const char* v = std::getenv("EXTENSA_VRAM_RECLAIM_V2"); v != nullptr && v[0] != '\0') {
+            return std::atoi(v) != 0;
+        }
+        return true;
+    }();
     cache_policy_v2_ = cache_policy_v2_enabled();
     decode_pcie_min_cnt_ = 4u;
     if (const char* env_pm = std::getenv("EXTENSA_DECODE_PCIE_MIN_CNT"); env_pm && env_pm[0] != '\0') {
@@ -373,32 +402,50 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         uint64_t free_b = 0, tot_b = 0;
         std::string qerr;
         if (query_vram_usage(free_b, tot_b, qerr)) {
-            const uint64_t need_all = static_cast<uint64_t>(S::kTotalExperts) * S::kExpertSlotBytes + (192ull << 20);
+            const uint64_t need_all = static_cast<uint64_t>(S::kTotalExperts) * slot_bytes + (192ull << 20);
             if (free_b >= need_all) will_all_vram = true;
         }
     }
-    decode_pcie_stage_slots_ = (!drafter_ || decode_pcie_min_cnt_ == 0u || will_all_vram)
+    const uint64_t logits_bytes =
+        align_up(static_cast<uint64_t>(drafter_ ? kMaxLogitsRows : 1u) * S::kVocabSize * sizeof(float), 256);
+    const bool want_decode_pcie_stage = (drafter_ != nullptr && decode_pcie_min_cnt_ > 0u && !will_all_vram);
+    const uint32_t max_aliased_stage_slots = static_cast<uint32_t>(logits_bytes / slot_bytes);
+    // Reclaim V2: alias d_decode_pcie_stage_ inside lifetime-disjoint d_logits_ (7.58 MiB when drafter active).
+    // Guaranteed disjoint from QSA Split-KV (finishes before ev_router_ sync) and lm_head (runs after L39 MoE).
+    // Frees 3.38 MiB (+2 VRAM slots) AND expands decode_pcie_stage_slots_ from 2 -> 4 for free!
+    const bool alias_pcie_stage_in_logits =
+        want_decode_pcie_stage && vram_reclaim_v2 && (max_aliased_stage_slots >= 2u);
+    decode_pcie_stage_slots_ = !want_decode_pcie_stage
                                    ? 0u
-                                   : (vram_reclaim_ ? 2u : kDecodePcieStageSlots);
+                                   : (alias_pcie_stage_in_logits
+                                          ? std::min<uint32_t>(kDecodePcieStageSlots, max_aliased_stage_slots)
+                                          : (vram_reclaim_ ? 2u : kDecodePcieStageSlots));
     const uint64_t pcie_stage_bytes = (decode_pcie_stage_slots_ > 0u)
-        ? (align_up(static_cast<uint64_t>(decode_pcie_stage_slots_) * S::kExpertSlotBytes, 256) + 6144u)
+        ? ((alias_pcie_stage_in_logits
+                ? 0ull
+                : align_up(static_cast<uint64_t>(decode_pcie_stage_slots_) * slot_bytes, 256)) +
+           6144u)
         : 0ull;
     // Stage 4 R4 + Stage 6A: Immutable conv/PLE verify replay allows V=16 without 46.6 MiB snapshot blowup,
     // and SAM V=9..16 uses fused argmax so d_logits_ stays capped at kMaxLogitsRows=8 rows!
+    // Note: d_verify_gdn_conv_in_ stays sized at kMaxVerifyWindow (16) until engine_decode.cpp adopts a
+    // dynamic conv stride + rare SAM V=9..16 tail-slot borrow (never risk OOB write!).
     const uint64_t verify_gdn_qkv_bytes = vram_reclaim_
         ? 0ull
         : align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256);
+    const uint64_t verify_misc_bytes = vram_reclaim_v2 ? (640ull << 10) : (512ull << 10);
     const uint64_t verify_extra_bytes = drafter_ ? (
         (kMaxVerifyWindow - 1u) * align_up(idx_tail_total, 256) +
         align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256) +
         align_up(static_cast<uint64_t>(kMaxVerifyWindow) * S::kHcStreamDim * sizeof(float), 256) +
         verify_gdn_qkv_bytes +
         2u * align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads * sizeof(float), 256) +
-        align_up(static_cast<uint64_t>(kMaxLogitsRows) * S::kVocabSize * sizeof(float), 256) +
+        logits_bytes +
         pcie_stage_bytes +
-        (512ull << 10)) : align_up(static_cast<uint64_t>(S::kVocabSize) * sizeof(float), 256);
-    // Stage 4 R2+R3+R5: Exact scratch sizing (no permanent 32 MiB d_w_bf16_scratch_, B=16 d_b_* -> ~4.6 MiB used, 6.5 MiB cap)
-    const uint64_t scratch_bytes = (6656ull << 10) + idx_scores_bytes + verify_extra_bytes;
+        verify_misc_bytes) : logits_bytes;
+    // Stage 4 R2+R3+R5 + Reclaim V2: Exact scratch sizing (~4.68 MiB non-verify scratch used -> 4.875 MiB cap with >=240 KiB margin).
+    const uint64_t base_scratch_bytes = vram_reclaim_v2 ? (4992ull << 10) : (6656ull << 10);
+    const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes;
     const uint64_t total_runtime = total_state_bytes + scratch_bytes;
 
     if (!runtime_vram_.init(total_runtime, err)) return false;
@@ -438,6 +485,68 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         if (!ops::q6_repack_bitplane_inplace(w_->lm_head, stream_, err)) return false;
     }
 
+    // 1c. Wave 2: Exact Clustered Cauchy-Schwarz lm_head index (~9 MiB VRAM + ~1.5 MiB scratch),
+    //     allocated cleanly BEFORE w_->allocate_expert_cache() so VRAM budget accounts for it automatically!
+    if (w_ != nullptr && w_->lm_head.blocks != nullptr && w_->lm_head.bf16_ref == nullptr &&
+        ops::lmhead_cluster_enabled() && !blas_.is_sm61()) {
+        std::string cs_path;
+        if (const char* env_cs = std::getenv("EXTENSA_LMHEAD_CLUSTER_CACHE"); env_cs && env_cs[0] != '\0') {
+            cs_path = env_cs;
+        } else {
+            const std::string pcd = default_prefix_cache_dir();
+            if (!pcd.empty()) {
+                std::error_code ec;
+                const auto cache_parent = std::filesystem::path(pcd).parent_path();
+                std::filesystem::create_directories(cache_parent, ec);
+                cs_path = (cache_parent / "lmhead_cs4096.bin").string();
+            }
+        }
+        bool loaded_cs = false;
+        if (!cs_path.empty()) {
+            std::string lerr;
+            if (ops::q6_lmhead_cluster_load(cs_path, lmhead_cluster_idx_, lerr)) {
+                if (lmhead_cluster_idx_.rows == w_->lm_head.rows &&
+                    lmhead_cluster_idx_.cols == w_->lm_head.cols &&
+                    lmhead_cluster_idx_.num_clusters == 4096u) {
+                    loaded_cs = true;
+                } else {
+                    ops::q6_lmhead_cluster_free(lmhead_cluster_idx_);
+                }
+            }
+        }
+        if (!loaded_cs) {
+            const auto t_cs0 = std::chrono::steady_clock::now();
+            std::string berr;
+            if (ops::q6_lmhead_cluster_build(w_->lm_head, 4096u, lmhead_cluster_idx_, stream_, berr,
+                                             /*permute_inplace=*/false)) {
+                const double cs_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cs0).count();
+                if (!cs_path.empty()) {
+                    std::string serr;
+                    (void) ops::q6_lmhead_cluster_save(lmhead_cluster_idx_, cs_path, serr);
+                }
+                std::fprintf(stderr, "[extensa] lm_head clustered CS index built: C=%u (%.2f MiB VRAM, %.0f ms)\n",
+                             lmhead_cluster_idx_.num_clusters,
+                             static_cast<double>(lmhead_cluster_idx_.vram_bytes()) / (1024.0 * 1024.0), cs_ms);
+            } else {
+                std::fprintf(stderr, "[extensa] lm_head clustered CS build skipped: %s\n", berr.c_str());
+            }
+        }
+        if (lmhead_cluster_idx_.valid()) {
+            const uint64_t sb = ops::gemv_q6_lmhead_cluster_scratch_bytes(
+                w_->lm_head.rows, w_->lm_head.cols, lmhead_cluster_idx_.num_clusters, kMaxLogitsRows, 64u);
+            std::string serr;
+            if (lmhead_cluster_scratch_vram_.init(sb, serr)) {
+                if (drafter_) {
+                    drafter_->set_lmhead_cluster_index(&lmhead_cluster_idx_, lmhead_cluster_scratch_vram_.base());
+                }
+            } else {
+                ops::q6_lmhead_cluster_free(lmhead_cluster_idx_);
+                std::fprintf(stderr, "[extensa] lm_head clustered CS scratch skipped: %s\n", serr.c_str());
+            }
+        }
+    }
+
     // 2. Stage 4 R1: Allocate Unified VRAM Expert Cache AFTER runtime_vram_ and blas_ are allocated!
     if (w_->expert_cache_vram.base() == nullptr && w_->pinned_experts.host_base() != nullptr) {
         uint64_t hm_mib = vram_headroom_mib;
@@ -454,7 +563,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (auto_fit.ctx || auto_fit.kv) {
         const uint32_t slots = w_->expert_cache_slots;
         const bool host_arena_released =
-            slots >= S::kTotalExperts + kHostArenaReleaseSurplusSlots && w_->pinned_experts.host_base() != nullptr;
+            slots >= S::kTotalExperts + kHostArenaReleaseSurplusSlots && w_->sc6_outlier_count == 0u &&
+            w_->pinned_experts.host_base() != nullptr;
         // q4_kv_ is still false under the KV auto-pick (INT8 first).
         auto_fit_result_ = compute_auto_fit(auto_fit, slots, host_arena_released, vram_kv_pages_override_env(), q4_kv_,
                                             max_kv_pages_);
@@ -611,8 +721,14 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         d_pen_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxGpuPenUnique) * sizeof(int32_t), 256));
         d_pen_counts_ = static_cast<uint32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxGpuPenUnique) * sizeof(uint32_t), 256));
         if (decode_pcie_stage_slots_ > 0u) {
-            d_decode_pcie_stage_ = static_cast<uint8_t*>(
-                runtime_vram_.alloc(static_cast<uint64_t>(decode_pcie_stage_slots_) * S::kExpertSlotBytes, 256));
+            if (alias_pcie_stage_in_logits) {
+                EXTENSA_ASSERT(d_logits_ != nullptr);
+                EXTENSA_ASSERT(static_cast<uint64_t>(decode_pcie_stage_slots_) * slot_bytes <= logits_bytes);
+                d_decode_pcie_stage_ = reinterpret_cast<uint8_t*>(d_logits_);
+            } else {
+                d_decode_pcie_stage_ = static_cast<uint8_t*>(
+                    runtime_vram_.alloc(static_cast<uint64_t>(decode_pcie_stage_slots_) * slot_bytes, 256));
+            }
             auto* d_p_meta = static_cast<uint8_t*>(runtime_vram_.alloc(6144u, 256));
             d_p_unique_slots_ = reinterpret_cast<const uint8_t**>(d_p_meta);
             d_p_unique_off_ = reinterpret_cast<uint32_t*>(d_p_meta + 2048u);
@@ -683,8 +799,31 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         return false;
     }
 
+    // Deliverable 4: Blackwell 32 MB L2 persistence pinning (EXTENSA_L2_PIN=1 default on sm_120a).
+    // Pins the contiguous hot batched activation & routing workspace [d_x_bf16_scratch_ .. runtime_vram_.used())
+    // (~4.5 MiB) inside the persisting L2 partition so decode/verify activations stay L2-resident across layers!
+    if (l2_pin_enabled() && stream_ != nullptr && d_x_bf16_scratch_ != nullptr) {
+        const uint8_t* win_base = reinterpret_cast<const uint8_t*>(d_x_bf16_scratch_);
+        const uint8_t* win_end = runtime_vram_.base() + runtime_vram_.used();
+        const uint64_t win_bytes = (win_end > win_base) ? static_cast<uint64_t>(win_end - win_base) : 0ull;
+        const uint64_t req_l2 = l2_pin_requested_bytes();
+        if (win_bytes > 0ull && req_l2 > 0ull) {
+            uint64_t actual_l2 = 0ull;
+            std::string l2_err;
+            if (cuda_set_persisting_l2_size(req_l2, &actual_l2, l2_err) && actual_l2 > 0ull) {
+                const float hit_ratio = (win_bytes <= actual_l2)
+                                            ? 1.0f
+                                            : static_cast<float>(static_cast<double>(actual_l2) /
+                                                                 static_cast<double>(win_bytes));
+                if (!set_stream_l2_persist_window(stream_, win_base, win_bytes, hit_ratio, l2_err)) {
+                    std::fprintf(stderr, "[extensa] L2 persistence window skipped: %s\n", l2_err.c_str());
+                }
+            }
+        }
+    }
+
     // 4. Small pinned host block (decode + B=32 batch buffers + 4-slot async LRFU promo ring = ~7.8 MiB)
-    const uint64_t pinned_total = (1ull << 20) + kPromoRing * S::kExpertSlotBytes;
+    const uint64_t pinned_total = (1ull << 20) + kPromoRing * slot_bytes;
     if (!cuda_alloc_pinned_small(h_pinned_block_, pinned_total, err)) return false;
     auto* hb = static_cast<uint8_t*>(h_pinned_block_);
     h_router_ids_ = reinterpret_cast<int32_t*>(hb);
@@ -728,7 +867,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
 
     h_promo_bounce_ = hb + (1ull << 20);
     for (uint32_t p = 0; p < kPromoRing; ++p) {
-        promo_ring_[p].h_bounce = h_promo_bounce_ + static_cast<uint64_t>(p) * S::kExpertSlotBytes;
+        promo_ring_[p].h_bounce = h_promo_bounce_ + static_cast<uint64_t>(p) * slot_bytes;
     }
 
     // 5. Initialize VRAM expert cache (Stage 4 C1+C5+C6: indexed binary min-heap + idle-DDR5 burst, no dead slot_ref_bit_)
@@ -791,11 +930,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     in_place_round_promos_.reserve(64);
 
     if (w_->expert_cache_slots >= S::kTotalExperts && w_->pinned_experts.host_base() != nullptr) {
-        const uint64_t total_exp_bytes = static_cast<uint64_t>(S::kTotalExperts) * S::kExpertSlotBytes;
+        const uint64_t total_exp_bytes = static_cast<uint64_t>(S::kTotalExperts) * slot_bytes;
         const bool was_file_backed = w_->pinned_experts.is_file_backed();
         if (was_file_backed) {
             // Chunked readahead + upload so a 24+ GB GPU + 16 GB RAM host avoids 4 KiB MADV_RANDOM faults.
-            const uint64_t chunk_bytes = 32ull * S::kExpertSlotBytes;
+            const uint64_t chunk_bytes = 32ull * slot_bytes;
             for (uint64_t off = 0; off < total_exp_bytes; off += chunk_bytes) {
                 const uint64_t cur = std::min(chunk_bytes, total_exp_bytes - off);
                 w_->pinned_experts.advise_willneed(off, cur);
@@ -812,8 +951,14 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             return false;
         }
         for (uint32_t gid = 0; gid < S::kTotalExperts; ++gid) {
-            expert_to_slot_[gid] = static_cast<int32_t>(gid);
-            slot_to_expert_[gid] = static_cast<int32_t>(gid);
+            if (w_->is_expert_cpu_only(gid)) {
+                // Rare SC6 outlier expert (span > 63): keep CPU-only with full 8-bit side table (0.0000 KLD).
+                expert_to_slot_[gid] = -1;
+                slot_to_expert_[gid] = -1;
+            } else {
+                expert_to_slot_[gid] = static_cast<int32_t>(gid);
+                slot_to_expert_[gid] = static_cast<int32_t>(gid);
+            }
         }
         free_slot_cursor_ = S::kTotalExperts;
         if (d_expert_to_slot_ != nullptr) {
@@ -825,9 +970,9 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         heap_rebuild();
         // B3: On 32+ GB GPUs with >= 1,024 surplus slots above all 10,240 experts, release the 16.88 GiB host
         // expert arena immediately after VRAM upload and cap VRAM KV pages to surplus slots so resident experts
-        // are never evicted without host backing.
+        // are never evicted without host backing. (Keep host arena alive if any rare SC6 cpu-only outliers exist.)
         // Step 2a predicts this cap for --ctx auto / --kv-mode auto (same condition).
-        if (w_->expert_cache_slots >= S::kTotalExperts + kHostArenaReleaseSurplusSlots) {
+        if (w_->expert_cache_slots >= S::kTotalExperts + kHostArenaReleaseSurplusSlots && w_->sc6_outlier_count == 0u) {
             const uint32_t slots_pp = kv_slots_per_page();
             const uint32_t surplus_pages = (w_->expert_cache_slots - S::kTotalExperts) / slots_pp;
             vram_kv_page_cap_ = std::min<uint32_t>(vram_kv_page_cap_, surplus_pages);
@@ -1475,8 +1620,9 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
             static_cast<uint64_t>(max_kv_pages_) * (KV::kPageTokens / S::kIdxCompressRatio) + 1024u;
         const uint64_t need_bytes =
             align_up(static_cast<uint64_t>(kMaxLogitsRows) * full_blocks * sizeof(float), 256);
+        const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
         const uint32_t need_slots =
-            static_cast<uint32_t>((need_bytes + S::kExpertSlotBytes - 1ull) / S::kExpertSlotBytes);
+            static_cast<uint32_t>((need_bytes + slot_bytes - 1ull) / slot_bytes);
         const uint32_t min_keep = (w_->expert_cache_slots >= 2600u) ? 2400u : 64u;
         if (cache_base != nullptr && active_expert_slots_ >= min_keep + need_slots) {
             const uint32_t new_active = active_expert_slots_ - need_slots;
@@ -1495,7 +1641,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
                 deferred_active_slots_ = 0xFFFFFFFFu;
             }
             d_idx_scores_ =
-                reinterpret_cast<float*>(cache_base + static_cast<uint64_t>(new_active) * S::kExpertSlotBytes);
+                reinterpret_cast<float*>(cache_base + static_cast<uint64_t>(new_active) * slot_bytes);
             d_idx_scores_cap_blocks_ = full_blocks;
             d_idx_scores_borrowed_slots_ = need_slots;
         } else {
@@ -1532,7 +1678,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
         if (deferred_active_slots_ != 0xFFFFFFFFu && deferred_active_slots_ >= active_expert_slots_) {
             deferred_active_slots_ = 0xFFFFFFFFu;
         }
-        uint8_t* chunk_base = cache_base + static_cast<uint64_t>(new_active) * S::kExpertSlotBytes;
+        uint8_t* chunk_base = cache_base + static_cast<uint64_t>(new_active) * w_->expert_layout.slot_bytes;
         for (uint32_t k = idx_pages_per_chunk - 1u; k >= 1u; --k) {
             free_idx_vram_pool_.push_back(chunk_base + static_cast<uint64_t>(k) * idx_page_bytes);
         }
@@ -1586,7 +1732,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
                 deferred_active_slots_ = 0xFFFFFFFFu;
             }
 
-            uint8_t* dev_p = cache_base + static_cast<uint64_t>(new_active) * S::kExpertSlotBytes;
+            uint8_t* dev_p = cache_base + static_cast<uint64_t>(new_active) * w_->expert_layout.slot_bytes;
             kv_pages_[p] = KvPageMeta{true, vram_kv_pages_, nullptr, dev_p, nullptr, nullptr, -1};
             ++vram_kv_pages_;
             h_kv_page_ptrs_[p] = dev_p;
@@ -2034,6 +2180,7 @@ bool Qwen4Engine::reset(std::string& err) {
     pos_ = 0;
     rope_delta_ = 0;
     has_multimodal_history_ = false;
+    history_image_spans_.clear();
     prev_tok1_ = -1;
     prev_tok2_ = -1;
     draft_oov_rej_ = 0;

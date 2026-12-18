@@ -4,6 +4,7 @@
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/lora.hpp"
+#include "extensa/ops/cpu_nvfp4.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #ifndef _WIN32
@@ -70,6 +72,192 @@ struct ExpertCopyOp {
     uint64_t dst_off;
     uint32_t nbytes;
 };
+
+struct Sc6ScaleCopyOp {
+    uint64_t file_off;
+    uint32_t gid;      // [0 .. kTotalExperts - 1]
+    uint32_t nbytes;   // raw 8-bit scale tensor size (65,536 B)
+    uint8_t kind;      // 0 = gate, 1 = up, 2 = down
+};
+
+struct Sc6PackAccum {
+    std::vector<ops::Sc6ScanResult> scans;  // [kTotalExperts * 3]
+    std::mutex mu;
+    std::unordered_map<uint32_t, std::array<std::vector<uint8_t>, 3>> outlier_raw;
+
+    void reset(uint32_t total_experts) {
+        scans.assign(static_cast<size_t>(total_experts) * 3u, ops::Sc6ScanResult{});
+        std::lock_guard<std::mutex> lk(mu);
+        outlier_raw.clear();
+    }
+};
+
+// Collect SC6-mode expert copy ops: non-scale tensors go straight to their SC6 slot offsets,
+// while the 3 scale tensors per expert are recorded in `scale_ops_by_shard` for on-the-fly 6-bit packing.
+bool collect_sc6_expert_ops(const SafeTensorsArchive& ar,
+                            std::vector<std::vector<ExpertCopyOp>>& direct_ops_by_shard,
+                            std::vector<std::vector<Sc6ScaleCopyOp>>& scale_ops_by_shard,
+                            std::string& err) {
+    using S = Qwen4A3BShape;
+    const size_t n_shards = ar.shards().size();
+    direct_ops_by_shard.assign(n_shards, {});
+    scale_ops_by_shard.assign(n_shards, {});
+    for (auto& v : direct_ops_by_shard) v.reserve(18432);
+    for (auto& v : scale_ops_by_shard) v.reserve(6144);
+
+    for (uint32_t l = 0; l < S::kNumLayers; ++l) {
+        const std::string lprefix = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.";
+        for (uint32_t e = 0; e < S::kNumExperts; ++e) {
+            const uint32_t gid = l * S::kNumExperts + e;
+            const uint64_t slot_off = static_cast<uint64_t>(gid) * S::kSc6ExpertSlotBytes;
+            const std::string ep = lprefix + std::to_string(e);
+            auto enqueue_direct = [&](const std::string& suf, uint64_t rel_dst, uint64_t expected_b) -> bool {
+                const TensorInfo* info = ar.find(ep + suf);
+                if (!info || info->nbytes != expected_b) {
+                    err = "missing/bad expert tensor " + ep + suf;
+                    return false;
+                }
+                direct_ops_by_shard[info->shard_index].push_back(
+                    ExpertCopyOp{info->file_offset, slot_off + rel_dst, static_cast<uint32_t>(expected_b)});
+                return true;
+            };
+            auto enqueue_scale = [&](const std::string& suf, uint8_t kind, uint64_t expected_b) -> bool {
+                const TensorInfo* info = ar.find(ep + suf);
+                if (!info || info->nbytes != expected_b) {
+                    err = "missing/bad expert tensor " + ep + suf;
+                    return false;
+                }
+                scale_ops_by_shard[info->shard_index].push_back(
+                    Sc6ScaleCopyOp{info->file_offset, gid, static_cast<uint32_t>(expected_b), kind});
+                return true;
+            };
+            if (!enqueue_direct(".gate_proj.weight", S::kSc6GateDataOff, S::kGateDataBytes)) return false;
+            if (!enqueue_scale(".gate_proj.weight_scale", 0u, S::kGateScaleBytes)) return false;
+            if (!enqueue_direct(".up_proj.weight", S::kSc6UpDataOff, S::kUpDataBytes)) return false;
+            if (!enqueue_scale(".up_proj.weight_scale", 1u, S::kUpScaleBytes)) return false;
+            if (!enqueue_direct(".down_proj.weight", S::kSc6DownDataOff, S::kDownDataBytes)) return false;
+            if (!enqueue_scale(".down_proj.weight_scale", 2u, S::kDownScaleBytes)) return false;
+            if (!enqueue_direct(".gate_proj.input_scale", S::kSc6MetaOff + offsetof(ExpertMeta, gate_input_scale), sizeof(float))) return false;
+            if (!enqueue_direct(".gate_proj.weight_scale_2", S::kSc6MetaOff + offsetof(ExpertMeta, gate_weight_scale2), sizeof(float))) return false;
+            if (!enqueue_direct(".up_proj.input_scale", S::kSc6MetaOff + offsetof(ExpertMeta, up_input_scale), sizeof(float))) return false;
+            if (!enqueue_direct(".up_proj.weight_scale_2", S::kSc6MetaOff + offsetof(ExpertMeta, up_weight_scale2), sizeof(float))) return false;
+            if (!enqueue_direct(".down_proj.input_scale", S::kSc6MetaOff + offsetof(ExpertMeta, down_input_scale), sizeof(float))) return false;
+            if (!enqueue_direct(".down_proj.weight_scale_2", S::kSc6MetaOff + offsetof(ExpertMeta, down_weight_scale2), sizeof(float))) return false;
+        }
+    }
+    for (auto& v : direct_ops_by_shard) {
+        std::sort(v.begin(), v.end(), [](const ExpertCopyOp& a, const ExpertCopyOp& b) {
+            return a.file_off < b.file_off;
+        });
+    }
+    for (auto& v : scale_ops_by_shard) {
+        std::sort(v.begin(), v.end(), [](const Sc6ScaleCopyOp& a, const Sc6ScaleCopyOp& b) {
+            return a.file_off < b.file_off;
+        });
+    }
+    return true;
+}
+
+void pack_sc6_scale_ops_parallel(const std::vector<Sc6ScaleCopyOp>& ops,
+                                 const uint8_t* raw_buf,
+                                 const std::vector<uint64_t>* raw_offs,
+                                 uint8_t* exp_base,
+                                 Sc6PackAccum& accum,
+                                 uint32_t num_threads) {
+    using S = Qwen4A3BShape;
+    if (ops.empty()) return;
+    static constexpr uint64_t kRelScaleOff[3] = {S::kSc6GateScaleOff, S::kSc6UpScaleOff, S::kSc6DownScaleOff};
+    const uint32_t nt = std::min<uint32_t>(std::max<uint32_t>(1u, num_threads), static_cast<uint32_t>(ops.size()));
+    auto worker = [&](size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1; ++i) {
+            const auto& op = ops[i];
+            const uint8_t* src = raw_offs ? (raw_buf + (*raw_offs)[i]) : (raw_buf + op.file_off);
+            const ops::Sc6ScanResult res = ops::sc6_scan_scales(src, op.nbytes);
+            accum.scans[static_cast<size_t>(op.gid) * 3u + op.kind] = res;
+            if (res.fits_sc6) {
+                uint8_t* dst = exp_base + static_cast<uint64_t>(op.gid) * S::kSc6ExpertSlotBytes + kRelScaleOff[op.kind];
+                ops::sc6_pack_scales(src, op.nbytes, res.min_val, dst);
+            } else {
+                std::vector<uint8_t> copy(src, src + op.nbytes);
+                std::lock_guard<std::mutex> lk(accum.mu);
+                accum.outlier_raw[op.gid][op.kind] = std::move(copy);
+            }
+        }
+    };
+    if (nt <= 1u) {
+        worker(0u, ops.size());
+    } else {
+        std::vector<std::thread> ts;
+        ts.reserve(nt - 1u);
+        for (uint32_t t = 1u; t < nt; ++t) {
+            const size_t i0 = (ops.size() * t) / nt;
+            const size_t i1 = (ops.size() * (t + 1u)) / nt;
+            ts.emplace_back(worker, i0, i1);
+        }
+        worker(0u, ops.size() / nt);
+        for (auto& th : ts) th.join();
+    }
+}
+
+void finalize_sc6_metadata(uint8_t* exp_base,
+                           Sc6PackAccum& accum,
+                           std::vector<uint8_t>& expert_cpu_only,
+                           std::vector<std::unique_ptr<uint8_t[]>>& outlier_scales,
+                           uint32_t& out_outlier_count) {
+    using S = Qwen4A3BShape;
+    expert_cpu_only.assign(S::kTotalExperts, 0u);
+    outlier_scales.clear();
+    out_outlier_count = 0u;
+    static constexpr uint64_t kRelScaleOff[3] = {S::kSc6GateScaleOff, S::kSc6UpScaleOff, S::kSc6DownScaleOff};
+    static constexpr uint64_t kRawScaleBytes[3] = {S::kGateScaleBytes, S::kUpScaleBytes, S::kDownScaleBytes};
+    const uint64_t total_u8_scales = S::kGateScaleBytes + S::kUpScaleBytes + S::kDownScaleBytes;
+
+    for (uint32_t gid = 0; gid < S::kTotalExperts; ++gid) {
+        uint8_t* slot = exp_base + static_cast<uint64_t>(gid) * S::kSc6ExpertSlotBytes;
+        auto* meta = reinterpret_cast<ExpertMeta*>(slot + S::kSc6MetaOff);
+        std::memset(meta->pad, 0, sizeof(meta->pad));
+
+        const ops::Sc6ScanResult& sg = accum.scans[static_cast<size_t>(gid) * 3u + 0u];
+        const ops::Sc6ScanResult& su = accum.scans[static_cast<size_t>(gid) * 3u + 1u];
+        const ops::Sc6ScanResult& sd = accum.scans[static_cast<size_t>(gid) * 3u + 2u];
+
+        if (sg.fits_sc6 && su.fits_sc6 && sd.fits_sc6) {
+            uint32_t flags = ops::kExpertScaleFlagsMagic | ops::kExpertScalePackedSc6;
+            if (sg.all_normal) flags |= ops::kExpertScaleFastGate;
+            if (su.all_normal) flags |= ops::kExpertScaleFastUp;
+            if (sd.all_normal) flags |= ops::kExpertScaleFastDown;
+            meta->pad[0] = flags;
+            meta->pad[1] = static_cast<uint32_t>(sg.min_val)
+                         | (static_cast<uint32_t>(su.min_val) << 8)
+                         | (static_cast<uint32_t>(sd.min_val) << 16)
+                         | ops::kExpertSc6BasesTag;
+        } else {
+            // Rare outlier expert (span > 63 on at least one tensor, ~5 of 10,240 experts):
+            // materialize lossless raw 8-bit [gate, up, down] side table and mark CPU-only so
+            // GPU VRAM slots stay 100% uniform fixed-stride SC6 with 0.0000 KLD!
+            auto buf = std::make_unique<uint8_t[]>(static_cast<size_t>(total_u8_scales));
+            uint64_t dst_off = 0ull;
+            const auto it = accum.outlier_raw.find(gid);
+            for (uint32_t k = 0; k < 3u; ++k) {
+                const ops::Sc6ScanResult& sc = accum.scans[static_cast<size_t>(gid) * 3u + k];
+                if (sc.fits_sc6) {
+                    ops::sc6_unpack_scales(slot + kRelScaleOff[k], static_cast<size_t>(kRawScaleBytes[k]),
+                                           sc.min_val, buf.get() + dst_off);
+                } else if (it != accum.outlier_raw.end() && it->second[k].size() == kRawScaleBytes[k]) {
+                    std::memcpy(buf.get() + dst_off, it->second[k].data(), static_cast<size_t>(kRawScaleBytes[k]));
+                } else {
+                    std::memset(buf.get() + dst_off, 0, static_cast<size_t>(kRawScaleBytes[k]));
+                }
+                dst_off += kRawScaleBytes[k];
+            }
+            ops::stamp_expert_sc6_outlier(slot, S::kSc6MetaOff, buf.get(),
+                                          S::kGateScaleBytes, S::kUpScaleBytes, S::kDownScaleBytes);
+            expert_cpu_only[gid] = 1u;
+            ++out_outlier_count;
+            outlier_scales.push_back(std::move(buf));
+        }
+    }
+}
 
 // Double-buffered pinned host staging for fast stream-ordered H2D dense weight uploads.
 // Falls back cleanly to synchronous cuda_copy_h2d if pinned allocation is unavailable.
@@ -910,9 +1098,12 @@ struct Qwen4Weights::PreloadState {
     bool valid{false};
     bool embed_loaded{false};
     bool thp_reserved{false};
+    bool sc6{false};
     HostMemInfo pre_host_mem{};
     SafeTensorsArchive ar;
     std::vector<std::vector<ExpertCopyOp>> expert_ops_by_shard;
+    std::vector<std::vector<Sc6ScaleCopyOp>> sc6_scale_ops_by_shard;
+    Sc6PackAccum sc6_accum;
     std::vector<uint8_t> expert_shard_done;
     double preload_sec{0.0};
 };
@@ -960,8 +1151,11 @@ bool Qwen4Weights::preload_host(const std::string& model_dir,
 
     ps->pre_host_mem = query_host_mem_info();
     const bool file_store = (expert_store.mode == ExpertStoreMode::Mmap);
+    const bool use_sc6 = (!file_store) && sc6_scales_enabled();
+    ps->sc6 = use_sc6;
+    const uint64_t slot_bytes = use_sc6 ? S::kSc6ExpertSlotBytes : S::kExpertSlotBytes;
     const uint64_t embed_bytes = static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * sizeof(uint16_t);
-    const uint64_t experts_bytes = static_cast<uint64_t>(S::kTotalExperts) * S::kExpertSlotBytes;
+    const uint64_t experts_bytes = static_cast<uint64_t>(S::kTotalExperts) * slot_bytes;
     const uint64_t needed_host = embed_bytes + (file_store ? 0ull : experts_bytes);
     const bool host_ram_ok =
         (ps->pre_host_mem.total_bytes == 0) ||
@@ -969,22 +1163,28 @@ bool Qwen4Weights::preload_host(const std::string& model_dir,
 
     const uint32_t num_threads = std::min<uint32_t>(12, std::max<uint32_t>(1, std::thread::hardware_concurrency()));
     ps->expert_ops_by_shard.resize(ps->ar.shards().size());
+    ps->sc6_scale_ops_by_shard.resize(ps->ar.shards().size());
     ps->expert_shard_done.assign(ps->ar.shards().size(), 0u);
 
     double ops_ms = 0.0;
     double thp_ms = 0.0;
     if (!file_store && host_ram_ok) {
         const auto t_ops0 = Clock::now();
-        std::vector<ExpertStoreCopyOp> all_ops;
-        if (!collect_expert_copy_ops(ps->ar, all_ops, err)) return false;
-        for (auto& v : ps->expert_ops_by_shard) v.reserve(24576);
-        for (const auto& op : all_ops) {
-            ps->expert_ops_by_shard[op.shard].push_back(ExpertCopyOp{op.src_off, op.dst_off, op.nbytes});
-        }
-        for (auto& v : ps->expert_ops_by_shard) {
-            std::sort(v.begin(), v.end(), [](const ExpertCopyOp& a, const ExpertCopyOp& b) {
-                return a.file_off < b.file_off;
-            });
+        if (use_sc6) {
+            if (!collect_sc6_expert_ops(ps->ar, ps->expert_ops_by_shard, ps->sc6_scale_ops_by_shard, err)) return false;
+            ps->sc6_accum.reset(S::kTotalExperts);
+        } else {
+            std::vector<ExpertStoreCopyOp> all_ops;
+            if (!collect_expert_copy_ops(ps->ar, all_ops, err)) return false;
+            for (auto& v : ps->expert_ops_by_shard) v.reserve(24576);
+            for (const auto& op : all_ops) {
+                ps->expert_ops_by_shard[op.shard].push_back(ExpertCopyOp{op.src_off, op.dst_off, op.nbytes});
+            }
+            for (auto& v : ps->expert_ops_by_shard) {
+                std::sort(v.begin(), v.end(), [](const ExpertCopyOp& a, const ExpertCopyOp& b) {
+                    return a.file_off < b.file_off;
+                });
+            }
         }
         ops_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ops0).count();
         const auto t_thp0 = Clock::now();
@@ -1025,14 +1225,35 @@ bool Qwen4Weights::preload_host(const std::string& model_dir,
         for (int s = static_cast<int>(ps->ar.shards().size()) - 1; s >= 0; --s) {
             if (should_stop()) break;
             const auto& ops = ps->expert_ops_by_shard[static_cast<size_t>(s)];
-            if (ops.empty()) continue;
+            const auto& sops = ps->sc6_scale_ops_by_shard[static_cast<size_t>(s)];
+            if (ops.empty() && sops.empty()) continue;
             const uint32_t su = static_cast<uint32_t>(s);
+            std::vector<uint8_t> raw_scales;
+            std::vector<uint64_t> raw_offs;
             std::vector<CopySpan> exp_spans;
-            exp_spans.reserve(ops.size());
+            exp_spans.reserve(ops.size() + sops.size());
             for (const auto& op : ops) {
                 exp_spans.push_back(CopySpan{op.file_off, exp_base + op.dst_off, op.nbytes});
             }
+            if (use_sc6 && !sops.empty()) {
+                raw_offs.resize(sops.size());
+                uint64_t total_sc = 0ull;
+                for (size_t i = 0; i < sops.size(); ++i) {
+                    raw_offs[i] = total_sc;
+                    total_sc += sops[i].nbytes;
+                }
+                raw_scales.resize(static_cast<size_t>(total_sc));
+                for (size_t i = 0; i < sops.size(); ++i) {
+                    exp_spans.push_back(CopySpan{sops[i].file_off, raw_scales.data() + raw_offs[i], sops[i].nbytes});
+                }
+                std::sort(exp_spans.begin(), exp_spans.end(), [](const CopySpan& a, const CopySpan& b) {
+                    return a.file_off < b.file_off;
+                });
+            }
             if (!read_spans_parallel(ps->ar, su, direct_io_ple, exp_spans, num_threads, err)) return false;
+            if (use_sc6 && !sops.empty()) {
+                pack_sc6_scale_ops_parallel(sops, raw_scales.data(), &raw_offs, exp_base, ps->sc6_accum, num_threads);
+            }
             ps->expert_shard_done[su] = 1u;
             ++pre_shards;
         }
@@ -1103,6 +1324,17 @@ bool Qwen4Weights::load(const std::string& model_dir,
     const bool dense_bf16 =
         (std::getenv("EXTENSA_DENSE_BF16") != nullptr && std::atoi(std::getenv("EXTENSA_DENSE_BF16")) != 0);
     const MemoryPlan plan = compute_memory_plan(config, dev, ctx_tokens, /*fp8_dense=*/!dense_bf16, /*q4_kv=*/false);
+    const bool use_sc6 = (expert_store.mode != ExpertStoreMode::Mmap) && plan.sc6_scales;
+    expert_layout = use_sc6 ? ExpertSlotLayout::packed_sc6() : ExpertSlotLayout::legacy_u8();
+    expert_cpu_only.clear();
+    sc6_outlier_scales_.clear();
+    sc6_outlier_count = 0u;
+    if (pre && pre->thp_reserved && pre->sc6 != use_sc6) {
+        // Rare mismatch (e.g. Pascal cc < 7 where plan disables SC6 after preload): discard preload arena cleanly.
+        pinned_experts.release();
+        pre->thp_reserved = false;
+        pre->expert_shard_done.assign(pre->ar.shards().size(), 0u);
+    }
     const DenseNvfp4Policy nvfp4 = plan.nvfp4_policy;
     nvfp4_policy = nvfp4;
     for (auto& lw : layers) {
@@ -1494,26 +1726,39 @@ bool Qwen4Weights::load(const std::string& model_dir,
 
         // Prepare expert copy ops & reserve 2 MiB THP host arena (if not already reserved by preload_host).
         std::vector<std::vector<ExpertCopyOp>> local_expert_ops;
+        std::vector<std::vector<Sc6ScaleCopyOp>> local_sc6_scale_ops;
+        Sc6PackAccum local_sc6_accum;
         std::vector<uint8_t> local_expert_done(num_shards, 0u);
+        const bool reuse_pre_thp = (pre && pre->thp_reserved && pre->sc6 == use_sc6);
         if (ram_experts) {
-            if (!pre || !pre->thp_reserved) {
-                local_expert_ops.resize(num_shards);
-                for (auto& v : local_expert_ops) v.reserve(24576);
-                std::vector<ExpertStoreCopyOp> all_ops;
-                if (!collect_expert_copy_ops(ar, all_ops, err)) return false;
-                for (const auto& op : all_ops) {
-                    local_expert_ops[op.shard].push_back(ExpertCopyOp{op.src_off, op.dst_off, op.nbytes});
+            if (!reuse_pre_thp) {
+                if (use_sc6) {
+                    if (!collect_sc6_expert_ops(ar, local_expert_ops, local_sc6_scale_ops, err)) return false;
+                    local_sc6_accum.reset(S::kTotalExperts);
+                } else {
+                    local_expert_ops.resize(num_shards);
+                    local_sc6_scale_ops.resize(num_shards);
+                    for (auto& v : local_expert_ops) v.reserve(24576);
+                    std::vector<ExpertStoreCopyOp> all_ops;
+                    if (!collect_expert_copy_ops(ar, all_ops, err)) return false;
+                    for (const auto& op : all_ops) {
+                        local_expert_ops[op.shard].push_back(ExpertCopyOp{op.src_off, op.dst_off, op.nbytes});
+                    }
+                    for (auto& v : local_expert_ops) {
+                        std::sort(v.begin(), v.end(), [](const ExpertCopyOp& a, const ExpertCopyOp& b) {
+                            return a.file_off < b.file_off;
+                        });
+                    }
                 }
-                for (auto& v : local_expert_ops) {
-                    std::sort(v.begin(), v.end(), [](const ExpertCopyOp& a, const ExpertCopyOp& b) {
-                        return a.file_off < b.file_off;
-                    });
+                if (!pinned_experts.reserve_thp_host(static_cast<uint64_t>(S::kTotalExperts) * expert_layout.slot_bytes, err)) {
+                    return false;
                 }
-                if (!pinned_experts.reserve_thp_host(plan.pinned_experts_ram_bytes, err)) return false;
             }
         }
-        const auto& expert_ops_by_shard = (pre && pre->thp_reserved) ? pre->expert_ops_by_shard : local_expert_ops;
-        const auto& expert_shard_done = (pre && pre->thp_reserved) ? pre->expert_shard_done : local_expert_done;
+        const auto& expert_ops_by_shard = reuse_pre_thp ? pre->expert_ops_by_shard : local_expert_ops;
+        const auto& sc6_scale_ops_by_shard = reuse_pre_thp ? pre->sc6_scale_ops_by_shard : local_sc6_scale_ops;
+        Sc6PackAccum& sc6_accum = reuse_pre_thp ? pre->sc6_accum : local_sc6_accum;
+        const auto& expert_shard_done = reuse_pre_thp ? pre->expert_shard_done : local_expert_done;
 
         // Allocate dense VRAM arena + VRAM staging + double-buffered 16 MiB pinned host stager.
         ops::q6_unregister_bitplane(lm_head.blocks);
@@ -1550,7 +1795,9 @@ bool Qwen4Weights::load(const std::string& model_dir,
             for (uint32_t s = 0; s < num_shards; ++s) {
                 const bool need_embed = (!embed_already_loaded && emb_info->shard_index == s);
                 const auto& dtasks = dense_by_shard[s];
-                const bool need_experts = (ram_experts && !expert_shard_done[s] && !expert_ops_by_shard[s].empty());
+                const bool has_exp_ops = ram_experts && (!expert_ops_by_shard[s].empty() ||
+                                                         (use_sc6 && !sc6_scale_ops_by_shard[s].empty()));
+                const bool need_experts = (ram_experts && !expert_shard_done[s] && has_exp_ops);
                 if (!need_embed && dtasks.empty() && !need_experts) continue;
 
                 const auto ts_sh0 = Clock::now();
@@ -1583,8 +1830,13 @@ bool Qwen4Weights::load(const std::string& model_dir,
                 std::string pack_err;
                 bool pack_ok = true;
                 if (need_embed || need_experts) {
+                    const bool has_sc6_scales = (need_experts && use_sc6 && !sc6_scale_ops_by_shard[s].empty());
+                    std::vector<uint8_t> raw_scales;
+                    std::vector<uint64_t> raw_offs;
                     std::vector<CopySpan> bg_spans;
-                    bg_spans.reserve((need_embed ? 1u : 0u) + (need_experts ? expert_ops_by_shard[s].size() : 0u));
+                    bg_spans.reserve((need_embed ? 1u : 0u) +
+                                     (need_experts ? expert_ops_by_shard[s].size() : 0u) +
+                                     (has_sc6_scales ? sc6_scale_ops_by_shard[s].size() : 0u));
                     if (need_embed) {
                         bg_spans.push_back(CopySpan{emb_info->file_offset,
                                                     reinterpret_cast<uint8_t*>(host_embed_tokens.data()),
@@ -1594,10 +1846,32 @@ bool Qwen4Weights::load(const std::string& model_dir,
                         for (const auto& op : expert_ops_by_shard[s]) {
                             bg_spans.push_back(CopySpan{op.file_off, exp_base + op.dst_off, op.nbytes});
                         }
+                        if (has_sc6_scales) {
+                            const auto& sops = sc6_scale_ops_by_shard[s];
+                            raw_offs.resize(sops.size());
+                            uint64_t total_sc = 0ull;
+                            for (size_t i = 0; i < sops.size(); ++i) {
+                                raw_offs[i] = total_sc;
+                                total_sc += sops[i].nbytes;
+                            }
+                            raw_scales.resize(static_cast<size_t>(total_sc));
+                            for (size_t i = 0; i < sops.size(); ++i) {
+                                bg_spans.push_back(CopySpan{sops[i].file_off, raw_scales.data() + raw_offs[i], sops[i].nbytes});
+                            }
+                            std::sort(bg_spans.begin(), bg_spans.end(), [](const CopySpan& a, const CopySpan& b) {
+                                return a.file_off < b.file_off;
+                            });
+                        }
                     }
-                    io_pack_thread = std::thread([&, s, spans = std::move(bg_spans)]() mutable {
-                        pack_ok = read_spans_parallel(ar, s, direct_io_ple, spans, num_threads, pack_err);
-                    });
+                    io_pack_thread = std::thread(
+                        [&, s, has_sc6_scales, spans = std::move(bg_spans),
+                         rscales = std::move(raw_scales), roffs = std::move(raw_offs)]() mutable {
+                            pack_ok = read_spans_parallel(ar, s, direct_io_ple, spans, num_threads, pack_err);
+                            if (pack_ok && has_sc6_scales) {
+                                pack_sc6_scale_ops_parallel(sc6_scale_ops_by_shard[s], rscales.data(), &roffs,
+                                                            exp_base, sc6_accum, num_threads);
+                            }
+                        });
                 }
 
                 const auto td0 = Clock::now();
@@ -1692,9 +1966,16 @@ bool Qwen4Weights::load(const std::string& model_dir,
             if (!map_expert_store(model_dir, ar, err)) return false;
         } else {
             uint8_t* const exp_base = pinned_experts.host_base();
-            for (uint64_t slot_idx = 0; slot_idx < S::kTotalExperts; ++slot_idx) {
-                std::memset(exp_base + slot_idx * S::kExpertSlotBytes + S::kMetaOff + offsetof(ExpertMeta, pad),
-                            0, sizeof(ExpertMeta::pad));
+            if (use_sc6) {
+                finalize_sc6_metadata(exp_base, sc6_accum, expert_cpu_only, sc6_outlier_scales_, sc6_outlier_count);
+                std::fprintf(stderr,
+                             "[extensa] SC6 lossless 6-bit scales active: %u/%u experts packed (%u cpu-only outliers, -48 KiB/slot)\n",
+                             S::kTotalExperts - sc6_outlier_count, S::kTotalExperts, sc6_outlier_count);
+            } else {
+                for (uint64_t slot_idx = 0; slot_idx < S::kTotalExperts; ++slot_idx) {
+                    std::memset(exp_base + slot_idx * S::kExpertSlotBytes + S::kMetaOff + offsetof(ExpertMeta, pad),
+                                0, sizeof(ExpertMeta::pad));
+                }
             }
             constexpr uint64_t kPinHeadroomBytes = 2560ull << 20;  // Leave ~2.5 GiB OS headroom
             if (!pinned_experts.finalize_thp_pin(/*gpu_mapped=*/true, err, kPinHeadroomBytes,
@@ -1739,8 +2020,10 @@ bool Qwen4Weights::load(const std::string& model_dir,
 //    - Sorts copies by file_offset so NVMe reads are strictly sequential within each shard.
 bool Qwen4Weights::pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_bytes, std::string& err) {
     using S = Qwen4A3BShape;
+    const bool use_sc6 = expert_layout.sc6;
+    const uint64_t eff_arena = std::max<uint64_t>(arena_bytes, static_cast<uint64_t>(S::kTotalExperts) * expert_layout.slot_bytes);
     constexpr uint64_t kPinHeadroomBytes = 2560ull << 20;  // Leave ~2.5 GiB OS headroom
-    if (!pinned_experts.init(arena_bytes, /*gpu_mapped=*/true, err, kPinHeadroomBytes)) return false;
+    if (!pinned_experts.init(eff_arena, /*gpu_mapped=*/true, err, kPinHeadroomBytes)) return false;
     if (pinned_experts.is_partially_pinned()) {
         std::fprintf(stderr,
                      "[extensa] partial 2 MiB THP expert pin active: %.2f / %.2f GiB pinned (%u slabs)\n",
@@ -1750,8 +2033,13 @@ bool Qwen4Weights::pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_by
     }
 
     std::vector<std::vector<ExpertCopyOp>> ops_by_shard(ar.shards().size());
-    for (auto& v : ops_by_shard) v.reserve(24576);
-    {
+    std::vector<std::vector<Sc6ScaleCopyOp>> sc6_scale_ops(ar.shards().size());
+    Sc6PackAccum sc6_accum;
+    if (use_sc6) {
+        if (!collect_sc6_expert_ops(ar, ops_by_shard, sc6_scale_ops, err)) return false;
+        sc6_accum.reset(S::kTotalExperts);
+    } else {
+        for (auto& v : ops_by_shard) v.reserve(24576);
         std::vector<ExpertStoreCopyOp> all_ops;
         if (!collect_expert_copy_ops(ar, all_ops, err)) return false;
         for (const auto& op : all_ops) {
@@ -1764,10 +2052,13 @@ bool Qwen4Weights::pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_by
 
     for (uint32_t s = 0; s < ops_by_shard.size(); ++s) {
         auto& ops = ops_by_shard[s];
-        if (ops.empty()) continue;
-        std::sort(ops.begin(), ops.end(), [](const ExpertCopyOp& a, const ExpertCopyOp& b) {
-            return a.file_off < b.file_off;
-        });
+        const auto& sops = sc6_scale_ops[s];
+        if (ops.empty() && sops.empty()) continue;
+        if (!use_sc6) {
+            std::sort(ops.begin(), ops.end(), [](const ExpertCopyOp& a, const ExpertCopyOp& b) {
+                return a.file_off < b.file_off;
+            });
+        }
 
         if (!ar.map_shard(s, err)) return false;
         const uint8_t* const shard_base = ar.shards()[s].mapped;
@@ -1776,16 +2067,28 @@ bool Qwen4Weights::pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_by
             return false;
         }
 
-        copy_expert_ops_parallel(shard_base, exp_base, ops, num_threads);
+        if (!ops.empty()) {
+            copy_expert_ops_parallel(shard_base, exp_base, ops, num_threads);
+        }
+        if (use_sc6 && !sops.empty()) {
+            pack_sc6_scale_ops_parallel(sops, shard_base, nullptr, exp_base, sc6_accum, num_threads);
+        }
 
         // Immediately evict this shard from OS page cache before mapping the next shard!
         ar.unmap_shard(s);
     }
 
-    // Zero the 232-byte metadata padding tail of each expert slot.
-    for (uint64_t slot_idx = 0; slot_idx < S::kTotalExperts; ++slot_idx) {
-        std::memset(exp_base + slot_idx * S::kExpertSlotBytes + S::kMetaOff + offsetof(ExpertMeta, pad),
-                    0, sizeof(ExpertMeta::pad));
+    if (use_sc6) {
+        finalize_sc6_metadata(exp_base, sc6_accum, expert_cpu_only, sc6_outlier_scales_, sc6_outlier_count);
+        std::fprintf(stderr,
+                     "[extensa] SC6 lossless 6-bit scales active: %u/%u experts packed (%u cpu-only outliers, -48 KiB/slot)\n",
+                     S::kTotalExperts - sc6_outlier_count, S::kTotalExperts, sc6_outlier_count);
+    } else {
+        // Zero the 232-byte metadata padding tail of each expert slot.
+        for (uint64_t slot_idx = 0; slot_idx < S::kTotalExperts; ++slot_idx) {
+            std::memset(exp_base + slot_idx * S::kExpertSlotBytes + S::kMetaOff + offsetof(ExpertMeta, pad),
+                        0, sizeof(ExpertMeta::pad));
+        }
     }
     return true;
 }
@@ -1844,9 +2147,10 @@ bool Qwen4Weights::allocate_expert_cache(uint32_t ctx_tokens,
                                          bool q4_kv_override) {
     using S = Qwen4A3BShape;
     expert_cache_slots = 0;
+    const uint64_t slot_bytes = expert_layout.slot_bytes;
     uint64_t free_now = 0, total_now = 0;
     if (!query_vram_usage(free_now, total_now, err)) return false;
-    if (free_now <= headroom_bytes + S::kExpertSlotBytes) {
+    if (free_now <= headroom_bytes + slot_bytes) {
         return true;
     }
     const uint64_t cache_pool = free_now - headroom_bytes;
@@ -1854,7 +2158,7 @@ bool Qwen4Weights::allocate_expert_cache(uint32_t ctx_tokens,
     const uint64_t max_kv_pages = (static_cast<uint64_t>(ctx_tokens) + 1023ull) / 1024ull;
     const uint64_t slots_per_kv_page = (q4_kv || q4_kv_override) ? 4ull : 7ull;
     const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * slots_per_kv_page;
-    uint32_t target_slots = static_cast<uint32_t>(std::min<uint64_t>(cache_pool / S::kExpertSlotBytes, max_pool_slots));
+    uint32_t target_slots = static_cast<uint32_t>(std::min<uint64_t>(cache_pool / slot_bytes, max_pool_slots));
     if (const char* env_max = std::getenv("EXTENSA_MAX_VRAM_SLOTS")) {
         const int v = std::atoi(env_max);
         if (v >= 0) target_slots = std::min<uint32_t>(target_slots, static_cast<uint32_t>(v));
@@ -1862,7 +2166,7 @@ bool Qwen4Weights::allocate_expert_cache(uint32_t ctx_tokens,
     // Retry with small step-down (-4 slots) if fragmented cudaMalloc declines the exact boundary
     while (target_slots > 0u) {
         std::string aerr;
-        if (expert_cache_vram.init(static_cast<uint64_t>(target_slots) * S::kExpertSlotBytes, aerr)) {
+        if (expert_cache_vram.init(static_cast<uint64_t>(target_slots) * slot_bytes, aerr)) {
             expert_cache_slots = target_slots;
             return true;
         }

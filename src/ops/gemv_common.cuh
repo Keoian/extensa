@@ -3,6 +3,7 @@
 #include "extensa/core/pdl.cuh"
 #include "extensa/ops/fp_unpack.cuh"
 #include "extensa/ops/gemv.hpp"
+#include "extensa/ops/l2.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -26,12 +27,60 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float warp_max(float v) {
+__device__ __forceinline__ float warp_reduce_max_f32_shfl(float v) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off, 32));
     }
     return v;
+}
+
+__device__ __forceinline__ float warp_reduce_max_abs_f32_shfl(float v) {
+    float a = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, off, 32));
+    }
+    return a;
+}
+
+// Blackwell sm_120a single-instruction hardware REDUX.MAX via IEEE-754 monotonic float<->u32 order isomorphism
+// (note: sm_120a ptxas reserves redux.f32 for sm_100a, while redux.sync.max.u32 emits single-cycle REDUX.MAX!).
+template <bool UseRedux = true>
+__device__ __forceinline__ float warp_reduce_max_f32(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (UseRedux) {
+        const uint32_t b = __float_as_uint(v);
+        const uint32_t abs_b = b & 0x7FFFFFFFu;
+        const uint32_t ordered = (abs_b > 0x7F800000u)
+                                     ? 0u
+                                     : ((b & 0x80000000u) ? ~b : (b ^ 0x80000000u));
+        uint32_t m;
+        asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(m) : "r"(ordered));
+        if (m == 0u) return __uint_as_float(0x7FC00000u);
+        const uint32_t out_b = (m & 0x80000000u) ? (m ^ 0x80000000u) : ~m;
+        return __uint_as_float(out_b);
+    }
+#endif
+    return warp_reduce_max_f32_shfl(v);
+}
+
+template <bool UseRedux = true>
+__device__ __forceinline__ float warp_reduce_max_abs_f32(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (UseRedux) {
+        uint32_t u = __float_as_uint(v) & 0x7FFFFFFFu;
+        if (u > 0x7F800000u) u = 0u;
+        uint32_t m;
+        asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(m) : "r"(u));
+        return __uint_as_float(m);
+    }
+#endif
+    return warp_reduce_max_abs_f32_shfl(v);
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+    return warp_reduce_max_f32<true>(v);
 }
 
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
@@ -198,16 +247,180 @@ __device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4],
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-__device__ __forceinline__ void mma_m16n8k32_fp8(float (&d)[4],
-                                                 uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-                                                 uint32_t b0, uint32_t b1) {
+// Legacy half-rate QMMA on sm_120a (full-rate on sm_89); kept for bit-exact verification against QMMA.SF.
+__device__ __forceinline__ void mma_m16n8k32_fp8_legacy(float (&d)[4],
+                                                        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                        uint32_t b0, uint32_t b1) {
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+
+// On Blackwell sm_120a, plain FP8 QMMA runs at half rate (1024 vs 2048 flop/SM/clk).
+// Using block-scaled kind::mxf8f6f4.block_scale.scale_vec::1X with unit UE8M0 scales (0x7f7f7f7f = 1.0)
+// emits full-rate 2.0x QMMA.SF with exact FP8xFP8->FP32 arithmetic!
+__device__ __forceinline__ void mma_m16n8k32_fp8(float (&d)[4],
+                                                 uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                 uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 1200
+    const uint32_t unit_sc = 0x7f7f7f7fu;
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+        "%10, {0, 0}, %11, {0, 0};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(unit_sc), "r"(unit_sc));
+#else
+    mma_m16n8k32_fp8_legacy(d, a0, a1, a2, a3, b0, b1);
 #endif
+}
+#endif
+
+// PDL coherence guard: prevents ptxas from hoisting predecessor activation loads above
+// griddepcontrol.wait and ensures coherent L1/L2 reads (never stale ld.global.nc).
+template <typename T>
+__device__ __forceinline__ const T* pdl_coherent(const T* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("" : "+l"(ptr) :: "memory");
+#endif
+    return ptr;
+}
+
+__device__ __forceinline__ float4 ld_coherent_f4(const float* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    float4 v;
+    asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+#else
+    return *reinterpret_cast<const float4*>(p);
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_coherent_u4(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint4 v;
+    asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+
+__device__ __forceinline__ float ld_coherent_f32(const float* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    float v;
+    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint32_t ld_coherent_u32(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t v;
+    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ int32_t ld_coherent_i32(const int32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    int32_t v;
+    asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint16_t ld_coherent_u16(const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint16_t v;
+    asm volatile("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint64_t ld_coherent_u64(const uint64_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint64_t v;
+    asm volatile("ld.global.u64 %0, [%1];" : "=l"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+template <bool StreamHints>
+__device__ __forceinline__ uint64_t stream_evict_policy() {
+    if constexpr (StreamHints) {
+        return l2::policy<l2::Evict::first>();
+    } else {
+        return 0ull;
+    }
+}
+
+template <bool StreamHints>
+__device__ __forceinline__ uint4 ld_w_u4(const void* p, uint64_t pol) {
+    if constexpr (StreamHints) {
+        return l2::ld_stream<l2::Evict::first>(p, pol);
+    } else {
+        (void) pol;
+        return *reinterpret_cast<const uint4*>(p);
+    }
+}
+
+template <bool StreamHints>
+__device__ __forceinline__ uint2 ld_w_u2(const void* p, uint64_t pol) {
+    if constexpr (StreamHints) {
+        return l2::ld_stream_u2<l2::Evict::first>(p, pol);
+    } else {
+        (void) pol;
+        return *reinterpret_cast<const uint2*>(p);
+    }
+}
+
+template <bool StreamHints>
+__device__ __forceinline__ uint32_t ld_w_u32(const void* p, uint64_t pol) {
+    if constexpr (StreamHints) {
+        return l2::ld_stream_u32<l2::Evict::first>(p, pol);
+    } else {
+        (void) pol;
+        return *reinterpret_cast<const uint32_t*>(p);
+    }
+}
+
+// Coherent version of load_x_f16_16_clamped for predecessor activations read after pdl_wait().
+__device__ __forceinline__ void load_x_f16_16_clamped_coherent(const float* x_ptr, uint4& xv0, uint4& xv1) {
+    const float4 f0 = ld_coherent_f4(x_ptr + 0u);
+    const float4 f1 = ld_coherent_f4(x_ptr + 4u);
+    const float4 f2 = ld_coherent_f4(x_ptr + 8u);
+    const float4 f3 = ld_coherent_f4(x_ptr + 12u);
+    auto cl = [](float v) -> float { return fminf(fmaxf(v, -65504.0f), 65504.0f); };
+    const __half2 h0 = __floats2half2_rn(cl(f0.x), cl(f0.y));
+    const __half2 h1 = __floats2half2_rn(cl(f0.z), cl(f0.w));
+    const __half2 h2 = __floats2half2_rn(cl(f1.x), cl(f1.y));
+    const __half2 h3 = __floats2half2_rn(cl(f1.z), cl(f1.w));
+    const __half2 h4 = __floats2half2_rn(cl(f2.x), cl(f2.y));
+    const __half2 h5 = __floats2half2_rn(cl(f2.z), cl(f2.w));
+    const __half2 h6 = __floats2half2_rn(cl(f3.x), cl(f3.y));
+    const __half2 h7 = __floats2half2_rn(cl(f3.z), cl(f3.w));
+    xv0 = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                     *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+    xv1 = make_uint4(*reinterpret_cast<const uint32_t*>(&h4), *reinterpret_cast<const uint32_t*>(&h5),
+                     *reinterpret_cast<const uint32_t*>(&h6), *reinterpret_cast<const uint32_t*>(&h7));
+}
 
 __device__ __forceinline__ uint16_t f32_to_f16_clamped(float v) {
     const float vc = fmaxf(-65504.0f, fminf(65504.0f, v));

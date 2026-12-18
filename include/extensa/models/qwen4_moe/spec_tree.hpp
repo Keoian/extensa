@@ -2,7 +2,10 @@
 
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #ifdef __CUDACC__
 #define EXTENSA_TREE_HD __host__ __device__ __forceinline__
@@ -25,6 +28,102 @@ float draft_shaping_top_p();      // EXTENSA_DRAFT_TOPP (default 0.9)
 bool causal_trim_enabled();       // EXTENSA_CAUSAL_TRIM (default 0, opt-in): causal prefix-confidence verify trim
 float causal_trim_tau(bool greedy);  // EXTENSA_TRIM_TAU (0.35 sampled) / EXTENSA_TRIM_TAU_GREEDY (0.25 greedy)
 uint32_t causal_trim_kmin();      // EXTENSA_TRIM_KMIN (default 2 drafts -> V>=3; kmin=1 -> V>=2)
+
+// Operation Shatterhorizon Wave 2 strictly-lossless creative T=0.7 quad-stack toggles (all default 1,
+// independently toggleable for ruthless A/B/B/A gating, 0 MiB extra VRAM, 0% TVD drift):
+bool df2_p0_kcand40_enabled();      // EXTENSA_DF2_P0_KCAND40 (default 1): expand p=0 ONLY to k_cand=40
+bool df2_slot_shaping_enabled();    // EXTENSA_DF2_SLOT_SHAPING (default 1): causal monotonic per-slot beta_p(H_p)
+bool causal_6p2_tree_enabled();     // EXTENSA_CAUSAL_6P2_TREE (default 1): entropy-gated 5+2 SpecTr-GBV tree (H0 > thresh)
+float causal_6p2_entropy_thresh();  // EXTENSA_6P2_ENTROPY_THRESH (default 2.0): H0 threshold for 5+2 tree
+bool online_spec_bias_enabled();    // EXTENSA_ONLINE_SPEC_BIAS (default 1): 32 KB prompt-local OnlineSPEC logit calibration
+float online_spec_alpha();          // EXTENSA_ONLINE_SPEC_ALPHA (default 0.35): OnlineSPEC bias scale alpha
+bool sam_shadow_view_enabled();     // EXTENSA_SAM_SHADOW_VIEW (default 1): JSON/diff/poly-progression Shadow-View SAM
+bool moe_tail_mask_enabled();       // EXTENSA_MOE_TAIL_MASK (default 1): lossless low-tau MoE tail masking
+float moe_tail_mask_tau();          // EXTENSA_MOE_TAIL_TAU (default 0.10): causal survival threshold for tail slots p>=4
+bool overlap_q8_router_enabled();   // EXTENSA_OVERLAP_Q8_ROUTER (default 1): overlap Q8 quant+D2H on copy_stream_ with router
+
+// Strictly causal monotonic per-slot draft temperature multiplier beta_p(H_p):
+// - On sharp/coding turns (H_p <= 1.2): p=0..2 stay at base_mult (0.60), p>=3 gently sharpen down to 0.48.
+// - On high-entropy creative turns (H_p -> 2.5+): p=0 softens (+0.28 -> 0.88) to preserve creative ranks 17..40,
+//   p=1..2 moderate (+0.12 / +0.06), and deeper block-diffusion slots p=3..6 sharpen monotonically.
+// Strictly causal: depends ONLY on slot index `p` and pre-draw nominal entropy `H_p` -> 0% TVD drift!
+EXTENSA_TREE_HD float compute_slot_shaped_beta(uint32_t p, float H_p, float base_mult) {
+    const float h_hi = fminf(1.0f, fmaxf(0.0f, (H_p - 1.2f) * (1.0f / 1.3f)));
+    float beta = base_mult;
+    if (p == 0u) {
+        beta = base_mult + h_hi * 0.28f;
+    } else if (p == 1u) {
+        beta = base_mult + h_hi * 0.12f;
+    } else if (p == 2u) {
+        beta = base_mult + h_hi * 0.06f;
+    } else {
+        const uint32_t dp = (p - 2u < 4u) ? (p - 2u) : 4u;
+        beta = fmaxf(0.45f, base_mult - 0.03f * static_cast<float>(dp));
+    }
+    return fminf(1.25f, fmaxf(0.35f, beta));
+}
+
+// Strictly causal calibrated lossless MoE-only tail masking (0% TVD, 0.0000 KLD):
+// Trims dead linear verify tail slots p >= min_tail_p (default 4 -> V >= 5 always) BEFORE Layer 0
+// whenever causal cumulative survival prod_{j=0}^{p-1} causal_slot_probs[j] < tau.
+uint32_t compute_moe_tail_mask_window(const float* causal_slot_probs,
+                                      uint32_t current_V,
+                                      float tau,
+                                      uint32_t min_tail_p = 4u);
+
+// Zero-VRAM 32 KB OnlineSPEC prompt-local logit-residual open-addressed hash table (4,096 x 8 B = 32,768 B exact).
+// Reset on every new request/prompt; updated after each verified round with EMA of clip(log p - log q_raw, -2, +2).
+inline constexpr uint32_t kOnlineSpecTableCap = 4096u;
+inline constexpr uint32_t kOnlineSpecTableMask = kOnlineSpecTableCap - 1u;
+inline constexpr uint32_t kOnlineSpecMaxProbe = 8u;
+inline constexpr float kOnlineSpecEta = 0.25f;
+inline constexpr float kOnlineSpecClip = 2.0f;
+
+struct alignas(8) OnlineSpecEntry {
+    int32_t key{-1};
+    float bias{0.0f};
+};
+static_assert(sizeof(OnlineSpecEntry) == 8u, "OnlineSpecEntry must be 8 bytes");
+static_assert(sizeof(OnlineSpecEntry) * kOnlineSpecTableCap == 32768u, "OnlineSPEC table must be exactly 32 KB");
+
+EXTENSA_TREE_HD uint32_t online_spec_hash(int32_t tok) {
+    return (static_cast<uint32_t>(tok) * 2654435761u) >> 20;
+}
+
+EXTENSA_TREE_HD float online_spec_lookup(const OnlineSpecEntry* table, int32_t tok) {
+    if (table == nullptr || tok < 0) return 0.0f;
+    const uint32_t h0 = online_spec_hash(tok);
+    for (uint32_t probe = 0u; probe < kOnlineSpecMaxProbe; ++probe) {
+        const OnlineSpecEntry e = table[(h0 + probe) & kOnlineSpecTableMask];
+        if (e.key == tok) return e.bias;
+        if (e.key < 0) return 0.0f;
+    }
+    return 0.0f;
+}
+
+EXTENSA_TREE_HD void online_spec_update_entry(OnlineSpecEntry* table,
+                                              int32_t tok,
+                                              float residual,
+                                              float eta = kOnlineSpecEta) {
+    if (table == nullptr || tok < 0) return;
+    const float clipped = fminf(kOnlineSpecClip, fmaxf(-kOnlineSpecClip, residual));
+    const uint32_t h0 = online_spec_hash(tok);
+    uint32_t target_slot = h0 & kOnlineSpecTableMask;
+    for (uint32_t probe = 0u; probe < kOnlineSpecMaxProbe; ++probe) {
+        const uint32_t idx = (h0 + probe) & kOnlineSpecTableMask;
+        const int32_t k = table[idx].key;
+        if (k == tok) {
+            table[idx].bias = (1.0f - eta) * table[idx].bias + eta * clipped;
+            return;
+        }
+        if (k < 0) {
+            target_slot = idx;
+            break;
+        }
+    }
+    table[target_slot].key = tok;
+    table[target_slot].bias = eta * clipped;
+}
 
 // Causal prefix-confidence verify window trim (100% lossless, zero lookahead bias):
 // Verifies draft slot j only while prod_{i<j} conf[i] * conf_expected[j] >= tau,
@@ -241,10 +340,54 @@ struct alignas(16) DraftTreeConfig {
     uint32_t reanchor_count{0u};     // 0..8 top probs of previous round's rejected row (EXTENSA_DFLASH_REANCHOR=1)
     float reanchor_lambda{0.35f};    // lossless mixture weight lambda in q' = (1-lambda)*q_df2 + lambda*p_rej
     uint32_t min_nodes{3u};          // minimum verify window V
-    uint32_t pad0{0u};
+    uint32_t causal_6p2_enabled{0u}; // Wave 2: entropy-gated asymmetric 5+2 SpecTr-GBV tree (H0 > thresh)
     int32_t reanchor_top_ids[8]{};
     float reanchor_top_probs[8]{};
+    float causal_6p2_entropy_thresh{2.0f};
+    float online_spec_alpha{0.0f};   // > 0 activates 32 KB OnlineSPEC prompt-local bias lookup
+    float moe_tail_mask_tau{0.0f};   // > 0 allows causal tail trimming on 5+2 Branch A deep slots
+    uint32_t pad1{0u};
 };
+static_assert(sizeof(DraftTreeConfig) <= 256u, "DraftTreeConfig must fit in 256-byte pinned staging slot");
+
+// Wave 2: Strictly causal entropy-gated asymmetric 5+2 SpecTr-GBV tree selector (identical on GPU and CPU!).
+// Computed from pre-draw slot-0 entropy H0 ONLY -> 0% TVD drift!
+// - H0 <= thresh (coding & sharp tech): pure linear V=max_n (100% identical to baseline!)
+// - H0 > thresh (creative turns): packs [anchor, a0..a4, b0, b1] (5+2 = V=8 exact, or (V-2)+2 for V<8)
+//   with optional lossless low-tau tail trimming on Branch A's deepest dead slot while preserving b0, b1!
+EXTENSA_TREE_HD TreeSpecDesc select_causal_6p2_tree(const DraftTreeConfig& cfg,
+                                                    float H0,
+                                                    uint32_t max_nodes_override = 0u) {
+    const uint32_t raw_max = (max_nodes_override > 0u && max_nodes_override < cfg.max_nodes)
+                                 ? max_nodes_override
+                                 : cfg.max_nodes;
+    const uint32_t max_n = (raw_max > TreeSpecDesc::kMaxNodes)
+                               ? TreeSpecDesc::kMaxNodes
+                               : ((raw_max < 2u) ? 2u : raw_max);
+    if (cfg.causal_6p2_enabled == 0u || max_n < 5u || H0 <= cfg.causal_6p2_entropy_thresh) {
+        return TreeSpecDesc::make_linear(max_n);
+    }
+    uint32_t v_a = max_n - 2u;  // 6 for max_n=8 -> [anchor, a0..a4] + [b0, b1] = 8 nodes exact
+    if (cfg.moe_tail_mask_tau > 0.0f && v_a >= 6u) {
+        const float a0 = fminf(0.99f, fmaxf(0.25f, 1.0f - 0.14f * H0));
+        const float s0 = 0.5f * a0 + 0.5f * fminf(0.99f, fmaxf(0.05f, cfg.sigma[0]));
+        float cum = s0;
+        uint32_t keep_a = 1u;
+        for (uint32_t d = 1u; d + 1u < v_a; ++d) {
+            const float sd = fminf(0.99f, fmaxf(0.05f, cfg.sigma[d]));
+            cum *= sd;
+            if (d >= 3u && cum < cfg.moe_tail_mask_tau) {
+                break;
+            }
+            ++keep_a;
+        }
+        const uint32_t eff_a_drafts = (keep_a < 3u) ? 3u : keep_a;
+        if (eff_a_drafts + 1u < v_a) {
+            v_a = eff_a_drafts + 1u;
+        }
+    }
+    return TreeSpecDesc::make_two_branch(v_a, 2u);
+}
 
 // MoE-aware 6-template Pareto topology DP (identical on GPU and CPU!).
 // Evaluates the 6 Pareto topologies (and trimmed V = min_nodes..max_nodes prefixes when MoE miss cost is high)
@@ -399,6 +542,97 @@ TreeVerifyHostResult verify_tree_spectr_gbv_host(const TreeSpecDesc& tree,
                                                  int32_t base_pos,
                                                  int32_t eos_id,
                                                  int32_t eot_id);
+
+// Wave 2: Shadow-View Suffix Automaton helpers & class (EXTENSA_SAM_SHADOW_VIEW=1 default).
+// Supports:
+//   1) JSON-escaped string unescaping / re-escaping (\" \\ \n \r \t \/) for write_file agent tool calls
+//   2) Unified diff +/- prefix stripping & re-insertion for diff edits
+//   3) Degree 0..3 Newton forward-difference numeric progression predictor (tables, arrays, line/item numbers)
+// Strictly lossless: deterministic proposals verify against exact target logits (0% TVD, 0.0000 KLD).
+std::string json_unescape_view(std::string_view src);
+std::string json_escape_for_string(std::string_view src);
+std::string diff_strip_prefix_view(std::string_view src, char* out_active_prefix = nullptr);
+std::string diff_reapply_prefix(std::string_view src, char prefix);
+bool predict_poly_progression(const int64_t* vals, size_t n, int64_t& out_next, uint32_t& out_degree);
+
+class ShadowViewSam {
+public:
+    enum class MatchKind : uint8_t {
+        None = 0,
+        JsonEscaped = 1,
+        UnifiedDiff = 2,
+        NumericProg = 3,
+    };
+
+    struct Proposal {
+        MatchKind kind{MatchKind::None};
+        uint32_t count{0u};
+        uint32_t match_bytes{0u};
+        uint32_t poly_degree{0u};
+        bool from_prompt{true};
+    };
+
+    static constexpr size_t kMaxRawBytes = 65536u;
+
+    ShadowViewSam();
+    void reset();
+    void extend_raw_text(std::string_view text);
+    void sync_tokens(const int32_t* history,
+                     size_t count,
+                     const std::function<std::string(int32_t)>& decode_tok);
+
+    Proposal propose_text(std::string_view anchor_text,
+                          std::string& out_continuation,
+                          uint32_t max_bytes = 96u,
+                          size_t prompt_bytes = 0u) const;
+
+    Proposal propose_tokens(const int32_t* history,
+                            size_t history_len,
+                            int32_t anchor_tok,
+                            int32_t* out_tokens,
+                            uint32_t max_tokens,
+                            const std::function<std::string(int32_t)>& decode_tok,
+                            const std::function<std::vector<int32_t>(std::string_view)>& encode_text,
+                            int32_t eos_id = -1,
+                            int32_t eot_id = -1,
+                            size_t prompt_tokens = 0u);
+
+    size_t indexed_tokens() const { return indexed_tokens_; }
+    size_t raw_bytes() const { return raw_text_.size(); }
+    size_t canonical_bytes() const { return canon_text_.size(); }
+
+private:
+    struct ByteSamNode {
+        int32_t link{-1};
+        int32_t len{0};
+        int32_t last_pos{-1};
+        int32_t prev_pos{-1};
+        uint8_t n_inline{0};
+        uint8_t keys[4]{};
+        int32_t dsts[4]{};
+        int32_t overflow{-1};
+    };
+
+    int32_t find_edge(int32_t st, uint8_t ch) const;
+    void set_edge(int32_t st, uint8_t ch, int32_t dst);
+    void sam_extend_byte(uint8_t ch, int32_t pos);
+    bool query_canon_suffix(std::string_view query,
+                            int32_t max_valid_end_pos,
+                            int32_t& out_end_pos,
+                            uint32_t& out_match_len) const;
+    void rebuild_canon_sam();
+
+    std::string raw_text_;
+    std::string canon_text_;
+    std::vector<uint32_t> token_raw_end_;
+    std::vector<ByteSamNode> nodes_;
+    std::vector<std::vector<std::pair<uint8_t, int32_t>>> overflow_;
+    int32_t last_{0};
+    size_t indexed_tokens_{0u};
+    bool has_diff_lines_{false};
+    bool prev_at_line_start_{true};
+    bool prev_escape_pending_{false};
+};
 
 namespace kernels {
 struct VerifyAcceptResult;

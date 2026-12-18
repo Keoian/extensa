@@ -122,6 +122,9 @@ public:
     // File-backed only (returns true on RAM-backed arenas): true when all pages in [offset, offset + bytes)
     // are currently resident in OS RAM (checked via mincore on Linux).
     bool is_range_resident(uint64_t offset, uint64_t bytes) const;
+    // RAM-backed only (no-op on file-backed/Windows): apply MADV_HUGEPAGE (enable=true) or MADV_NOHUGEPAGE
+    // (enable=false) across the host arena to cut 4 KB TLB misses on multi-GB CPU MoE expert arenas.
+    bool apply_cpu_thp(bool enable) const;
     void release();
 
     // Dynamic pinning (Windows): unregister the highest registered slab so the pinned range stays a prefix
@@ -251,5 +254,21 @@ std::string cuda_fatal_error_message();
 bool pdl_supported();
 bool pdl_enabled();
 void pdl_set_override(int mode);
+
+// Transparent Hugepages (MADV_HUGEPAGE) runtime guard for CPU MoE expert arenas.
+// Controlled by EXTENSA_CPU_THP=1/0 (default 1) or cpu_thp_set_override(<0=env/default, 0=off, >0=on).
+bool cpu_thp_enabled();
+void cpu_thp_set_override(int mode);
+
+// L2 cache persistence pinning (cudaAccessPolicyWindow) for Blackwell 32 MB L2 (and Ampere/Ada/Hopper).
+// Controlled by EXTENSA_L2_PIN=1/0 (default 1 on cc >= 10 / sm_120a) and EXTENSA_L2_PIN_MB (default 10 MiB).
+bool l2_pin_supported();
+bool l2_pin_enabled();
+void l2_pin_set_override(int mode);
+uint64_t l2_pin_requested_bytes();
+bool cuda_set_persisting_l2_size(uint64_t requested_bytes, uint64_t* out_actual_bytes, std::string& err);
+bool set_stream_l2_persist_window(void* stream, const void* base_ptr, uint64_t bytes, float hit_ratio, std::string& err);
+bool reset_stream_l2_persist_window(void* stream, std::string& err);
+bool cuda_reset_persisting_l2_cache(std::string& err);
 
 }  // namespace extensa
