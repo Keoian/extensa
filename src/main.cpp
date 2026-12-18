@@ -113,26 +113,43 @@ void print_usage() {
         "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--image PATH]...\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]] [--max-tokens N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort xhigh|high|low|off]\n"
-        "                      [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple] [--raw] [--profile]\n"
+        "                      [--ctx N|auto] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple] [--raw] [--profile]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
-        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort low|high|xhigh|off] [--buffered-ple]\n"
+        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N|auto] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort low|high|xhigh|off] [--buffered-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "\n"
         "  qwen4_moe load-test, generate, dump-logits and serve also take [--expert-store ram|mmap] [--expert-store-path PATH]\n"
         "  (or EXTENSA_EXPERT_STORE / EXTENSA_EXPERT_STORE_PATH; Linux only). mmap is an opt-in fallback for hosts with less\n"
         "  RAM than the 16.9 GiB expert arena: experts are packed once into <model_dir>/.extensa-expert-store.bin (deletable)\n"
         "  and paged from disk instead of swap.\n"
-        "  qwen4_moe auto-config (when flags are omitted): serve/generate auto-select --kv-mode int4 on <= 10 GiB VRAM GPUs\n"
-        "  when --ctx >= 32768 (otherwise int8); serve auto-enables --prefix-cache-disk-mib 2048 when >= 16 GiB disk is free\n"
+        "  qwen4_moe auto-config (when flags are omitted): serve uses --ctx auto (generate defaults to --ctx 16384): after the\n"
+        "  VRAM expert cache is sized, the largest context whose int8 KV fits the hot VRAM KV budget, i.e. 1,024-token pages =\n"
+        "  60%% of min(slots, 10240) / 7 slots per page (at least 4) + surplus slots above 10240 / 7, capped at 1048576.\n"
+        "  With >= 11264 slots (all 10240 experts in VRAM plus 1024 spare) the host expert arena is released and nothing\n"
+        "  is borrowed: surplus slots / 7 only. EXTENSA_VRAM_KV_PAGES=N replaces the budget with N pages.\n"
+        "  --kv-mode auto picks int8 unless the requested --ctx does not fit that int8 budget, then int4 with a warning\n"
+        "  (int4 KV is lossy: KL 0.10-0.135 vs int8); --kv-mode int8|int4 always wins (int8 past the budget spills KV pages\n"
+        "  to host RAM). --ctx auto with --kv-mode int4 fits int4 pages (4 slots each). serve auto-enables\n"
+        "  --prefix-cache-disk-mib 2048 when >= 16 GiB disk is free\n"
         "  (pass --prefix-cache-disk-mib 0 or EXTENSA_PREFIX_CACHE_DISK_MIB=0 to disable). Dir defaults to\n"
         "  $XDG_CACHE_HOME/extensa/prefix-cache (v3 content-addressed page-deduped KV store; EXTENSA_PREFIX_CACHE_WRITE_MODE=lazy|eager,\n"
         "  default lazy: RAM-only during active turns, flushing leaf checkpoints >= 2,048 tokens on --idle-sleep, clean shutdown,\n"
         "  or RAM eviction, with LRU eviction, orphan page GC, and a >= 4 GiB free disk space guard).\n",
         mods.c_str());
+}
+
+bool ascii_iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+        const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+        if (ca != cb) return false;
+    }
+    return true;
 }
 
 bool parse_u32_cli(std::string_view s, uint32_t& out, uint32_t min_v = 0u, uint32_t max_v = UINT32_MAX) {
@@ -464,6 +481,45 @@ int cmd_load_test_qwen4(const std::string& model_dir,
     return 0;
 }
 
+// Logs what Qwen4Engine::init() decided for --ctx auto / --kv-mode auto (nothing when both were explicit).
+void log_auto_fit_qwen4(const extensa::models::qwen4_moe::Qwen4Engine& eng, bool ctx_auto, bool kv_auto) {
+    const auto& fit = eng.auto_fit_result();
+    const uint32_t fit_ctx = std::min<uint32_t>(fit.fit_pages, extensa::models::qwen4_moe::Qwen4Engine::kMaxKvPages) *
+                             extensa::models::qwen4_moe::kernels::QsaKvView::kPageTokens;
+    // Where the VRAM KV page budget came from: the expert-slot rule, or the EXTENSA_VRAM_KV_PAGES override.
+    char how[192];
+    if (fit.vram_kv_pages_override >= 0) {
+        std::snprintf(how, sizeof(how), "EXTENSA_VRAM_KV_PAGES=%lld (%u expert slots)",
+                      static_cast<long long>(fit.vram_kv_pages_override), fit.expert_cache_slots);
+    } else {
+        std::snprintf(how, sizeof(how), "%u expert slots, %u slots/page -> %u surplus + %u borrowed",
+                      fit.expert_cache_slots, fit.slots_per_page, fit.surplus_pages, fit.borrow_pages);
+    }
+    if (ctx_auto) {
+        std::fprintf(stderr,
+                     "[extensa] auto-config: ctx=%u (%s KV fit: %s = %u pages x 1024 tokens, cap 1048576; "
+                     "override with --ctx N)\n",
+                     eng.max_ctx(), eng.q4_kv() ? "int4" : "int8", how, fit.fit_pages);
+        return;
+    }
+    if (!kv_auto) return;
+    if (fit.kv_int4_fallback) {
+        char shorter[64] = "";
+        if (fit_ctx > 0u) std::snprintf(shorter, sizeof(shorter), " or --ctx %u or less", fit_ctx);
+        std::fprintf(stderr,
+                     "[extensa] WARNING: auto-config: kv_mode=int4 because ctx=%u (%u pages) does not fit int8 KV in VRAM "
+                     "(%s = %u pages = %u tokens). "
+                     "int4 KV is LOSSY (measured KL 0.10-0.135 vs int8). To keep int8 pass --kv-mode int8 "
+                     "(KV pages past the VRAM budget spill to host RAM, slower)%s.\n",
+                     eng.max_ctx(), fit.requested_pages, how, fit.fit_pages, fit_ctx, shorter);
+    } else {
+        std::fprintf(stderr,
+                     "[extensa] auto-config: kv_mode=int8 (ctx=%u = %u pages fits the int8 VRAM KV budget of %u pages: "
+                     "%s)\n",
+                     eng.max_ctx(), fit.requested_pages, fit.fit_pages, how);
+    }
+}
+
 int cmd_generate_qwen4(const std::string& model_dir,
                        const std::string& lora_dir,
                        float lora_scale,
@@ -478,6 +534,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
                        const std::vector<std::string>& image_paths,
                        const std::string& effort,
                        uint32_t ctx_tokens,
+                       bool ctx_auto,
                        bool q4_kv,
                        bool kv_mode_explicit,
                        uint32_t max_tokens,
@@ -573,15 +630,12 @@ int cmd_generate_qwen4(const std::string& model_dir,
         }
     }
 
-    const auto kv_sel = auto_select_kv_mode(kv_mode_explicit, q4_kv, dev.vram_total_bytes, ctx_tokens);
-    q4_kv = kv_sel.q4_kv;
+    // --ctx auto and --kv-mode auto are decided inside Qwen4Engine::init() once the expert slot count is known; until
+    // then the weights see INT8 and the largest context (the load-time memory plan is informational only).
+    const bool kv_auto = !kv_mode_explicit;
+    if (kv_auto) q4_kv = false;
     w.q4_kv = q4_kv;
-    if (kv_sel.auto_selected) {
-        std::fprintf(stderr,
-                     "[extensa] auto-config: kv_mode=int4 (VRAM %.1f GiB <= 10 GiB, ctx=%u >= %u; override with --kv-mode int8)\n",
-                     static_cast<double>(dev.vram_total_bytes) / (1024.0 * 1024.0 * 1024.0),
-                     ctx_tokens, AutoConfigPolicy::kInt4AutoCtxThreshold);
-    }
+    const uint32_t load_ctx = ctx_auto ? Qwen4Engine::kMaxCtxTokens : ctx_tokens;
 
     DFlash2Drafter drafter;
     if (!dflash_dir.empty()) {
@@ -595,17 +649,27 @@ int cmd_generate_qwen4(const std::string& model_dir,
                      drafter.block_size(), drafter.config().num_hidden_layers, drafter.load_sec());
     }
 
-    std::fprintf(stderr, "[extensa] loading model from %s (ctx=%u, prompt=%zu tok)...\n",
-                 model_dir.c_str(), ctx_tokens, prompt_ids.size());
-    if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
+    if (ctx_auto) {
+        std::fprintf(stderr, "[extensa] loading model from %s (ctx=auto, prompt=%zu tok)...\n",
+                     model_dir.c_str(), prompt_ids.size());
+    } else {
+        std::fprintf(stderr, "[extensa] loading model from %s (ctx=%u, prompt=%zu tok)...\n",
+                     model_dir.c_str(), ctx_tokens, prompt_ids.size());
+    }
+    if (!w.load(model_dir, dev, load_ctx, direct_ple, err, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
         std::fprintf(stderr, "load error: %s\n", err.c_str());
         return 1;
     }
     Qwen4Engine eng;
-    if (!eng.init(&w, ctx_tokens, err, drafter.is_loaded() ? &drafter : nullptr, vram_headroom_mib, ple_cache_mb, q4_kv)) {
+    Qwen4Engine::AutoFitRequest auto_fit{};
+    auto_fit.ctx = ctx_auto;
+    auto_fit.kv = kv_auto;
+    if (!eng.init(&w, ctx_tokens, err, drafter.is_loaded() ? &drafter : nullptr, vram_headroom_mib, ple_cache_mb, q4_kv,
+                  auto_fit)) {
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
     }
+    log_auto_fit_qwen4(eng, ctx_auto, kv_auto);
     eng.set_spec_window(spec_window);
     if (spec_relaxed_set) {
         eng.set_spec_relaxed(spec_relaxed_tau, spec_relaxed_entropy);
@@ -927,6 +991,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     int32_t default_top_k,
                     const std::string& effort,
                     uint32_t ctx_tokens,
+                    bool ctx_auto,
                     bool q4_kv,
                     bool kv_mode_explicit,
                     bool direct_ple,
@@ -1019,19 +1084,13 @@ int cmd_serve_qwen4(const std::string& model_dir,
             if (!query_device_info(0, dev, werr)) return nullptr;
         }
 
-        if (!kv_auto_resolved) {
-            const auto kv_sel =
-                auto_select_kv_mode(/*kv_mode_explicit=*/false, eff_q4_kv, dev.vram_total_bytes, ctx_tokens);
-            eff_q4_kv = kv_sel.q4_kv;
-            kv_auto_resolved = true;
-            if (kv_sel.auto_selected) {
-                std::fprintf(stderr,
-                             "[extensa] auto-config: kv_mode=int4 (VRAM %.1f GiB <= 10 GiB, ctx=%u >= %u; override with --kv-mode int8)\n",
-                             static_cast<double>(dev.vram_total_bytes) / (1024.0 * 1024.0 * 1024.0),
-                             ctx_tokens, AutoConfigPolicy::kInt4AutoCtxThreshold);
-            }
-        }
+        // --ctx auto and --kv-mode auto are decided inside Qwen4Engine::init() once the expert slot count is known
+        // (the weights see INT8 and the largest context until then). The first wake pins both, so an idle-sleep
+        // re-wake keeps the context and KV mode the server already advertised.
+        const bool kv_auto = !kv_auto_resolved;
+        if (kv_auto) eff_q4_kv = false;
         w->q4_kv = eff_q4_kv;
+        const uint32_t load_ctx = ctx_auto ? Qwen4Engine::kMaxCtxTokens : ctx_tokens;
 
         if (!dflash_dir.empty()) {
             auto df = std::make_unique<DFlash2Drafter>();
@@ -1042,18 +1101,30 @@ int cmd_serve_qwen4(const std::string& model_dir,
             drafter = std::move(df);
         }
 
-        std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
-        if (!w->load(model_dir, dev, ctx_tokens, direct_ple, werr, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
+        if (ctx_auto) {
+            std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=auto)...\n", model_dir.c_str());
+        } else {
+            std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
+        }
+        if (!w->load(model_dir, dev, load_ctx, direct_ple, werr, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
             drafter.reset();
             return nullptr;
         }
         auto eng = std::make_unique<Qwen4Engine>();
+        Qwen4Engine::AutoFitRequest auto_fit{};
+        auto_fit.ctx = ctx_auto;
+        auto_fit.kv = kv_auto;
         if (!eng->init(w.get(), ctx_tokens, werr, (drafter && drafter->is_loaded()) ? drafter.get() : nullptr,
-                       vram_headroom_mib, ple_cache_mb, eff_q4_kv)) {
+                       vram_headroom_mib, ple_cache_mb, eff_q4_kv, auto_fit)) {
             w.reset();
             drafter.reset();
             return nullptr;
         }
+        log_auto_fit_qwen4(*eng, ctx_auto, kv_auto);
+        eff_q4_kv = eng->q4_kv();
+        kv_auto_resolved = true;
+        ctx_tokens = eng->max_ctx();
+        ctx_auto = false;
         eng->set_spec_window(spec_window);
         if (spec_relaxed_set) {
             eng->set_spec_relaxed(spec_relaxed_tau, spec_relaxed_entropy);
@@ -1627,6 +1698,8 @@ int main(int argc, char** argv) {
     const std::string cmd = argv[1];
     const std::string model_dir = argv[2];
     uint32_t ctx_tokens = 16384;
+    bool ctx_set = false;   // --ctx given (N or auto)
+    bool ctx_auto = false;  // --ctx auto given
     uint32_t max_tokens = 128;
     float temperature = 0.0f;
     bool temp_set = false;
@@ -1672,8 +1745,11 @@ int main(int argc, char** argv) {
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--ctx" && i + 1 < argc) {
-            if (!parse_u32_cli(argv[++i], ctx_tokens, 1u, 1048576u)) {
-                std::fprintf(stderr, "invalid --ctx (expected integer in 1..1048576)\n");
+            const std::string_view v = argv[++i];
+            ctx_set = true;
+            ctx_auto = ascii_iequals(v, "auto");
+            if (!ctx_auto && !parse_u32_cli(v, ctx_tokens, 1u, 1048576u)) {
+                std::fprintf(stderr, "invalid --ctx (expected 'auto' or integer in 1..1048576)\n");
                 return 2;
             }
         } else if (a == "--prompt" && i + 1 < argc) {
@@ -1877,6 +1953,7 @@ int main(int argc, char** argv) {
     (void) direct_ple;
     (void) q4_kv;
     (void) kv_mode_explicit;
+    (void) ctx_set;
     (void) profile;
     (void) ple_cache_mb;
 #endif
@@ -1923,6 +2000,10 @@ int main(int argc, char** argv) {
     if (arch == ModelArch::Qwen4Moe) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
         const std::string eff_name = model_name.empty() ? "qwen4-35b-a3b" : model_name;
+        if (ctx_auto && cmd != "serve" && cmd != "generate") {
+            std::fprintf(stderr, "error: --ctx auto is only supported by qwen4_moe serve and generate\n");
+            return 2;
+        }
         if (cmd == "inspect") return cmd_inspect_qwen4(model_dir, ctx_tokens, q4_kv);
         if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, lora_dir, lora_scale, ctx_tokens, q4_kv, direct_ple, expert_store);
         if (cmd == "generate") {
@@ -1933,7 +2014,7 @@ int main(int argc, char** argv) {
             return cmd_generate_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window,
                                       spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
                                       expert_profile, prompt,
-                                      pretokenized_ids, image_paths, effort, ctx_tokens, q4_kv, kv_mode_explicit,
+                                      pretokenized_ids, image_paths, effort, ctx_tokens, ctx_auto, q4_kv, kv_mode_explicit,
                                       max_tokens, temperature, top_p, top_k, rep_penalty, seed, direct_ple, raw_prompt,
                                       profile, vram_headroom_mib, ple_cache_mb, json_object_mode, json_schema_file,
                                       expert_store, prefix_cache_opts);
@@ -1948,11 +2029,12 @@ int main(int argc, char** argv) {
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
+            const bool serve_ctx_auto = ctx_auto || !ctx_set;  // serve without --ctx sizes the context to the GPU
             return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window,
                                    spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
                                    expert_profile, host, port,
                                    eff_name, api_key_file, cors_origin, idle_sleep_sec, serve_temp, top_p, top_k, effort,
-                                   ctx_tokens, q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, ple_cache_mb,
+                                   ctx_tokens, serve_ctx_auto, q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, ple_cache_mb,
                                    expert_store, prefix_cache_opts, prefix_cache_explicit);
         }
 #else
@@ -1963,6 +2045,10 @@ int main(int argc, char** argv) {
         return 1;
 #endif
     } else if (arch == ModelArch::Inkling2Mini) {
+        if (ctx_auto) {
+            std::fprintf(stderr, "error: --ctx auto is only implemented for qwen4_moe checkpoints\n");
+            return 2;
+        }
         if (q4_kv) {
             std::fprintf(stderr, "error: --kv-mode int4 is only implemented for qwen4_moe checkpoints\n");
             return 2;

@@ -4004,7 +4004,7 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
     const uint64_t px_per_tok = static_cast<uint64_t>(vcfg.patch_size) * vcfg.patch_size * ms * ms;  // 1024
     const uint64_t ctx_tok_budget = std::max<uint64_t>(64ull, (static_cast<uint64_t>(max_ctx_) / 2ull) / images.size());
     uint64_t max_px_cap = std::min<uint64_t>(vcfg.max_pixels, ctx_tok_budget * px_per_tok);
-    // Local 1070 change: cap every image at 1080p of area by default (1920x1080 = 2,073,600 px, aspect kept), as shifter-windows does.
+    // Cap every image at 1080p of area by default (1920x1080 = 2,073,600 px, aspect kept).
     // A 4K picture ran out of VRAM on an 8 GB GTX 1070 without it. EXTENSA_IMAGE_MAX_PIXELS overrides (0 = no extra cap).
     {
         uint64_t cap_px = 2073600ull;

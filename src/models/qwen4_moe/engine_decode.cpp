@@ -4045,10 +4045,10 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
 
 
 // ---------------------------------------------------------------------------------------------------------
-// WP70: EXTENSA_CPU_CHECK=1|2. For every CPU-computed expert in decode/verify, recompute it on the GPU path that
-// would have served it from VRAM (sm_61 q8 dp4a grouped kernel, or nvfp4_experts_topk in the single-token path),
-// compare element-wise (bitwise), and accumulate statistics. Mode 2 additionally substitutes the GPU values for the
-// CPU values (so a token stream can be compared with mode 1 to see whether the argmax ever changes).
+// EXTENSA_CPU_CHECK=1|2 (diagnostic, off by default). For every CPU-computed expert in decode/verify, recompute it on
+// the GPU path that would have served it from VRAM (sm_61 q8 dp4a grouped kernel, or nvfp4_experts_topk in the
+// single-token path), compare element-wise (bitwise), and accumulate statistics. Mode 2 additionally substitutes the
+// GPU values for the CPU values (so a token stream can be compared with mode 1 to see whether the argmax ever changes).
 // ---------------------------------------------------------------------------------------------------------
 namespace extensa::models::qwen4_moe {
 
@@ -4067,7 +4067,7 @@ inline uint16_t chk_f2h(float v) {
     return static_cast<uint16_t>(_mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(v), _MM_FROUND_TO_NEAREST_INT), 0));
 }
 inline bool chk_bits_ne(float a, float b) { uint32_t x, y; std::memcpy(&x, &a, 4); std::memcpy(&y, &b, 4); return x != y; }
-// WP70c: opt-in per-copy diagnostics for the check-mode H2D copies (EXTENSA_CPU_CHECK_DEBUG). Default behaviour is
+// Opt-in per-copy diagnostics for the check-mode H2D copies (EXTENSA_CPU_CHECK_DEBUG). Default behaviour is
 // unchanged: this only ever runs when EXTENSA_CPU_CHECK is already set, and prints only when the debug var is set.
 inline bool chk_dbg() {
     static const bool on = []() {
@@ -4107,7 +4107,7 @@ bool Qwen4Engine::cpu_check_alloc(std::string& err) {
     return true;
 }
 
-// WP70c: mirror the engine's promotion-path rule (engine_decode.cpp is_range_fully_pinned -> direct
+// Mirrors the engine's promotion-path rule (engine_decode.cpp is_range_fully_pinned -> direct
 // copy_h2d_async, else memcpy into a pinned bounce): the check-mode stage copies hit slots in the
 // unpinned tail / across slab boundaries of the partial-pin arena, and raw cudaMemcpyAsync(H2D)
 // from registered+pageable memory is rejected with "invalid argument" on this driver.

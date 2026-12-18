@@ -28,6 +28,16 @@
 
 namespace extensa::models::qwen4_moe {
 
+namespace {
+// EXTENSA_VRAM_KV_PAGES: hot VRAM KV page cap override; -1 when unset or negative (an empty value counts as 0).
+int64_t vram_kv_pages_override_env() {
+    const char* env = std::getenv("EXTENSA_VRAM_KV_PAGES");
+    if (env == nullptr) return -1;
+    const int v = std::atoi(env);
+    return (v >= 0) ? static_cast<int64_t>(v) : -1;
+}
+}  // namespace
+
 void compute_ple_row_ids(int32_t tok,
                          int32_t prev1,
                          int32_t prev2,
@@ -260,13 +270,19 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                        DFlash2Drafter* drafter,
                        uint64_t vram_headroom_mib,
                        uint32_t ple_cache_mb,
-                       bool q4_kv) {
+                       bool q4_kv,
+                       AutoFitRequest auto_fit) {
     using S = Qwen4A3BShape;
     release();
     w_ = weights;
     drafter_ = (drafter && drafter->is_loaded()) ? drafter : nullptr;
-    max_ctx_ = max_ctx;
-    q4_kv_ = q4_kv || (w_ != nullptr && w_->q4_kv);
+    // Auto context: everything sized before the expert cache (static indexer scores, expert slot cap) is sized as for
+    // an explicit --ctx 1048576; max_ctx_ and max_kv_pages_ are set to the fitted context right after slot sizing,
+    // before the page tables are allocated (step 2a).
+    max_ctx_ = auto_fit.ctx ? kMaxCtxTokens : max_ctx;
+    // KV auto-pick sizes the expert cache as INT8 and may switch to INT4 in step 2a.
+    q4_kv_ = auto_fit.kv ? false : (q4_kv || (w_ != nullptr && w_->q4_kv));
+    auto_fit_result_ = AutoFitResult{};
 
     if (!cuda_stream_create(stream_, err)) return false;
     if (!cuda_stream_create(copy_stream_, err)) return false;
@@ -432,6 +448,26 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         if (!w_->allocate_expert_cache(max_ctx_, hm_mib << 20, err, q4_kv_)) return false;
     }
 
+    // 2a. --ctx auto / --kv-mode auto: fit to the hot VRAM KV page cap now that the expert slot count is known. The cap
+    //     is the one step 2b and the B3 release below set (compute_auto_fit / effective_vram_kv_pages), including
+    //     EXTENSA_VRAM_KV_PAGES, so the advertised context is the one whose KV stays in VRAM.
+    if (auto_fit.ctx || auto_fit.kv) {
+        const uint32_t slots = w_->expert_cache_slots;
+        const bool host_arena_released =
+            slots >= S::kTotalExperts + kHostArenaReleaseSurplusSlots && w_->pinned_experts.host_base() != nullptr;
+        // q4_kv_ is still false under the KV auto-pick (INT8 first).
+        auto_fit_result_ = compute_auto_fit(auto_fit, slots, host_arena_released, vram_kv_pages_override_env(), q4_kv_,
+                                            max_kv_pages_);
+        EXTENSA_ASSERT(auto_fit_result_.slots_per_page == kv_slots_per_page());
+        if (auto_fit.ctx) {
+            max_kv_pages_ = auto_fit_result_.ctx_pages;
+            max_ctx_ = max_kv_pages_ * kernels::QsaKvView::kPageTokens;
+        } else if (auto_fit_result_.kv_int4_fallback) {
+            q4_kv_ = true;
+        }
+        if (auto_fit.kv) w_->q4_kv = q4_kv_;
+    }
+
     // 2b. Elastic Demand-Paged QSA KV + Compressed FP8 VRAM-resident pooled-indexer page tables
     d_kv_page_ptrs_ = static_cast<uint8_t**>(runtime_vram_.alloc(static_cast<uint64_t>(max_kv_pages_) * sizeof(uint8_t*), 256));
     d_idx_page_ptrs_ = static_cast<uint8_t**>(runtime_vram_.alloc(static_cast<uint64_t>(max_kv_pages_) * sizeof(uint8_t*), 256));
@@ -443,23 +479,15 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     {
         // Universal multi-GPU hot VRAM KV cap:
         // - Surplus slots above kTotalExperts (e.g. 24-32 GB RTX 5090) give 100% free VRAM KV with 0 expert evictions.
-        // - On 8-16 GB cards, allow ~10% of expert pool (~38K INT8 / ~66K INT4 on 8 GB) for hot VRAM KV
-        //   (preserving 2K attention sinks + most recent tokens), spilling cold middle pages to mapped pinned RAM.
-        const uint32_t slots_pp = kv_slots_per_page();
-        const uint32_t surplus_pages = (w_->expert_cache_slots > S::kTotalExperts)
-            ? ((w_->expert_cache_slots - S::kTotalExperts) / slots_pp)
-            : 0u;
-        // Local 1070 change (WP74): borrow up to 60% of the expert pool (was 10%). Pages are only
-        // taken when the context needs them, so short prompts are unaffected; measured on a GTX 1070
-        // at ctx 262144: 128K prompt +37% read / +15% write, 250K +44% read, 1K/16K no cost.
-        // EXTENSA_VRAM_KV_PAGES still overrides (set it to the old value to restore 10%).
-        const uint32_t borrow_cap_pages = std::max<uint32_t>(
-            4u, (std::min<uint32_t>(w_->expert_cache_slots, S::kTotalExperts) * 6u / 10u) / slots_pp);
-        vram_kv_page_cap_ = std::min<uint32_t>(max_kv_pages_, surplus_pages + borrow_cap_pages);
-        if (const char* env_vp = std::getenv("EXTENSA_VRAM_KV_PAGES")) {
-            const int v = std::atoi(env_vp);
-            if (v >= 0) vram_kv_page_cap_ = std::min<uint32_t>(max_kv_pages_, static_cast<uint32_t>(v));
-        }
+        // - On 8-16 GB cards, up to 60% of the expert pool (was 10%; see vram_kv_page_budget() for the measurements)
+        //   may hold hot VRAM KV (preserving 2K attention sinks + most recent tokens); cold middle pages spill to
+        //   mapped pinned RAM.
+        // - EXTENSA_VRAM_KV_PAGES overrides the page count (set it to the old value to restore 10%).
+        // The rule lives in effective_vram_kv_pages() so --ctx auto and the KV auto-pick (step 2a) size against the
+        // same cap; the B3 surplus-only cap is applied in step 4, when the host expert arena is actually released.
+        vram_kv_page_cap_ = std::min<uint32_t>(
+            max_kv_pages_, effective_vram_kv_pages(w_->expert_cache_slots, kv_slots_per_page(),
+                                                   /*host_arena_released=*/false, vram_kv_pages_override_env()));
         nvme_spill_enabled_ = true;
         if (const char* env_ns = std::getenv("EXTENSA_KV_NVME_SPILL")) {
             if (env_ns[0] == '0' && env_ns[1] == '\0') nvme_spill_enabled_ = false;
@@ -798,7 +826,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         // B3: On 32+ GB GPUs with >= 1,024 surplus slots above all 10,240 experts, release the 16.88 GiB host
         // expert arena immediately after VRAM upload and cap VRAM KV pages to surplus slots so resident experts
         // are never evicted without host backing.
-        if (w_->expert_cache_slots >= S::kTotalExperts + 1024u) {
+        // Step 2a predicts this cap for --ctx auto / --kv-mode auto (same condition).
+        if (w_->expert_cache_slots >= S::kTotalExperts + kHostArenaReleaseSurplusSlots) {
             const uint32_t slots_pp = kv_slots_per_page();
             const uint32_t surplus_pages = (w_->expert_cache_slots - S::kTotalExperts) / slots_pp;
             vram_kv_page_cap_ = std::min<uint32_t>(vram_kv_page_cap_, surplus_pages);
@@ -909,7 +938,7 @@ bool dynamic_pin_enabled() {
 }
 }  // namespace
 
-// Local 1070 dynamic pin (WP68): WDDM caps GPU-visible pinned memory at the "shared GPU memory" size, so a refused KV/prefill
+// Dynamic pinning (Windows): WDDM caps GPU-visible pinned memory at the "shared GPU memory" size, so a refused KV/prefill
 // pinned allocation gives back the highest registered expert slab (experts then stream from pageable RAM, which the unpinned tail
 // already supports) and retries.
 bool Qwen4Engine::unpin_one_expert_slab() {
@@ -1404,7 +1433,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
         err = "KV page request exceeds max_ctx";
         return false;
     }
-    // Local 1070 dynamic pin (WP68): a context that fits the VRAM KV window needs no pinned KV pages, so take released
+    // Dynamic pinning: a context that fits the VRAM KV window needs no pinned KV pages, so take released
     // expert slabs back (drop idle pooled host KV pages first; none are in use while host_kv_pages_ == 0).
     if (w_ != nullptr && w_->pinned_experts.released_slab_count() > 0u && host_kv_pages_ == 0u &&
         needed_pages <= vram_kv_page_cap_) {

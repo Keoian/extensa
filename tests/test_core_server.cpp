@@ -1269,47 +1269,8 @@ void test_phase11_auto_config() {
     using namespace extensa;
     namespace fs = std::filesystem;
 
-    // 1. Hardware-aware KV mode auto-selection
-    {
-        const uint64_t vram_8g = 8ull << 30;
-        const uint64_t vram_10g = 10ull << 30;
-        const uint64_t vram_16g = 16ull << 30;
-        const uint64_t vram_24g = 24ull << 30;
-
-        // Default 16K context on 8 GB card stays INT8 (backwards compatible)
-        const auto s_8g_16k = auto_select_kv_mode(false, false, vram_8g, 16384u);
-        EXTENSA_ASSERT(!s_8g_16k.q4_kv && !s_8g_16k.auto_selected);
-
-        // >= 32K context on <= 10 GB card auto-selects INT4
-        const auto s_8g_32k = auto_select_kv_mode(false, false, vram_8g, 32768u);
-        EXTENSA_ASSERT(s_8g_32k.q4_kv && s_8g_32k.auto_selected);
-
-        const auto s_8g_128k = auto_select_kv_mode(false, false, vram_8g, 131072u);
-        EXTENSA_ASSERT(s_8g_128k.q4_kv && s_8g_128k.auto_selected);
-
-        const auto s_10g_32k = auto_select_kv_mode(false, false, vram_10g, 32768u);
-        EXTENSA_ASSERT(s_10g_32k.q4_kv && s_10g_32k.auto_selected);
-
-        // > 10 GB cards stay INT8 even at 128K
-        const auto s_16g_128k = auto_select_kv_mode(false, false, vram_16g, 131072u);
-        EXTENSA_ASSERT(!s_16g_128k.q4_kv && !s_16g_128k.auto_selected);
-
-        const auto s_24g_128k = auto_select_kv_mode(false, false, vram_24g, 131072u);
-        EXTENSA_ASSERT(!s_24g_128k.q4_kv && !s_24g_128k.auto_selected);
-
-        // Unknown/zero VRAM never triggers auto INT4
-        const auto s_zero = auto_select_kv_mode(false, false, 0ull, 131072u);
-        EXTENSA_ASSERT(!s_zero.q4_kv && !s_zero.auto_selected);
-
-        // Explicit user flags always win
-        const auto s_exp_int8 = auto_select_kv_mode(true, false, vram_8g, 131072u);
-        EXTENSA_ASSERT(!s_exp_int8.q4_kv && !s_exp_int8.auto_selected);
-
-        const auto s_exp_int4 = auto_select_kv_mode(true, true, vram_24g, 4096u);
-        EXTENSA_ASSERT(s_exp_int4.q4_kv && !s_exp_int4.auto_selected);
-    }
-
-    // 2. Serve-mode persistent NVMe prefix cache auto-selection
+    // (qwen4_moe --ctx auto / --kv-mode auto: see test_qwen4_vram_kv_auto_fit.)
+    // 1. Serve-mode persistent NVMe prefix cache auto-selection
     {
         const uint64_t free_64g = 64ull << 30;
         const uint64_t free_16g = 16ull << 30;
@@ -1336,7 +1297,7 @@ void test_phase11_auto_config() {
         EXTENSA_ASSERT(d_gen.disk_budget_mib == 0ull && !d_gen.auto_selected);
     }
 
-    // 3. Cross-platform free-space probe (existing path + non-existent nested cache subdir)
+    // 2. Cross-platform free-space probe (existing path + non-existent nested cache subdir)
     {
         uint64_t avail = 0;
         EXTENSA_ASSERT(!query_free_disk_bytes_for_path("", avail));
@@ -1347,7 +1308,7 @@ void test_phase11_auto_config() {
         EXTENSA_ASSERT(query_free_disk_bytes_for_path(nested.string(), avail_nested) && avail_nested > 0);
     }
 
-    std::printf("[PASS] phase11_auto_config (KV mode <=10GiB/>=32K auto-int4, serve >=16GiB auto-disk-cache, explicit overrides)\n");
+    std::printf("[PASS] phase11_auto_config (serve >=16GiB auto-disk-cache, explicit overrides, free-space probe)\n");
 
     // Phase 13A: Native 1M Elastic Memory, Zero Small-Job VRAM Tax, Full Reclamation, NVMe Cold-KV Spill & Streaming Disk Cache
     {
@@ -3501,6 +3462,117 @@ void test_p1_ple_cache_layout() {
     }
 
     std::printf("[PASS] p1_ple_cache_layout (power-of-2 rounding 1..256 MiB, full-width hash shift & mask)\n");
+}
+
+// Hot VRAM KV page budget and the --ctx auto / --kv-mode auto arithmetic of Qwen4Engine::init() (pure, CPU-only).
+void test_qwen4_vram_kv_auto_fit() {
+    using namespace extensa::models::qwen4_moe;
+    using E = Qwen4Engine;
+    constexpr uint32_t kI8 = kernels::QsaKvView::kSlotsPerPage;    // 7
+    constexpr uint32_t kI4 = kernels::QsaKvView::kQ4SlotsPerPage;  // 4
+    static_assert(kI8 == 7u && kI4 == 4u);
+    static_assert(Qwen4A3BShape::kTotalExperts == 10240u);
+    static_assert(E::vram_kv_page_budget(3008u, kI8).borrow_pages == 257u);  // usable in constant expressions
+
+    // 1. vram_kv_page_budget(): 60% of min(slots, 10240) / slots-per-page (at least 4) + surplus above 10240.
+    {
+        // GTX 1070 8 GB: 3008 expert slots, no surplus.
+        const auto b8 = E::vram_kv_page_budget(3008u, kI8);  // 3008 * 6 / 10 = 1804 slots -> 1804 / 7 = 257
+        EXTENSA_ASSERT(b8.surplus_pages == 0u && b8.borrow_pages == 257u);
+        const auto b4 = E::vram_kv_page_budget(3008u, kI4);  // 1804 / 4 = 451
+        EXTENSA_ASSERT(b4.surplus_pages == 0u && b4.borrow_pages == 451u);
+        // Tiny slot counts (EXTENSA_MAX_VRAM_SLOTS): the borrow never drops below 4 pages.
+        for (uint32_t slots : {0u, 1u, 20u, 33u}) {
+            EXTENSA_ASSERT(E::vram_kv_page_budget(slots, kI8).borrow_pages == 4u);
+            EXTENSA_ASSERT(E::vram_kv_page_budget(slots, kI4).borrow_pages == 4u);
+            EXTENSA_ASSERT(E::vram_kv_page_budget(slots, kI8).surplus_pages == 0u);
+        }
+        EXTENSA_ASSERT(E::vram_kv_page_budget(40u, kI8).borrow_pages == 4u);  // 24 / 7 = 3 -> 4
+        EXTENSA_ASSERT(E::vram_kv_page_budget(40u, kI4).borrow_pages == 6u);  // 24 / 4 = 6
+        // Every expert resident, no surplus: 6144 borrowable slots.
+        const auto bf = E::vram_kv_page_budget(10240u, kI8);
+        EXTENSA_ASSERT(bf.surplus_pages == 0u && bf.borrow_pages == 877u);
+        EXTENSA_ASSERT(E::vram_kv_page_budget(10240u, kI4).borrow_pages == 1536u);
+        // Surplus slots hold whole pages; the borrow is capped at 60% of the 10240-expert pool.
+        const auto bs = E::vram_kv_page_budget(10940u, kI8);  // 700 surplus slots -> 100 pages
+        EXTENSA_ASSERT(bs.surplus_pages == 100u && bs.borrow_pages == 877u);
+        const auto b3 = E::vram_kv_page_budget(11264u, kI8);  // 1024 surplus slots -> 146 pages
+        EXTENSA_ASSERT(b3.surplus_pages == 146u && b3.borrow_pages == 877u);
+        EXTENSA_ASSERT(E::vram_kv_page_budget(11264u, kI4).surplus_pages == 256u);
+    }
+
+    // 2. effective_vram_kv_pages(): the cap init() ends up with (override, then the B3 surplus-only cap).
+    {
+        EXTENSA_ASSERT(E::effective_vram_kv_pages(3008u, kI8, false, -1) == 257u);
+        EXTENSA_ASSERT(E::effective_vram_kv_pages(3008u, kI4, false, -1) == 451u);
+        EXTENSA_ASSERT(E::effective_vram_kv_pages(10940u, kI8, false, -1) == 977u);
+        // EXTENSA_VRAM_KV_PAGES replaces the budget, in either direction, for both KV modes.
+        EXTENSA_ASSERT(E::effective_vram_kv_pages(3008u, kI8, false, 64) == 64u);
+        EXTENSA_ASSERT(E::effective_vram_kv_pages(3008u, kI4, false, 64) == 64u);
+        EXTENSA_ASSERT(E::effective_vram_kv_pages(3008u, kI8, false, 0) == 0u);
+        EXTENSA_ASSERT(E::effective_vram_kv_pages(3008u, kI8, false, 5000) == 5000u);
+        // B3 (>= 11264 slots and the host arena released): surplus only, also under an override.
+        EXTENSA_ASSERT(E::effective_vram_kv_pages(11264u, kI8, true, -1) == 146u);
+        EXTENSA_ASSERT(E::effective_vram_kv_pages(11264u, kI4, true, -1) == 256u);
+        EXTENSA_ASSERT(E::effective_vram_kv_pages(11264u, kI8, true, 500) == 146u);
+        EXTENSA_ASSERT(E::effective_vram_kv_pages(11264u, kI8, true, 100) == 100u);
+        EXTENSA_ASSERT(E::effective_vram_kv_pages(11264u, kI8, false, -1) == 146u + 877u);  // no host arena to release
+    }
+
+    // 3. compute_auto_fit(): what --ctx auto / --kv-mode auto pick.
+    {
+        E::AutoFitRequest both{};
+        both.ctx = true;
+        both.kv = true;
+        E::AutoFitRequest ctx_only{};
+        ctx_only.ctx = true;
+        E::AutoFitRequest kv_only{};
+        kv_only.kv = true;
+
+        // serve defaults on a GTX 1070: int8, 257 pages = 263,168 tokens.
+        auto f = E::compute_auto_fit(both, 3008u, false, -1, false, 0u);
+        EXTENSA_ASSERT(f.slots_per_page == kI8 && f.surplus_pages == 0u && f.borrow_pages == 257u);
+        EXTENSA_ASSERT(f.fit_pages == 257u && f.ctx_pages == 257u && !f.kv_int4_fallback);
+        EXTENSA_ASSERT(f.ctx_pages * kernels::QsaKvView::kPageTokens == 263168u);
+        EXTENSA_ASSERT(f.vram_kv_pages_override == -1);
+        // The KV auto-pick sizes as INT8 even if an INT4 flag is passed along with it.
+        EXTENSA_ASSERT(E::compute_auto_fit(both, 3008u, false, -1, true, 0u).slots_per_page == kI8);
+        // --ctx auto --kv-mode int4: int4 pages (4 slots each).
+        f = E::compute_auto_fit(ctx_only, 3008u, false, -1, true, 0u);
+        EXTENSA_ASSERT(f.slots_per_page == kI4 && f.fit_pages == 451u && f.ctx_pages == 451u);
+        // --ctx N --kv-mode auto: int8 while N fits the int8 cap, int4 (lossy) beyond it.
+        f = E::compute_auto_fit(kv_only, 3008u, false, -1, false, 256u);  // --ctx 262144
+        EXTENSA_ASSERT(f.requested_pages == 256u && f.fit_pages == 257u && !f.kv_int4_fallback && f.ctx_pages == 0u);
+        EXTENSA_ASSERT(!E::compute_auto_fit(kv_only, 3008u, false, -1, false, 257u).kv_int4_fallback);
+        EXTENSA_ASSERT(E::compute_auto_fit(kv_only, 3008u, false, -1, false, 258u).kv_int4_fallback);
+        EXTENSA_ASSERT(E::compute_auto_fit(kv_only, 3008u, false, -1, false, 1024u).kv_int4_fallback);
+        // B3: 11264 slots with the host arena released borrow nothing: 146 surplus pages only.
+        f = E::compute_auto_fit(both, 11264u, true, -1, false, 0u);
+        EXTENSA_ASSERT(f.surplus_pages == 146u && f.borrow_pages == 0u && f.fit_pages == 146u && f.ctx_pages == 146u);
+        EXTENSA_ASSERT(E::compute_auto_fit(kv_only, 11264u, true, -1, false, 147u).kv_int4_fallback);
+        // Just below B3 (1023 surplus slots): the borrow still counts.
+        f = E::compute_auto_fit(both, 11263u, false, -1, false, 0u);
+        EXTENSA_ASSERT(f.surplus_pages == 146u && f.borrow_pages == 877u && f.ctx_pages == 1023u);
+        // A very large card is capped at 1,048,576 tokens.
+        f = E::compute_auto_fit(both, 20000u, true, -1, false, 0u);  // 9760 surplus slots -> 1394 pages
+        EXTENSA_ASSERT(f.fit_pages == 1394u && f.ctx_pages == E::kMaxKvPages);
+        // Tiny slot counts: at least 4 pages.
+        f = E::compute_auto_fit(both, 20u, false, -1, false, 0u);
+        EXTENSA_ASSERT(f.fit_pages == 4u && f.ctx_pages == 4u);
+        // EXTENSA_VRAM_KV_PAGES: the auto context and the int8 fit test use the override like the runtime cap.
+        f = E::compute_auto_fit(both, 3008u, false, 64, false, 0u);
+        EXTENSA_ASSERT(f.vram_kv_pages_override == 64 && f.fit_pages == 64u && f.ctx_pages == 64u);
+        EXTENSA_ASSERT(E::compute_auto_fit(kv_only, 3008u, false, 64, false, 64u).kv_int4_fallback == false);
+        EXTENSA_ASSERT(E::compute_auto_fit(kv_only, 3008u, false, 64, false, 65u).kv_int4_fallback);
+        EXTENSA_ASSERT(E::compute_auto_fit(both, 3008u, false, 400, false, 0u).ctx_pages == 400u);
+        EXTENSA_ASSERT(E::compute_auto_fit(both, 11264u, true, 400, false, 0u).ctx_pages == 146u);
+        // An override of 0 (no VRAM KV) still leaves a one-page context.
+        f = E::compute_auto_fit(both, 3008u, false, 0, false, 0u);
+        EXTENSA_ASSERT(f.fit_pages == 0u && f.ctx_pages == 1u);
+    }
+
+    std::printf("[PASS] qwen4_vram_kv_auto_fit (3008 slots: int8 0+257 / int4 0+451 pages, B3 11264 slots: 146 surplus "
+                "only, min 4 borrow / 1 ctx page, cap 1024 pages, EXTENSA_VRAM_KV_PAGES override)\n");
 }
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE

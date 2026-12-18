@@ -1,0 +1,6 @@
+# Windows scripts keep CRLF in every checkout: cmd.exe misparses labels and blocks in LF batch files, and the
+# Windows package (tools/windows-chat/make-package.cmd) copies these files as they are in the working tree.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+tools/windows-chat/*.txt text eol=crlf

@@ -124,7 +124,7 @@ public:
     bool is_range_resident(uint64_t offset, uint64_t bytes) const;
     void release();
 
-    // Local 1070 dynamic pin (WP68): unregister the highest registered slab so the pinned range stays a prefix
+    // Dynamic pinning (Windows): unregister the highest registered slab so the pinned range stays a prefix
     // [0, pinned_bytes_). The memory stays allocated and valid; the range becomes pageable (copy_h2d_async already
     // handles that). Caller must have synchronized every stream that may DMA from the slab. Returns false when no
     // registered slab is left (or the arena is not slab-registered). repin_released_slabs() re-registers released slabs
@@ -204,7 +204,7 @@ bool cuda_copy_d2h(void* dst_host, const void* src_dev, uint64_t bytes, std::str
 bool cuda_copy_h2d_async(void* dst_dev, const void* src_host, uint64_t bytes, void* stream, std::string& err);
 bool cuda_copy_d2h_async(void* dst_host, const void* src_dev, uint64_t bytes, void* stream, std::string& err);
 bool cuda_copy_d2d_async(void* dst_dev, const void* src_dev, uint64_t bytes, void* stream, std::string& err);
-bool cuda_malloc_dev(void** out_dev, uint64_t bytes, std::string& err);  // WP70 check-mode scratch
+bool cuda_malloc_dev(void** out_dev, uint64_t bytes, std::string& err);  // EXTENSA_CPU_CHECK scratch
 bool cuda_memset_zero(void* dst_dev, uint64_t bytes, std::string& err);
 bool cuda_memset_zero_async(void* dst_dev, uint64_t bytes, void* stream, std::string& err);
 bool cuda_sync(std::string& err);

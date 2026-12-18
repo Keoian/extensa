@@ -213,7 +213,7 @@ gemv_nvfp4_sm61_gate_up_swiglu_dp4a_kernel(const uint8_t* __restrict__ g_data,
 
 // sm_61 B2 grouped Gate+Up+SwiGLU: 16 inter rows/CTA (= one per-16 quantize group), 8 warps x 2 rows,
 // TC_MAX-token sub-batches, fused per-16 q8 quantization of the SwiGLU output for the down kernel.
-// WP77: ShiftLoad=true replaces the runtime div/mod in the cooperative smem-load loops with shift/mask
+// ShiftLoad=true replaces the runtime div/mod in the cooperative smem-load loops with shift/mask
 // (valid only when every g-tile is full, i.e. hidden % 512 == 0; host-guarded in the dispatch below).
 // Both paths load the exact same values -> bit-identical outputs.
 template <bool HasSoftcap, uint32_t TC_MAX, bool ShiftLoad>
@@ -387,8 +387,8 @@ nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ uni
 }
 
 // sm_61 B2 grouped Down + weighted atomic accumulate: 16 hidden rows/CTA, inter q8 staged per tile.
-// WP77: ShiftLoad = shift/mask smem loads (needs every g-tile full: inter % 512 == 0, host-guarded);
-// MinBlocks lets the prefill <32>-token instantiation use __launch_bounds__(256,1) (WP76: 32 tok +
+// ShiftLoad = shift/mask smem loads (needs every g-tile full: inter % 512 == 0, host-guarded);
+// MinBlocks lets the prefill <32>-token instantiation use __launch_bounds__(256,1) (measured on a GTX 1070: 32 tok +
 // lb1 = +29% on down at the 16K wave shape; decode keeps lb2). Bit-identical math order either way.
 template <bool ShiftLoad, uint32_t TC_MAX, uint32_t MinBlocks>
 __global__ void __launch_bounds__(256, MinBlocks)
@@ -2661,10 +2661,10 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
     }
     const dim3 grid_gu(inter_size / 16u, num_unique);
     // Decode (batch <= 8): TC_MAX=8 halves acc registers (higher occupancy); prefill keeps 16.
-    // WP77: ShiftLoad=true when hidden % 512 == 0 (every gate_up g-tile is a full 32 groups):
-    // shift/mask instead of runtime div/mod in the smem-load loops; bit-identical, +12% (WP76 bench).
+    // ShiftLoad=true when hidden % 512 == 0 (every gate_up g-tile is a full 32 groups):
+    // shift/mask instead of runtime div/mod in the smem-load loops; bit-identical, +12% (GTX 1070 kernel bench).
     const bool gu_shift = (hidden_size % 512u) == 0u;
-#define WP77_LAUNCH_GU(SOFT, TC, SL)                                                                 \
+#define SM61_LAUNCH_GATE_UP(SOFT, TC, SL)                                                            \
     nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel<SOFT, TC, SL><<<grid_gu, 256u, 0, cs>>>(               \
         unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,                               \
         x_q8_scratch, x_sc_scratch, inter_q8, inter_sc, hidden_size, inter_size,                     \
@@ -2672,50 +2672,50 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
         gate_softcap, up_softcap)
     if (gu_shift) {
         if (has_softcap) {
-            if (batch <= 8u) { WP77_LAUNCH_GU(true, 8u, true); }
-            else { WP77_LAUNCH_GU(true, 16u, true); }
+            if (batch <= 8u) { SM61_LAUNCH_GATE_UP(true, 8u, true); }
+            else { SM61_LAUNCH_GATE_UP(true, 16u, true); }
         } else {
-            if (batch <= 8u) { WP77_LAUNCH_GU(false, 8u, true); }
-            else { WP77_LAUNCH_GU(false, 16u, true); }
+            if (batch <= 8u) { SM61_LAUNCH_GATE_UP(false, 8u, true); }
+            else { SM61_LAUNCH_GATE_UP(false, 16u, true); }
         }
     } else {
         if (has_softcap) {
-            if (batch <= 8u) { WP77_LAUNCH_GU(true, 8u, false); }
-            else { WP77_LAUNCH_GU(true, 16u, false); }
+            if (batch <= 8u) { SM61_LAUNCH_GATE_UP(true, 8u, false); }
+            else { SM61_LAUNCH_GATE_UP(true, 16u, false); }
         } else {
-            if (batch <= 8u) { WP77_LAUNCH_GU(false, 8u, false); }
-            else { WP77_LAUNCH_GU(false, 16u, false); }
+            if (batch <= 8u) { SM61_LAUNCH_GATE_UP(false, 8u, false); }
+            else { SM61_LAUNCH_GATE_UP(false, 16u, false); }
         }
     }
-#undef WP77_LAUNCH_GU
+#undef SM61_LAUNCH_GATE_UP
     e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("nvfp4_grouped_gate_up_q8_dp4a_sm61 launch: ") + cudaGetErrorString(e);
         return false;
     }
     const dim3 grid_d(hidden_size / 16u, num_unique);
-    // WP77: batch > 8 is the prefill regime (see the gate_up comment): 32-token sub-batches with
-    // __launch_bounds__(256,1) (+29% on down at the 16K wave shape, WP76 bench) when inter % 512 == 0
+    // batch > 8 is the prefill regime (see the gate_up comment): 32-token sub-batches with
+    // __launch_bounds__(256,1) (+29% on down at the 16K wave shape, GTX 1070 kernel bench) when inter % 512 == 0
     // enables the shift/mask loads; decode (batch <= 8) and odd shapes keep the original kernels.
     const bool dn_shift = (inter_size % 512u) == 0u;
-#define WP77_LAUNCH_DN(SL, TC, MB)                                                                   \
+#define SM61_LAUNCH_DOWN(SL, TC, MB)                                                                \
     nvfp4_grouped_down_q8_dp4a_sm61_kernel<SL, TC, MB><<<grid_d, 256u, 0, cs>>>(                    \
         unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,                 \
         inter_q8, inter_sc, out_dev, hidden_size, inter_size,                                       \
         down_data_off, down_scale_off, meta_off, num_unique_dev)
     if (batch <= 8u) {
-        // WP80: decode down TC_MAX 8->2. Real 16K decode shape is num_unique~11, cnt 1-4 (avg ~2.5,
-        // logged via EXTENSA_LOG_MOE_SHAPE); TC=8 over-allocates acc regs/smem for 1-4 tokens. The
-        // standalone bench (moe_gemm_bench80) shows TC=2 beats TC=8 at EVERY shape (down -4..-17%,
+        // Decode down TC_MAX 8->2. Real 16K decode shape is num_unique~11, cnt 1-4 (avg ~2.5,
+        // logged with a temporary shape trace); TC=8 over-allocates acc regs/smem for 1-4 tokens. A
+        // standalone kernel bench on a GTX 1070 showed TC=2 beats TC=8 at EVERY shape (down -4..-17%,
         // bit-identical out=0) and is the robust winner; per-token math order unchanged.
-        if (dn_shift) { WP77_LAUNCH_DN(true, 2u, 2); }
-        else { WP77_LAUNCH_DN(false, 2u, 2); }
+        if (dn_shift) { SM61_LAUNCH_DOWN(true, 2u, 2); }
+        else { SM61_LAUNCH_DOWN(false, 2u, 2); }
     } else if (dn_shift) {
-        WP77_LAUNCH_DN(true, 32u, 1);
+        SM61_LAUNCH_DOWN(true, 32u, 1);
     } else {
-        WP77_LAUNCH_DN(false, 16u, 2);
+        SM61_LAUNCH_DOWN(false, 16u, 2);
     }
-#undef WP77_LAUNCH_DN
+#undef SM61_LAUNCH_DOWN
     e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("nvfp4_grouped_down_q8_dp4a_sm61 launch: ") + cudaGetErrorString(e);

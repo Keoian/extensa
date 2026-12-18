@@ -83,6 +83,7 @@ void test_p1_cpu_topology_physical_cores();
 void test_p1_iouring_timeout_and_pread_fallback();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_p1_ple_cache_layout();
+void test_qwen4_vram_kv_auto_fit();
 #endif
 void test_platform_compat_and_async_store();
 void test_mxfp8_shared_expert_gpu();

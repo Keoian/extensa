@@ -12,3 +12,6 @@ build.ninja
 .cache/
 *.bin
 *.prof
+# Model downloads (docs/WINDOWS_PASCAL.md: hf download ... --local-dir models\...). Anchored to the repo root so
+# src/models/ and include/extensa/models/ stay tracked.
+/models/

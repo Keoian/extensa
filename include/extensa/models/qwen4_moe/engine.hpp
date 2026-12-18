@@ -314,6 +314,85 @@ public:
     static constexpr uint32_t kNvmeStageChunkSlots = 64u;
     static constexpr uint64_t kNvmeKvSpillMinFreeRamBytes = 2560ull << 20;  // 2.5 GiB OS headroom (matches PinnedArena)
     static constexpr uint64_t kNvmeKvSpillMinFreeDiskBytes = 4ull << 30;
+    static constexpr uint32_t kMaxCtxTokens = kMaxKvPages * kernels::QsaKvView::kPageTokens;  // 1,048,576
+    // B3: with every expert VRAM-resident and at least this many surplus slots, init() releases the host expert
+    // arena, so no expert slot may be borrowed for KV and the hot VRAM KV cap is the surplus alone.
+    static constexpr uint32_t kHostArenaReleaseSurplusSlots = 1024u;
+
+    // Hot VRAM KV pages under the expert-pool borrow rule: surplus slots above kTotalExperts hold KV pages outright,
+    // and up to 60% of the expert pool may be borrowed (at least 4 pages). 60% rather than the original 10% was
+    // measured on a GTX 1070 at ctx 262144: 128K prompt reading +37% and writing +15%, 250K reading +44%, no cost at
+    // 1K/16K (pages are only taken when the context needs them).
+    struct KvPageBudget {
+        uint32_t surplus_pages{0};
+        uint32_t borrow_pages{0};
+    };
+    static constexpr KvPageBudget vram_kv_page_budget(uint32_t expert_cache_slots, uint32_t slots_per_page) {
+        using S = Qwen4A3BShape;
+        KvPageBudget b{};
+        b.surplus_pages = (expert_cache_slots > S::kTotalExperts)
+            ? (expert_cache_slots - S::kTotalExperts) / slots_per_page
+            : 0u;
+        b.borrow_pages = std::max<uint32_t>(
+            4u, (std::min<uint32_t>(expert_cache_slots, S::kTotalExperts) * 6u / 10u) / slots_per_page);
+        return b;
+    }
+    // The hot VRAM KV page cap init() ends up with, before it is clamped to max_ctx: the borrow-rule budget, or
+    // EXTENSA_VRAM_KV_PAGES when that is set (vram_kv_pages_override >= 0; -1 = unset); then, when B3 releases the host
+    // expert arena, at most the surplus pages.
+    static constexpr uint32_t effective_vram_kv_pages(uint32_t expert_cache_slots, uint32_t slots_per_page,
+                                                      bool host_arena_released, int64_t vram_kv_pages_override) {
+        const KvPageBudget b = vram_kv_page_budget(expert_cache_slots, slots_per_page);
+        uint32_t pages = b.surplus_pages + b.borrow_pages;
+        if (vram_kv_pages_override >= 0) {
+            pages = static_cast<uint32_t>(std::min<int64_t>(vram_kv_pages_override, static_cast<int64_t>(UINT32_MAX)));
+        }
+        if (host_arena_released) pages = std::min(pages, b.surplus_pages);
+        return pages;
+    }
+
+    // Choices init() makes once the expert slot count is known (--ctx auto, --kv-mode auto).
+    struct AutoFitRequest {
+        bool ctx{false};  // ignore max_ctx: use the largest whole-page context whose KV fits the hot VRAM KV cap
+        bool kv{false};   // ignore q4_kv: INT8, unless max_ctx does not fit the INT8 cap, then INT4 (lossy)
+    };
+    // What init() derived for an AutoFitRequest; default-constructed when nothing was automatic.
+    struct AutoFitResult {
+        uint32_t expert_cache_slots{0};
+        uint32_t slots_per_page{0};   // of the KV mode the cap was computed for (INT8 = 7, INT4 = 4)
+        uint32_t surplus_pages{0};
+        uint32_t borrow_pages{0};     // 0 when B3 releases the host arena
+        int64_t vram_kv_pages_override{-1};  // EXTENSA_VRAM_KV_PAGES (-1 = unset); replaces surplus + borrow when set
+        uint32_t fit_pages{0};        // effective_vram_kv_pages(): largest context in VRAM KV, in 1,024-token pages
+        uint32_t ctx_pages{0};        // --ctx auto: the chosen context in pages (fit_pages clamped to 1..kMaxKvPages)
+        uint32_t requested_pages{0};  // pages of an explicit max_ctx (KV auto-pick only)
+        bool kv_int4_fallback{false}; // KV auto-pick chose INT4 because requested_pages > fit_pages in INT8
+    };
+    // init() step 2a without the engine state, so it can be unit-tested: the auto choices for a given expert slot
+    // count. explicit_q4_kv is the --kv-mode int4 choice (used only when req.kv is false); requested_pages is the
+    // explicit --ctx in pages (used only when req.ctx is false).
+    static constexpr AutoFitResult compute_auto_fit(AutoFitRequest req, uint32_t expert_cache_slots,
+                                                    bool host_arena_released, int64_t vram_kv_pages_override,
+                                                    bool explicit_q4_kv, uint32_t requested_pages) {
+        AutoFitResult fit{};
+        const bool q4 = req.kv ? false : explicit_q4_kv;  // the KV auto-pick sizes as INT8 first
+        const uint32_t slots_pp = q4 ? kernels::QsaKvView::kQ4SlotsPerPage : kernels::QsaKvView::kSlotsPerPage;
+        const KvPageBudget budget = vram_kv_page_budget(expert_cache_slots, slots_pp);
+        fit.expert_cache_slots = expert_cache_slots;
+        fit.slots_per_page = slots_pp;
+        fit.surplus_pages = budget.surplus_pages;
+        fit.borrow_pages = host_arena_released ? 0u : budget.borrow_pages;
+        fit.vram_kv_pages_override = (vram_kv_pages_override >= 0) ? vram_kv_pages_override : -1;
+        fit.fit_pages =
+            effective_vram_kv_pages(expert_cache_slots, slots_pp, host_arena_released, vram_kv_pages_override);
+        if (req.ctx) {
+            fit.ctx_pages = std::clamp<uint32_t>(fit.fit_pages, 1u, kMaxKvPages);
+        } else if (req.kv) {
+            fit.requested_pages = requested_pages;
+            fit.kv_int4_fallback = requested_pages > fit.fit_pages;
+        }
+        return fit;
+    }
 
     bool init(Qwen4Weights* weights,
               uint32_t max_ctx,
@@ -321,7 +400,8 @@ public:
               DFlash2Drafter* drafter = nullptr,
               uint64_t vram_headroom_mib = 64,
               uint32_t ple_cache_mb = 0,
-              bool q4_kv = false);
+              bool q4_kv = false,
+              AutoFitRequest auto_fit = {});
     void release();
     bool has_drafter() const { return drafter_ != nullptr && drafter_->is_loaded(); }
 
@@ -421,6 +501,7 @@ public:
 
     int32_t current_pos() const { return pos_; }
     uint32_t max_ctx() const { return max_ctx_; }
+    const AutoFitResult& auto_fit_result() const { return auto_fit_result_; }
     bool q4_kv() const { return q4_kv_; }
     bool gdn_state_fp16() const { return gdn_state_fp16_; }
     uint32_t active_expert_slots() const { return active_expert_slots_; }
@@ -588,7 +669,7 @@ private:
     bool alloc_nvme_stage_chunk(std::string& err);
     void release_nvme_stage_chunks();
     void trim_host_kv_pool(uint32_t keep_pages = 0u);
-    // Local 1070 dynamic pin (WP68): run-time pinned allocations that give back expert slabs when refused (see engine_init.cpp).
+    // Dynamic pinning (Windows): run-time pinned allocations that give back expert slabs when refused (see engine_init.cpp).
     bool alloc_pinned_mapped_dyn(void*& host, void*& dev, uint64_t bytes, std::string& err);
     bool alloc_pinned_small_dyn(void*& host, uint64_t bytes, std::string& err);
     bool unpin_one_expert_slab();
@@ -712,6 +793,7 @@ private:
         uint64_t pinned_gen{0};
     };
     uint32_t max_kv_pages_{0};
+    AutoFitResult auto_fit_result_{};
     uint32_t allocated_kv_pages_{0};
     uint32_t vram_kv_pages_{0};
     uint32_t vram_kv_page_cap_{32};
@@ -842,13 +924,13 @@ private:
     uint32_t* d_p_unique_cnt_{nullptr};
     uint32_t* d_p_pair_tok_{nullptr};
     float* d_p_pair_w_{nullptr};
-    // WP70: EXTENSA_CPU_CHECK=1 (measure) / =2 (measure and substitute the GPU result) scratch + counters.
+    // EXTENSA_CPU_CHECK=1 (measure) / =2 (measure and substitute the GPU result): scratch + counters.
     uint32_t cpu_check_mode_{0u};
     uint8_t* d_chk_stage_{nullptr};   // one expert slot
     uint8_t* d_chk_meta_{nullptr};    // 6 KB grouped metadata (same layout as d_p_meta)
     float* d_chk_out_{nullptr};       // 16 x 2048 f32
     float* d_chk_inter_{nullptr};     // single-token path inter scratch
-    uint8_t* h_chk_bounce_{nullptr};  // WP70c: pinned bounce for stage copies of unpinned arena slots
+    uint8_t* h_chk_bounce_{nullptr};  // pinned bounce for stage copies of unpinned arena slots
     struct CpuCheckStats {
         uint64_t experts{0}, vals{0}, diff{0}, diff_f16{0};
         double max_abs{0}, max_rel{0}, sum_l2num{0}, sum_l2den{0}, max_rel_vec{0};
@@ -862,7 +944,7 @@ private:
                          const uint32_t* m_ptok, const float* m_pw, uint32_t batch, bool q8_path,
                          std::string& err);
     bool cpu_check_single(const uint8_t* const* slots, const float* w, uint32_t n, std::string& err);
-    // WP70c: stage one expert slot into d_chk_stage_. Fully-pinned ranges go straight through the arena's
+    // Stage one expert slot into d_chk_stage_. Fully-pinned ranges go straight through the arena's
     // boundary-safe copier; unpinned/partially-pinned ranges bounce via h_chk_bounce_ (raw cudaMemcpyAsync
     // across a registered+pageable boundary is rejected with invalid argument on this driver).
     bool chk_stage(const uint8_t* sl, std::string& err);

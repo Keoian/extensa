@@ -1093,7 +1093,7 @@ bool cuda_stream_sync(void* stream, std::string& err) {
 bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err) {
     out_host = nullptr;
     if (check_cuda(cudaHostAlloc(&out_host, bytes, cudaHostAllocDefault), "cudaHostAlloc(small)", err)) return true;
-    // Local 1070 fix: a refused pinned allocation leaves cudaErrorMemoryAllocation as the last error; callers that fall back
+    // A refused pinned allocation leaves cudaErrorMemoryAllocation as the last error; callers that fall back
     // (hybrid CPU prefill) then failed the next kernel launch check ("replicate_embed launch: out of memory"). err keeps the reason.
     out_host = nullptr;
     (void) cudaGetLastError();
@@ -1105,7 +1105,7 @@ bool cuda_alloc_pinned_mapped(void*& out_host, void*& out_dev, uint64_t bytes, s
     out_dev = nullptr;
     if (!check_cuda(cudaHostAlloc(&out_host, bytes, cudaHostAllocMapped), "cudaHostAlloc(mapped)", err)) {
         out_host = nullptr;
-        (void) cudaGetLastError();  // Local 1070 fix: see cuda_alloc_pinned_small.
+        (void) cudaGetLastError();  // clear the refusal: see cuda_alloc_pinned_small.
         return false;
     }
     if (!check_cuda(cudaHostGetDevicePointer(&out_dev, out_host, 0), "cudaHostGetDevicePointer", err)) {

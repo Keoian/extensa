@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="extensa-chat-page" content="1">  <!-- chat_launcher.py looks for this before reusing a page server -->
+<title>extensa chat</title>
+<style>
+  :root {
+    --bg: #e9edf0; --surface: #f6f8f9; --ink: #1e2a32; --muted: #5f6e78; --rule: #cbd4da;
+    --accent: #1c6b5e; --accent-ink: #ffffff; --danger: #9b2c2c;
+    --ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    --code: "Cascadia Code", "Cascadia Mono", Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #172026; --surface: #1f2a31; --ink: #d9e1e6; --muted: #8fa0aa; --rule: #2e3b44;
+      --accent: #5db6a6; --accent-ink: #10201c; --danger: #e08a8a;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--ink); font: 16px/1.6 var(--ui);
+    display: grid; grid-template-rows: auto 1fr auto;
+  }
+  header, main > .col, footer > .col { width: min(72ch, 100% - 2rem); margin-inline: auto; }
+  header {
+    display: flex; align-items: baseline; gap: 1rem; padding: 1rem 0 .75rem;
+    border-bottom: 1px solid var(--rule);
+  }
+  header h1 { font-size: 1.05rem; font-weight: 600; margin: 0; }
+  #status { color: var(--muted); font-size: .9rem; display: flex; align-items: center; gap: .4rem; }
+  #status::before { content: ""; width: .55rem; height: .55rem; border-radius: 50%; background: var(--muted); }
+  #status.up::before { background: var(--accent); }
+  #status.down::before { background: var(--danger); }
+  header .spacer { flex: 1; }
+  button, select {
+    font: inherit; font-size: .9rem; color: var(--ink); background: transparent;
+    border: 1px solid var(--rule); border-radius: 6px; padding: .3rem .7rem; cursor: pointer;
+  }
+  button:hover, select:hover { border-color: var(--muted); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  main { overflow-y: auto; }
+  main > .col { padding: 1.5rem 0 2rem; }
+  .empty { color: var(--muted); margin-top: 18vh; }
+  .empty p { margin: .25rem 0; }
+  .turn { margin: 0 0 1.75rem; }
+  .user {
+    border-left: 3px solid var(--accent); padding: .15rem 0 .15rem .9rem;
+    white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .reply { overflow-wrap: anywhere; }
+  .reply p { margin: .6rem 0; }
+  .reply h2, .reply h3, .reply h4 { font-size: 1.05rem; margin: 1.1rem 0 .4rem; }
+  .reply ul, .reply ol { padding-left: 1.4rem; margin: .5rem 0; }
+  .reply code { font: .88em var(--code); background: var(--surface); padding: .05rem .3rem; border-radius: 4px; }
+  .reply pre {
+    background: var(--surface); border: 1px solid var(--rule); border-radius: 6px;
+    padding: .75rem .9rem; overflow-x: auto; margin: .75rem 0;
+  }
+  .reply pre code { background: none; padding: 0; font-size: .86rem; line-height: 1.5; }
+  details.think { margin: .25rem 0 .5rem; color: var(--muted); font-size: .92rem; }
+  details.think summary { cursor: pointer; }
+  details.think div { white-space: pre-wrap; border-left: 1px solid var(--rule); padding-left: .8rem; margin-top: .4rem; }
+  .err { color: var(--danger); }
+  .speed { margin-top: .6rem; font-size: .85rem; color: var(--muted); }
+  footer { border-top: 1px solid var(--rule); background: var(--bg); }
+  footer > .col { padding: .75rem 0 1rem; display: grid; gap: .5rem; }
+  textarea {
+    width: 100%; resize: none; font: inherit; color: var(--ink); background: var(--surface);
+    border: 1px solid var(--rule); border-radius: 8px; padding: .6rem .8rem; min-height: 3.2rem; max-height: 40vh;
+  }
+  .row { display: flex; gap: .5rem; align-items: center; }
+  .row .hint { color: var(--muted); font-size: .82rem; flex: 1; }
+  #send { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  #send.stop { background: transparent; color: var(--danger); border-color: var(--danger); }
+  label { font-size: .85rem; color: var(--muted); display: flex; align-items: center; gap: .35rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>extensa chat</h1>
+  <span id="status">Connecting</span>
+  <span class="spacer"></span>
+  <button id="new" type="button">New chat</button>
+</header>
+<main id="scroll"><div class="col" id="log">
+  <div class="empty" id="empty">
+    <p>Ask anything. Answers stay on this PC.</p>
+    <p>Enter sends, Shift+Enter starts a new line.</p>
+  </div>
+</div></main>
+<footer><div class="col">
+  <textarea id="input" rows="2" placeholder="Message Qwen4" aria-label="Message"></textarea>
+  <div class="row">
+    <label>Thinking
+      <select id="effort" aria-label="Thinking">
+        <option value="off">Off</option>
+        <option value="low" selected>Short</option>
+        <option value="high">Long</option>
+      </select>
+    </label>
+    <span class="hint" id="hint"></span>
+    <button id="send" type="button">Send</button>
+  </div>
+</div></footer>
+<script>
+// Engine port: ?port=N (the launcher adds it when EXTENSA_PORT is not 8087).
+const PORT = new URLSearchParams(location.search).get("port");
+const API = "http://127.0.0.1:" + (/^[0-9]{1,5}$/.test(PORT || "") ? PORT : "8087");
+const log = document.getElementById("log"), scroller = document.getElementById("scroll");
+const input = document.getElementById("input"), sendBtn = document.getElementById("send");
+const statusEl = document.getElementById("status"), effortEl = document.getElementById("effort");
+let history = [], controller = null, modelId = "extensa-qwen4";
+
+function esc(s) { return s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function inline(s) {
+  return s.replace(/`([^`]+)`/g, (_, c) => "<code>" + c + "</code>")
+          .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+          .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+}
+function md(src) {                 // small markdown subset: fences, headings, lists, paragraphs
+  const out = [], lines = esc(src).split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const l = lines[i];
+    if (/^```/.test(l)) {
+      const body = []; i++;
+      while (i < lines.length && !/^```/.test(lines[i])) body.push(lines[i++]);
+      i++; out.push("<pre><code>" + body.join("\n") + "</code></pre>"); continue;
+    }
+    const h = l.match(/^(#{1,4})\s+(.*)/);
+    if (h) { const n = Math.min(4, h[1].length + 1); out.push(`<h${n}>${inline(h[2])}</h${n}>`); i++; continue; }
+    if (/^\s*([-*]|\d+\.)\s+/.test(l)) {
+      const ordered = /^\s*\d+\./.test(l), items = [];
+      while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*([-*]|\d+\.)\s+/, ""));
+      const t = ordered ? "ol" : "ul";
+      out.push(`<${t}>` + items.map(x => "<li>" + inline(x) + "</li>").join("") + `</${t}>`); continue;
+    }
+    if (!l.trim()) { i++; continue; }
+    const para = [];
+    while (i < lines.length && lines[i].trim() && !/^```|^#{1,4}\s|^\s*([-*]|\d+\.)\s+/.test(lines[i])) para.push(lines[i++]);
+    out.push("<p>" + inline(para.join("<br>")) + "</p>");
+  }
+  return out.join("");
+}
+
+async function checkServer() {
+  try {
+    const r = await fetch(API + "/v1/models");
+    const j = await r.json();
+    if (j.data && j.data[0]) modelId = j.data[0].id;
+    statusEl.textContent = "Ready"; statusEl.className = "up";
+  } catch {
+    statusEl.textContent = "Engine not running"; statusEl.className = "down";
+    setTimeout(checkServer, 3000);
+  }
+}
+
+function atBottom() { return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80; }
+function addTurn() {
+  document.getElementById("empty")?.remove();
+  const t = document.createElement("div"); t.className = "turn"; log.appendChild(t); return t;
+}
+
+function speedLine(el, tokens, secs, firstSecs) {
+  const tps = tokens / Math.max(secs, 1e-3);
+  el.textContent = `${tokens} tokens in ${secs.toFixed(1)} s at ${tps.toFixed(1)} tok/s. ` +
+    `First token after ${firstSecs.toFixed(1)} s.`;
+}
+
+async function send() {
+  const text = input.value.trim();
+  if (!text || controller) return;
+  input.value = ""; autosize();
+  const turn = addTurn();
+  turn.innerHTML = `<div class="user"></div><div class="reply"></div><div class="speed"></div>`;
+  turn.querySelector(".user").textContent = text;
+  const replyEl = turn.querySelector(".reply"), speedEl = turn.querySelector(".speed");
+  // "New chat" replaces `history` with a new array; this request keeps writing to the one it started with, so a
+  // reply that finishes or is stopped after "New chat" never lands in the new chat.
+  const chat = history;
+  chat.push({ role: "user", content: text });
+  scroller.scrollTop = scroller.scrollHeight;
+
+  controller = new AbortController();
+  sendBtn.textContent = "Stop"; sendBtn.classList.add("stop");
+  let content = "", thinking = "", usage = null, chunks = 0, t0 = performance.now(), tFirst = null;
+  const render = () => {
+    const follow = atBottom();
+    let html = "";
+    if (thinking) html += `<details class="think"${content ? "" : " open"}><summary>Thinking</summary><div>${esc(thinking)}</div></details>`;
+    html += md(content);
+    replyEl.innerHTML = html;
+    if (follow) scroller.scrollTop = scroller.scrollHeight;
+  };
+  try {
+    const r = await fetch(API + "/v1/chat/completions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal,
+      body: JSON.stringify({ model: modelId, messages: chat, stream: true,
+        stream_options: { include_usage: true }, reasoning_effort: effortEl.value, max_tokens: 8192 })
+    });
+    if (!r.ok) throw new Error(`The engine answered ${r.status}: ${(await r.text()).slice(0, 300)}`);
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (data === "[DONE]") continue;
+        let j; try { j = JSON.parse(data); } catch { continue; }
+        if (j.usage) usage = j.usage;
+        const d = j.choices && j.choices[0] && j.choices[0].delta;
+        if (!d) continue;
+        const piece = (d.reasoning_content || "") + (d.content || "");
+        if (piece && tFirst === null) tFirst = performance.now();
+        if (d.reasoning_content) { thinking += d.reasoning_content; chunks++; }
+        if (d.content) { content += d.content; chunks++; }
+        const m = content.match(/^\s*<think>([\s\S]*?)(<\/think>\s*|$)/);   // inline think tags, if the engine sends them that way
+        if (m) { thinking += m[1]; content = m[2] ? content.slice(m[0].length) : ""; }
+        render();
+      }
+    }
+    render();
+    chat.push({ role: "assistant", content });
+    const secs = (performance.now() - (tFirst ?? t0)) / 1000;
+    const tokens = usage && usage.completion_tokens ? usage.completion_tokens : chunks;
+    speedLine(speedEl, tokens, secs, ((tFirst ?? performance.now()) - t0) / 1000);
+  } catch (e) {
+    if (e.name === "AbortError") {
+      if (content) chat.push({ role: "assistant", content });
+      speedEl.textContent = "Stopped.";
+    } else {
+      replyEl.insertAdjacentHTML("beforeend", `<p class="err">${esc(String(e.message || e))}</p>`);
+      chat.pop();
+      checkServer();
+    }
+  } finally {
+    controller = null; sendBtn.textContent = "Send"; sendBtn.classList.remove("stop"); input.focus();
+  }
+}
+
+function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + "px"; }
+input.addEventListener("input", autosize);
+input.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+sendBtn.addEventListener("click", () => controller ? controller.abort() : send());
+document.getElementById("new").addEventListener("click", () => {
+  if (controller) controller.abort();
+  history = [];
+  log.innerHTML = `<div class="empty" id="empty"><p>New chat. Ask anything.</p></div>`;
+  input.focus();
+});
+checkServer(); input.focus();
+</script>
+</body>
+</html>
