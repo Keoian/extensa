@@ -619,7 +619,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             void* pm = nullptr;
             void* po = nullptr;
             std::string perr;
-            if (cuda_alloc_pinned_small(pm, each_bytes, perr) && cuda_alloc_pinned_small(po, each_bytes, perr)) {
+            if (alloc_pinned_small_dyn(pm, each_bytes, perr) && alloc_pinned_small_dyn(po, each_bytes, perr)) {
                 h_prefill_cpu_mixed_ = static_cast<uint16_t*>(pm);
                 h_prefill_cpu_out_ = static_cast<uint16_t*>(po);
                 h_prefill_cpu_cap_toks_ = batch;
@@ -700,7 +700,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             h_mega_pinned_ = nullptr;
             h_mega_pinned_bytes_ = 0;
         }
-        if (!cuda_alloc_pinned_small(h_mega_pinned_, hp_need, err)) {
+        if (!alloc_pinned_small_dyn(h_mega_pinned_, hp_need, err)) {
             flush_ignore();
             return false;
         }
@@ -4004,6 +4004,13 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
     const uint64_t px_per_tok = static_cast<uint64_t>(vcfg.patch_size) * vcfg.patch_size * ms * ms;  // 1024
     const uint64_t ctx_tok_budget = std::max<uint64_t>(64ull, (static_cast<uint64_t>(max_ctx_) / 2ull) / images.size());
     uint64_t max_px_cap = std::min<uint64_t>(vcfg.max_pixels, ctx_tok_budget * px_per_tok);
+    // Local 1070 change: cap every image at 1080p of area by default (1920x1080 = 2,073,600 px, aspect kept), as shifter-windows does.
+    // A 4K picture ran out of VRAM on an 8 GB GTX 1070 without it. EXTENSA_IMAGE_MAX_PIXELS overrides (0 = no extra cap).
+    {
+        uint64_t cap_px = 2073600ull;
+        if (const char* ev = std::getenv("EXTENSA_IMAGE_MAX_PIXELS"); ev && *ev) cap_px = std::strtoull(ev, nullptr, 10);
+        if (cap_px > 0) max_px_cap = std::min<uint64_t>(max_px_cap, std::max<uint64_t>(cap_px, vcfg.min_pixels));
+    }
     // Keep peak vision workspace comfortably inside borrowed VRAM (up to ~4 MP / 4096 vision tokens per request)
     const uint64_t avail_vram = (active_expert_slots_ > 128u)
         ? (static_cast<uint64_t>(active_expert_slots_ - 64u) * Qwen4A3BShape::kExpertSlotBytes)

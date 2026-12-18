@@ -124,6 +124,15 @@ public:
     bool is_range_resident(uint64_t offset, uint64_t bytes) const;
     void release();
 
+    // Local 1070 dynamic pin (WP68): unregister the highest registered slab so the pinned range stays a prefix
+    // [0, pinned_bytes_). The memory stays allocated and valid; the range becomes pageable (copy_h2d_async already
+    // handles that). Caller must have synchronized every stream that may DMA from the slab. Returns false when no
+    // registered slab is left (or the arena is not slab-registered). repin_released_slabs() re-registers released slabs
+    // lowest-offset first and stops at the first refusal; returns the number re-registered.
+    bool unpin_last_slab();
+    uint32_t repin_released_slabs();
+    uint32_t released_slab_count() const { return static_cast<uint32_t>(released_slabs_.size()); }
+
     uint8_t* host_base() const { return host_base_; }
     uint8_t* dev_base() const { return dev_base_; }
     uint64_t capacity() const { return capacity_; }
@@ -169,6 +178,8 @@ private:
     uint64_t slab_bytes_{0};
     uint64_t pre_fault_mem_avail_{0};
     std::vector<RegisteredSlab> registered_slabs_;
+    std::vector<RegisteredSlab> released_slabs_;  // LIFO: back() is the lowest-offset released slab
+    bool slab_mapped_{false};                     // single-registration path used cudaHostRegisterMapped
     bool pinned_{false};
     bool registered_{false};
     bool file_backed_{false};
@@ -193,6 +204,7 @@ bool cuda_copy_d2h(void* dst_host, const void* src_dev, uint64_t bytes, std::str
 bool cuda_copy_h2d_async(void* dst_dev, const void* src_host, uint64_t bytes, void* stream, std::string& err);
 bool cuda_copy_d2h_async(void* dst_host, const void* src_dev, uint64_t bytes, void* stream, std::string& err);
 bool cuda_copy_d2d_async(void* dst_dev, const void* src_dev, uint64_t bytes, void* stream, std::string& err);
+bool cuda_malloc_dev(void** out_dev, uint64_t bytes, std::string& err);  // WP70 check-mode scratch
 bool cuda_memset_zero(void* dst_dev, uint64_t bytes, std::string& err);
 bool cuda_memset_zero_async(void* dst_dev, uint64_t bytes, void* stream, std::string& err);
 bool cuda_sync(std::string& err);

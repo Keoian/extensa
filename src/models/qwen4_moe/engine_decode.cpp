@@ -8,6 +8,7 @@
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/tool_choice.hpp"
 
+#include <immintrin.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -290,6 +291,7 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
                               S::kDownDataOff, S::kDownScaleOff,
                               S::kMetaOff);
         stats_.miss_h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();
+        if (cpu_check_mode_ != 0u && !cpu_check_single(miss_slots, miss_weights, n_miss, err)) return false;
 
         // Upload only 8 KB result vector!
         if (!cuda_copy_h2d_async(d_cpu_moe_out_, h_cpu_moe_out_, S::kHiddenSize * sizeof(float), stream_, err)) return false;
@@ -1250,6 +1252,10 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                                                  S::kMetaOff,
                                                  join_prof ? &stats_.cpu_prof : nullptr);
                 }
+            }
+            if (cpu_check_mode_ != 0u && u_cpu > 0u && !igpu_dispatched &&
+                !cpu_check_batch(m_slots, m_off, m_cnt, u_cpu, m_ptok, m_pw, batch, use_gpu_q8_f16, err)) {
+                return false;
             }
             if (igpu_dispatched) {
                 vk_igpu_.wait_and_accum(h_b_cpu_out_, batch, S::kHiddenSize, /*overwrite=*/(u_cpu == 0u));
@@ -4034,5 +4040,274 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     return true;
 }
 
+
+}  // namespace extensa::models::qwen4_moe
+
+
+// ---------------------------------------------------------------------------------------------------------
+// WP70: EXTENSA_CPU_CHECK=1|2. For every CPU-computed expert in decode/verify, recompute it on the GPU path that
+// would have served it from VRAM (sm_61 q8 dp4a grouped kernel, or nvfp4_experts_topk in the single-token path),
+// compare element-wise (bitwise), and accumulate statistics. Mode 2 additionally substitutes the GPU values for the
+// CPU values (so a token stream can be compared with mode 1 to see whether the argmax ever changes).
+// ---------------------------------------------------------------------------------------------------------
+namespace extensa::models::qwen4_moe {
+
+namespace {
+inline float chk_h2f(uint16_t h) {
+    const uint32_t sign = (h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 31u, m = h & 1023u, bits;
+    if (e == 0) {
+        if (m == 0) bits = sign;
+        else { e = 127 - 15 + 1; while (!(m & 1024u)) { m <<= 1; --e; } m &= 1023u; bits = sign | (e << 23) | (m << 13); }
+    } else if (e == 31) bits = sign | 0x7F800000u | (m << 13);
+    else bits = sign | ((e + 112u) << 23) | (m << 13);
+    float f; std::memcpy(&f, &bits, 4); return f;
+}
+inline uint16_t chk_f2h(float v) {
+    return static_cast<uint16_t>(_mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(v), _MM_FROUND_TO_NEAREST_INT), 0));
+}
+inline bool chk_bits_ne(float a, float b) { uint32_t x, y; std::memcpy(&x, &a, 4); std::memcpy(&y, &b, 4); return x != y; }
+// WP70c: opt-in per-copy diagnostics for the check-mode H2D copies (EXTENSA_CPU_CHECK_DEBUG). Default behaviour is
+// unchanged: this only ever runs when EXTENSA_CPU_CHECK is already set, and prints only when the debug var is set.
+inline bool chk_dbg() {
+    static const bool on = []() {
+        const char* v = std::getenv("EXTENSA_CPU_CHECK_DEBUG");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+inline bool chk_h2d(const char* tag, void* dst, const void* src, uint64_t bytes, void* stream, std::string& err) {
+    if (chk_dbg())
+        std::fprintf(stderr, "[cpu_check] H2D %s dst=%p src=%p bytes=%llu stream=%p\n", tag, dst, src,
+                     (unsigned long long) bytes, stream);
+    if (!cuda_copy_h2d_async(dst, src, bytes, stream, err)) {
+        if (chk_dbg())
+            std::fprintf(stderr, "[cpu_check] H2D %s FAILED: %s\n", tag, err.c_str());
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
+bool Qwen4Engine::cpu_check_alloc(std::string& err) {
+    using S = Qwen4A3BShape;
+    if (d_chk_stage_ != nullptr) return true;
+    void* p = nullptr;
+    if (!cuda_malloc_dev(&p, S::kExpertSlotBytes + 256u, err)) return false;
+    d_chk_stage_ = static_cast<uint8_t*>(p);
+    if (!cuda_malloc_dev(&p, 6144u, err)) return false;
+    d_chk_meta_ = static_cast<uint8_t*>(p);
+    if (!cuda_malloc_dev(&p, 16u * S::kHiddenSize * sizeof(float), err)) return false;
+    d_chk_out_ = static_cast<float*>(p);
+    if (!cuda_malloc_dev(&p, 16u * S::kMoeInter * sizeof(float) * 8u, err)) return false;
+    d_chk_inter_ = static_cast<float*>(p);
+    void* bp = nullptr;
+    if (!cuda_alloc_pinned_small(bp, S::kExpertSlotBytes, err)) return false;
+    h_chk_bounce_ = static_cast<uint8_t*>(bp);
+    return true;
+}
+
+// WP70c: mirror the engine's promotion-path rule (engine_decode.cpp is_range_fully_pinned -> direct
+// copy_h2d_async, else memcpy into a pinned bounce): the check-mode stage copies hit slots in the
+// unpinned tail / across slab boundaries of the partial-pin arena, and raw cudaMemcpyAsync(H2D)
+// from registered+pageable memory is rejected with "invalid argument" on this driver.
+bool Qwen4Engine::chk_stage(const uint8_t* sl, std::string& err) {
+    using S = Qwen4A3BShape;
+    auto& pe = w_->pinned_experts;
+    const auto* hb = pe.host_base();
+    const uint64_t off = static_cast<uint64_t>(sl - hb);
+    const bool direct = pe.is_range_fully_pinned(off, S::kExpertSlotBytes);
+    if (chk_dbg())
+        std::fprintf(stderr, "[cpu_check] stage off=%llu direct=%d\n", (unsigned long long) off, (int) direct);
+    if (direct) return pe.copy_h2d_async(d_chk_stage_, off, S::kExpertSlotBytes, stream_, err);
+    std::memcpy(h_chk_bounce_, sl, S::kExpertSlotBytes);
+    return chk_h2d("stage-bounce", d_chk_stage_, h_chk_bounce_, S::kExpertSlotBytes, stream_, err);
+}
+
+void Qwen4Engine::cpu_check_report(const char* why) const {
+    if (chk_.vals == 0 && chk_.g_vals == 0) return;
+    const double l2 = (chk_.sum_l2den > 0.0) ? std::sqrt(chk_.sum_l2num / chk_.sum_l2den) : 0.0;
+    std::fprintf(stderr,
+                 "[cpu_check %s] experts=%llu cpu_vs_gpu: vals=%llu differing=%llu (%.4f%%) max_abs=%.3e max_rel_elem=%.3e "
+                 "max_rel_vec=%.3e rel_L2=%.3e f16_return_lossy=%llu | gpu_self: vals=%llu per_token_vs_batched_diff=%llu "
+                 "(max_abs %.3e) tc8_vs_tc16_diff=%llu (max_abs %.3e)\n",
+                 why, (unsigned long long) chk_.experts, (unsigned long long) chk_.vals, (unsigned long long) chk_.diff,
+                 chk_.vals ? 100.0 * static_cast<double>(chk_.diff) / static_cast<double>(chk_.vals) : 0.0, chk_.max_abs,
+                 chk_.max_rel, chk_.max_rel_vec, l2, (unsigned long long) chk_.diff_f16, (unsigned long long) chk_.g_vals,
+                 (unsigned long long) chk_.g_diff_tok, chk_.g_max_abs_tok, (unsigned long long) chk_.g_diff_var,
+                 chk_.g_max_abs_var);
+    std::fflush(stderr);
+}
+
+bool Qwen4Engine::cpu_check_batch(const uint8_t* const* m_slots, const uint32_t* m_off, const uint32_t* m_cnt, uint32_t n,
+                                  const uint32_t* m_ptok, const float* m_pw, uint32_t batch, bool q8_path,
+                                  std::string& err) {
+    using S = Qwen4A3BShape;
+    constexpr uint32_t H = S::kHiddenSize;
+    if (!blas_.is_sm61()) { err = "EXTENSA_CPU_CHECK batch path requires sm_61"; return false; }
+    if (!cpu_check_alloc(err)) return false;
+    static thread_local std::vector<float> cpu_f32(16u * H), gpu_a(16u * H), gpu_b(16u * H), gpu_c(16u * H), sum_gpu(16u * H);
+    static thread_local std::vector<uint16_t> cpu_f16(16u * H), sum_f16(16u * H);
+    static thread_local std::vector<uint8_t> hmeta(6144u);
+    const uint32_t ng = H >> 4;
+    const size_t q8_even_bytes = static_cast<size_t>(batch) * ng * 8u;
+    const size_t q8_odd_off = q8_even_bytes;
+    const size_t q8_bias_off = q8_even_bytes * 2u;
+    const size_t q8_scale_off = q8_bias_off + static_cast<size_t>(batch) * ng * sizeof(int32_t);
+    auto* d_inter_q8 = reinterpret_cast<uint8_t*>(d_b_moe_inter_);
+    auto* d_inter_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_b_moe_inter_) + 16384u);
+    if (cpu_check_mode_ == 2u) std::fill(sum_gpu.begin(), sum_gpu.begin() + static_cast<size_t>(batch) * H, 0.0f);
+
+    auto gpu_run = [&](const uint32_t* toks, const float* ws, uint32_t cnt, uint32_t batch_arg, float* out_host) -> bool {
+        std::fill(hmeta.begin(), hmeta.end(), uint8_t{0});
+        *reinterpret_cast<const uint8_t**>(hmeta.data()) = d_chk_stage_;
+        reinterpret_cast<uint32_t*>(hmeta.data() + 2048)[0] = 0u;
+        reinterpret_cast<uint32_t*>(hmeta.data() + 3072)[0] = cnt;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            reinterpret_cast<uint32_t*>(hmeta.data() + 4096)[i] = toks[i];
+            reinterpret_cast<float*>(hmeta.data() + 5120)[i] = ws[i];
+        }
+        if (!chk_h2d("batch-meta", d_chk_meta_, hmeta.data(), 6144u, stream_, err)) return false;
+        auto* d_x_q8 = reinterpret_cast<uint8_t*>(d_x_bf16_scratch_);
+        const size_t x_q8_bytes = ((static_cast<size_t>(batch_arg) * H) + 255ull) & ~255ull;
+        auto* d_x_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_x_bf16_scratch_) + x_q8_bytes);
+        if (!ops::nvfp4_experts_batch_grouped_q8(
+                reinterpret_cast<const uint8_t* const*>(d_chk_meta_), reinterpret_cast<const uint32_t*>(d_chk_meta_ + 2048),
+                reinterpret_cast<const uint32_t*>(d_chk_meta_ + 3072), 1u, reinterpret_cast<const uint32_t*>(d_chk_meta_ + 4096),
+                reinterpret_cast<const float*>(d_chk_meta_ + 5120), d_b_mixed_, d_x_q8, d_x_sc, d_inter_q8, d_inter_sc,
+                d_chk_out_, batch_arg, H, S::kMoeInter, S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff, S::kUpScaleOff,
+                S::kDownDataOff, S::kDownScaleOff, S::kMetaOff, stream_, err, /*zero_out=*/true, /*x_q8_ready=*/false)) {
+            return false;
+        }
+        if (!cuda_copy_d2h_async(out_host, d_chk_out_, static_cast<uint64_t>(batch_arg) * H * sizeof(float), stream_, err)) return false;
+        return cuda_stream_sync(stream_, err);
+    };
+
+    for (uint32_t u = 0; u < n; ++u) {
+        const uint32_t off = m_off[u], cnt = m_cnt[u];
+        const uint8_t* sl = m_slots[u];
+        uint32_t zero_off = 0u, cnt1 = cnt;
+        if (q8_path) {
+            cpu_pool_.run_grouped_misses_q8_f16(
+                &sl, &zero_off, &cnt1, 1u, m_ptok + off, m_pw + off, reinterpret_cast<const int8_t*>(h_b_q8_pkt_),
+                reinterpret_cast<const int8_t*>(h_b_q8_pkt_ + q8_odd_off),
+                reinterpret_cast<const int32_t*>(h_b_q8_pkt_ + q8_bias_off),
+                reinterpret_cast<const float*>(h_b_q8_pkt_ + q8_scale_off), cpu_f32.data(), cpu_f16.data(), batch, H,
+                S::kMoeInter, S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff, S::kUpScaleOff, S::kDownDataOff,
+                S::kDownScaleOff, S::kMetaOff, nullptr);
+        } else {
+            cpu_pool_.run_grouped_misses(&sl, &zero_off, &cnt1, 1u, m_ptok + off, m_pw + off, h_b_mixed_, cpu_f32.data(),
+                                         batch, H, S::kMoeInter, S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff,
+                                         S::kUpScaleOff, S::kDownDataOff, S::kDownScaleOff, S::kMetaOff, nullptr);
+        }
+        if (!chk_stage(sl, err)) return false;
+        // (c) other kernel template (TC_MAX 16 instead of 8): only reachable when real batch <= 8.
+        const bool have_c = (batch <= 8u);
+        if (have_c && !gpu_run(m_ptok + off, m_pw + off, cnt, 9u, gpu_c.data())) return false;
+        // (a) reference: all pairs of this expert together, batch as in the real round.
+        if (!gpu_run(m_ptok + off, m_pw + off, cnt, batch, gpu_a.data())) return false;
+        // (b) every pair alone (cnt = 1) -> batch-size / tile-count independence of the GPU kernel.
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint32_t t = m_ptok[off + i];
+            // re-stage the slot is unnecessary; d_chk_stage_ still holds it.
+            if (!gpu_run(m_ptok + off + i, m_pw + off + i, 1u, batch, gpu_b.data())) return false;
+            for (uint32_t r = 0; r < H; ++r) {
+                const float a = gpu_a[static_cast<size_t>(t) * H + r], b = gpu_b[static_cast<size_t>(t) * H + r];
+                ++chk_.g_vals;
+                if (chk_bits_ne(a, b)) {
+                    ++chk_.g_diff_tok;
+                    chk_.g_max_abs_tok = std::max(chk_.g_max_abs_tok, static_cast<double>(std::fabs(a - b)));
+                }
+                if (have_c) {
+                    const float c = gpu_c[static_cast<size_t>(t) * H + r];
+                    if (chk_bits_ne(a, c)) {
+                        ++chk_.g_diff_var;
+                        chk_.g_max_abs_var = std::max(chk_.g_max_abs_var, static_cast<double>(std::fabs(a - c)));
+                    }
+                }
+            }
+        }
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint32_t t = m_ptok[off + i];
+            const float* g = gpu_a.data() + static_cast<size_t>(t) * H;
+            const float* c = cpu_f32.data() + static_cast<size_t>(t) * H;
+            float amax = 0.0f;
+            for (uint32_t r = 0; r < H; ++r) amax = std::max(amax, std::fabs(g[r]));
+            double vmax_abs = 0.0;
+            for (uint32_t r = 0; r < H; ++r) {
+                ++chk_.vals;
+                const double d = std::fabs(static_cast<double>(c[r]) - static_cast<double>(g[r]));
+                if (chk_bits_ne(c[r], g[r])) ++chk_.diff;
+                chk_.max_abs = std::max(chk_.max_abs, d);
+                vmax_abs = std::max(vmax_abs, d);
+                if (std::fabs(g[r]) > 1e-3f * amax) chk_.max_rel = std::max(chk_.max_rel, d / std::fabs(g[r]));
+                chk_.sum_l2num += d * d;
+                chk_.sum_l2den += static_cast<double>(g[r]) * g[r];
+                if (q8_path && chk_bits_ne(chk_h2f(cpu_f16[static_cast<size_t>(t) * H + r]), c[r])) ++chk_.diff_f16;
+            }
+            if (amax > 0.0f) chk_.max_rel_vec = std::max(chk_.max_rel_vec, vmax_abs / amax);
+        }
+        ++chk_.experts;
+        if (cpu_check_mode_ == 2u) {
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const uint32_t t = m_ptok[off + i];
+                for (uint32_t r = 0; r < H; ++r) sum_gpu[static_cast<size_t>(t) * H + r] += gpu_a[static_cast<size_t>(t) * H + r];
+            }
+        }
+    }
+    if (cpu_check_mode_ == 2u) {
+        std::memcpy(h_b_cpu_out_, sum_gpu.data(), static_cast<size_t>(batch) * H * sizeof(float));
+        if (q8_path) {
+            for (size_t i = 0; i < static_cast<size_t>(batch) * H; ++i) h_b_cpu_out_f16_[i] = chk_f2h(sum_gpu[i]);
+        }
+    }
+    if ((++chk_.layer_calls % 4000u) == 0u) cpu_check_report("progress");
+    return true;
+}
+
+bool Qwen4Engine::cpu_check_single(const uint8_t* const* slots, const float* w, uint32_t n, std::string& err) {
+    using S = Qwen4A3BShape;
+    constexpr uint32_t H = S::kHiddenSize;
+    if (!cpu_check_alloc(err)) return false;
+    static thread_local std::vector<float> cpu_o(H), gpu_o(H), sum_gpu(H);
+    static thread_local std::vector<uint8_t> hmeta(512u);
+    if (cpu_check_mode_ == 2u) std::fill(sum_gpu.begin(), sum_gpu.end(), 0.0f);
+    for (uint32_t k = 0; k < n; ++k) {
+        cpu_pool_.run_experts(&slots[k], &w[k], 1u, h_mixed_, cpu_o.data(), H, S::kMoeInter, S::kGateDataOff, S::kGateScaleOff,
+                              S::kUpDataOff, S::kUpScaleOff, S::kDownDataOff, S::kDownScaleOff, S::kMetaOff);
+        if (!chk_stage(slots[k], err)) return false;
+        std::fill(hmeta.begin(), hmeta.end(), uint8_t{0});
+        *reinterpret_cast<const uint8_t**>(hmeta.data()) = d_chk_stage_;
+        *reinterpret_cast<float*>(hmeta.data() + 256) = w[k];
+        if (!chk_h2d("single-meta", d_chk_meta_, hmeta.data(), 512u, stream_, err)) return false;
+        if (!ops::nvfp4_experts_topk(reinterpret_cast<const uint8_t* const*>(d_chk_meta_),
+                                     reinterpret_cast<const float*>(d_chk_meta_ + 256), d_mixed_, d_chk_inter_, d_chk_out_,
+                                     1u, H, S::kMoeInter, S::kGateDataOff, S::kGateScaleOff, S::kUpDataOff, S::kUpScaleOff,
+                                     S::kDownDataOff, S::kDownScaleOff, S::kMetaOff, stream_, err)) {
+            return false;
+        }
+        if (!cuda_copy_d2h_async(gpu_o.data(), d_chk_out_, H * sizeof(float), stream_, err)) return false;
+        if (!cuda_stream_sync(stream_, err)) return false;
+        float amax = 0.0f;
+        for (uint32_t r = 0; r < H; ++r) amax = std::max(amax, std::fabs(gpu_o[r]));
+        double vmax_abs = 0.0;
+        for (uint32_t r = 0; r < H; ++r) {
+            ++chk_.vals;
+            const double d = std::fabs(static_cast<double>(cpu_o[r]) - static_cast<double>(gpu_o[r]));
+            if (chk_bits_ne(cpu_o[r], gpu_o[r])) ++chk_.diff;
+            chk_.max_abs = std::max(chk_.max_abs, d);
+            vmax_abs = std::max(vmax_abs, d);
+            if (std::fabs(gpu_o[r]) > 1e-3f * amax) chk_.max_rel = std::max(chk_.max_rel, d / std::fabs(gpu_o[r]));
+            chk_.sum_l2num += d * d;
+            chk_.sum_l2den += static_cast<double>(gpu_o[r]) * gpu_o[r];
+        }
+        if (amax > 0.0f) chk_.max_rel_vec = std::max(chk_.max_rel_vec, vmax_abs / amax);
+        ++chk_.experts;
+        if (cpu_check_mode_ == 2u) for (uint32_t r = 0; r < H; ++r) sum_gpu[r] += gpu_o[r];
+    }
+    if (cpu_check_mode_ == 2u) std::memcpy(h_cpu_moe_out_, sum_gpu.data(), H * sizeof(float));
+    if ((++chk_.layer_calls % 4000u) == 0u) cpu_check_report("progress/single");
+    return true;
+}
 
 }  // namespace extensa::models::qwen4_moe

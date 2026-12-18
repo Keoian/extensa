@@ -588,6 +588,11 @@ private:
     bool alloc_nvme_stage_chunk(std::string& err);
     void release_nvme_stage_chunks();
     void trim_host_kv_pool(uint32_t keep_pages = 0u);
+    // Local 1070 dynamic pin (WP68): run-time pinned allocations that give back expert slabs when refused (see engine_init.cpp).
+    bool alloc_pinned_mapped_dyn(void*& host, void*& dev, uint64_t bytes, std::string& err);
+    bool alloc_pinned_small_dyn(void*& host, uint64_t bytes, std::string& err);
+    bool unpin_one_expert_slab();
+    void repin_expert_slabs(const char* why);
     bool read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string& err);
     bool write_live_kv_page(uint32_t page_idx, const uint8_t* src, std::string& err);
 
@@ -837,6 +842,30 @@ private:
     uint32_t* d_p_unique_cnt_{nullptr};
     uint32_t* d_p_pair_tok_{nullptr};
     float* d_p_pair_w_{nullptr};
+    // WP70: EXTENSA_CPU_CHECK=1 (measure) / =2 (measure and substitute the GPU result) scratch + counters.
+    uint32_t cpu_check_mode_{0u};
+    uint8_t* d_chk_stage_{nullptr};   // one expert slot
+    uint8_t* d_chk_meta_{nullptr};    // 6 KB grouped metadata (same layout as d_p_meta)
+    float* d_chk_out_{nullptr};       // 16 x 2048 f32
+    float* d_chk_inter_{nullptr};     // single-token path inter scratch
+    uint8_t* h_chk_bounce_{nullptr};  // WP70c: pinned bounce for stage copies of unpinned arena slots
+    struct CpuCheckStats {
+        uint64_t experts{0}, vals{0}, diff{0}, diff_f16{0};
+        double max_abs{0}, max_rel{0}, sum_l2num{0}, sum_l2den{0}, max_rel_vec{0};
+        uint64_t g_vals{0}, g_diff_tok{0}, g_diff_var{0};
+        double g_max_abs_tok{0}, g_max_abs_var{0};
+        uint64_t layer_calls{0};
+    } chk_;
+    bool cpu_check_alloc(std::string& err);
+    void cpu_check_report(const char* why) const;
+    bool cpu_check_batch(const uint8_t* const* m_slots, const uint32_t* m_off, const uint32_t* m_cnt, uint32_t n,
+                         const uint32_t* m_ptok, const float* m_pw, uint32_t batch, bool q8_path,
+                         std::string& err);
+    bool cpu_check_single(const uint8_t* const* slots, const float* w, uint32_t n, std::string& err);
+    // WP70c: stage one expert slot into d_chk_stage_. Fully-pinned ranges go straight through the arena's
+    // boundary-safe copier; unpinned/partially-pinned ranges bounce via h_chk_bounce_ (raw cudaMemcpyAsync
+    // across a registered+pageable boundary is rejected with invalid argument on this driver).
+    bool chk_stage(const uint8_t* sl, std::string& err);
     // Stage 5B: Device-side MoE route planner mirror (40 KB, synced only at round boundaries!)
     int32_t* d_expert_to_slot_{nullptr};
     uint32_t* d_num_unique_hits_{nullptr};

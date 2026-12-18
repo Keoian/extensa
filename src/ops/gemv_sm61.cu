@@ -213,7 +213,10 @@ gemv_nvfp4_sm61_gate_up_swiglu_dp4a_kernel(const uint8_t* __restrict__ g_data,
 
 // sm_61 B2 grouped Gate+Up+SwiGLU: 16 inter rows/CTA (= one per-16 quantize group), 8 warps x 2 rows,
 // TC_MAX-token sub-batches, fused per-16 q8 quantization of the SwiGLU output for the down kernel.
-template <bool HasSoftcap, uint32_t TC_MAX>
+// WP77: ShiftLoad=true replaces the runtime div/mod in the cooperative smem-load loops with shift/mask
+// (valid only when every g-tile is full, i.e. hidden % 512 == 0; host-guarded in the dispatch below).
+// Both paths load the exact same values -> bit-identical outputs.
+template <bool HasSoftcap, uint32_t TC_MAX, bool ShiftLoad>
 __global__ void __launch_bounds__(256, 2)
 nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ unique_slots,
                                           const uint32_t* __restrict__ unique_off,
@@ -286,15 +289,17 @@ nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ uni
             const uint32_t g_tile = (num_groups - g0 < 32u) ? (num_groups - g0) : 32u;
             const uint32_t total_v4 = tc * g_tile;
             for (uint32_t idx = tid; idx < total_v4; idx += 256u) {
-                const uint32_t t = idx / g_tile;
-                const uint32_t q4 = idx - t * g_tile;
+                uint32_t t, q4;
+                if constexpr (ShiftLoad) { t = idx >> 5; q4 = idx & 31u; }        // g_tile == 32
+                else { t = idx / g_tile; q4 = idx - t * g_tile; }
                 reinterpret_cast<uint4*>(s_xq8[t])[q4] =
                     reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(s_tok[t]) * hidden_size + g0 * 16u)[q4];
             }
             const uint32_t total_sc = tc * (g_tile >> 1);
             for (uint32_t idx = tid; idx < total_sc; idx += 256u) {
-                const uint32_t t = idx / (g_tile >> 1);
-                const uint32_t gs = idx - t * (g_tile >> 1);
+                uint32_t t, gs;
+                if constexpr (ShiftLoad) { t = idx >> 4; gs = idx & 15u; }        // g_tile >> 1 == 16
+                else { t = idx / (g_tile >> 1); gs = idx - t * (g_tile >> 1); }
                 s_xsc[t][gs] = x_sc[static_cast<size_t>(s_tok[t]) * (hidden_size >> 5) + (g0 >> 1) + gs];
             }
             __syncthreads();
@@ -382,8 +387,11 @@ nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ uni
 }
 
 // sm_61 B2 grouped Down + weighted atomic accumulate: 16 hidden rows/CTA, inter q8 staged per tile.
-template <uint32_t TC_MAX>
-__global__ void __launch_bounds__(256, 2)
+// WP77: ShiftLoad = shift/mask smem loads (needs every g-tile full: inter % 512 == 0, host-guarded);
+// MinBlocks lets the prefill <32>-token instantiation use __launch_bounds__(256,1) (WP76: 32 tok +
+// lb1 = +29% on down at the 16K wave shape; decode keeps lb2). Bit-identical math order either way.
+template <bool ShiftLoad, uint32_t TC_MAX, uint32_t MinBlocks>
+__global__ void __launch_bounds__(256, MinBlocks)
 nvfp4_grouped_down_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ unique_slots,
                                        const uint32_t* __restrict__ unique_off,
                                        const uint32_t* __restrict__ unique_cnt,
@@ -444,15 +452,17 @@ nvfp4_grouped_down_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ unique
             const uint32_t g_tile = (num_groups - g0 < 32u) ? (num_groups - g0) : 32u;
             const uint32_t total_v4 = tc * g_tile;
             for (uint32_t idx = tid; idx < total_v4; idx += 256u) {
-                const uint32_t t = idx / g_tile;
-                const uint32_t q4 = idx - t * g_tile;
+                uint32_t t, q4;
+                if constexpr (ShiftLoad) { t = idx >> 5; q4 = idx & 31u; }        // g_tile == 32
+                else { t = idx / g_tile; q4 = idx - t * g_tile; }
                 reinterpret_cast<uint4*>(s_iq8[t])[q4] =
                     reinterpret_cast<const uint4*>(inter_q8 + static_cast<size_t>(off + t0 + t) * inter_size + g0 * 16u)[q4];
             }
             const uint32_t total_sc = tc * g_tile;
             for (uint32_t idx = tid; idx < total_sc; idx += 256u) {
-                const uint32_t t = idx / g_tile;
-                const uint32_t gs = idx - t * g_tile;
+                uint32_t t, gs;
+                if constexpr (ShiftLoad) { t = idx >> 5; gs = idx & 31u; }        // g_tile == 32
+                else { t = idx / g_tile; gs = idx - t * g_tile; }
                 s_isc[t][gs] = inter_sc[static_cast<size_t>(off + t0 + t) * num_groups + g0 + gs];
             }
             __syncthreads();
@@ -2651,50 +2661,61 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
     }
     const dim3 grid_gu(inter_size / 16u, num_unique);
     // Decode (batch <= 8): TC_MAX=8 halves acc registers (higher occupancy); prefill keeps 16.
-    if (has_softcap) {
-        if (batch <= 8u) {
-            nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel<true, 8u><<<grid_gu, 256u, 0, cs>>>(
-                unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
-                x_q8_scratch, x_sc_scratch, inter_q8, inter_sc, hidden_size, inter_size,
-                gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev,
-                gate_softcap, up_softcap);
+    // WP77: ShiftLoad=true when hidden % 512 == 0 (every gate_up g-tile is a full 32 groups):
+    // shift/mask instead of runtime div/mod in the smem-load loops; bit-identical, +12% (WP76 bench).
+    const bool gu_shift = (hidden_size % 512u) == 0u;
+#define WP77_LAUNCH_GU(SOFT, TC, SL)                                                                 \
+    nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel<SOFT, TC, SL><<<grid_gu, 256u, 0, cs>>>(               \
+        unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,                               \
+        x_q8_scratch, x_sc_scratch, inter_q8, inter_sc, hidden_size, inter_size,                     \
+        gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev,           \
+        gate_softcap, up_softcap)
+    if (gu_shift) {
+        if (has_softcap) {
+            if (batch <= 8u) { WP77_LAUNCH_GU(true, 8u, true); }
+            else { WP77_LAUNCH_GU(true, 16u, true); }
         } else {
-            nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel<true, 16u><<<grid_gu, 256u, 0, cs>>>(
-                unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
-                x_q8_scratch, x_sc_scratch, inter_q8, inter_sc, hidden_size, inter_size,
-                gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev,
-                gate_softcap, up_softcap);
+            if (batch <= 8u) { WP77_LAUNCH_GU(false, 8u, true); }
+            else { WP77_LAUNCH_GU(false, 16u, true); }
         }
     } else {
-        if (batch <= 8u) {
-            nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel<false, 8u><<<grid_gu, 256u, 0, cs>>>(
-                unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
-                x_q8_scratch, x_sc_scratch, inter_q8, inter_sc, hidden_size, inter_size,
-                gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev);
+        if (has_softcap) {
+            if (batch <= 8u) { WP77_LAUNCH_GU(true, 8u, false); }
+            else { WP77_LAUNCH_GU(true, 16u, false); }
         } else {
-            nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel<false, 16u><<<grid_gu, 256u, 0, cs>>>(
-                unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
-                x_q8_scratch, x_sc_scratch, inter_q8, inter_sc, hidden_size, inter_size,
-                gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev);
+            if (batch <= 8u) { WP77_LAUNCH_GU(false, 8u, false); }
+            else { WP77_LAUNCH_GU(false, 16u, false); }
         }
     }
+#undef WP77_LAUNCH_GU
     e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("nvfp4_grouped_gate_up_q8_dp4a_sm61 launch: ") + cudaGetErrorString(e);
         return false;
     }
     const dim3 grid_d(hidden_size / 16u, num_unique);
+    // WP77: batch > 8 is the prefill regime (see the gate_up comment): 32-token sub-batches with
+    // __launch_bounds__(256,1) (+29% on down at the 16K wave shape, WP76 bench) when inter % 512 == 0
+    // enables the shift/mask loads; decode (batch <= 8) and odd shapes keep the original kernels.
+    const bool dn_shift = (inter_size % 512u) == 0u;
+#define WP77_LAUNCH_DN(SL, TC, MB)                                                                   \
+    nvfp4_grouped_down_q8_dp4a_sm61_kernel<SL, TC, MB><<<grid_d, 256u, 0, cs>>>(                    \
+        unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,                 \
+        inter_q8, inter_sc, out_dev, hidden_size, inter_size,                                       \
+        down_data_off, down_scale_off, meta_off, num_unique_dev)
     if (batch <= 8u) {
-        nvfp4_grouped_down_q8_dp4a_sm61_kernel<8u><<<grid_d, 256u, 0, cs>>>(
-            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
-            inter_q8, inter_sc, out_dev, hidden_size, inter_size,
-            down_data_off, down_scale_off, meta_off, num_unique_dev);
+        // WP80: decode down TC_MAX 8->2. Real 16K decode shape is num_unique~11, cnt 1-4 (avg ~2.5,
+        // logged via EXTENSA_LOG_MOE_SHAPE); TC=8 over-allocates acc regs/smem for 1-4 tokens. The
+        // standalone bench (moe_gemm_bench80) shows TC=2 beats TC=8 at EVERY shape (down -4..-17%,
+        // bit-identical out=0) and is the robust winner; per-token math order unchanged.
+        if (dn_shift) { WP77_LAUNCH_DN(true, 2u, 2); }
+        else { WP77_LAUNCH_DN(false, 2u, 2); }
+    } else if (dn_shift) {
+        WP77_LAUNCH_DN(true, 32u, 1);
     } else {
-        nvfp4_grouped_down_q8_dp4a_sm61_kernel<16u><<<grid_d, 256u, 0, cs>>>(
-            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
-            inter_q8, inter_sc, out_dev, hidden_size, inter_size,
-            down_data_off, down_scale_off, meta_off, num_unique_dev);
+        WP77_LAUNCH_DN(false, 16u, 2);
     }
+#undef WP77_LAUNCH_DN
     e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("nvfp4_grouped_down_q8_dp4a_sm61 launch: ") + cudaGetErrorString(e);
