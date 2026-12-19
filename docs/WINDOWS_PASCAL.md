@@ -130,7 +130,7 @@ build\extensa.exe serve <models>\qwen4-35b-a3b-nvfp4 --dflash <models>\qwen4-35b
 - You do not need `--ctx` or `--kv-mode`.
 - Context: without `--ctx`, serve uses `--ctx auto`. Once the expert cache is sized, it picks the largest
   context whose int8 KV cache fits in VRAM: spare expert slots plus up to 60% of the expert slots, capped at
-  1,048,576 tokens. It prints the numbers at startup. On the 8 GB 1070 this is about 263K tokens; an 11 GB card
+  1,048,576 tokens. It prints the numbers at startup. On the 8 GB 1070 this is about 264K tokens; an 11 GB card
   gets more. If `EXTENSA_VRAM_KV_PAGES=N` is set, the auto context and the int8/int4 choice below use N pages as
   the VRAM budget, as the engine does at run time.
 - GPUs with about 24 GB or more: the default `--ctx auto` sizes the expert cache as for 1,048,576 tokens, so it

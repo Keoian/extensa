@@ -8,7 +8,8 @@
 **Run Qwen4-35B-A3B, a 35-billion-parameter model, locally on an ordinary Windows PC with an older 8-11 GB GeForce
 card and 32 GB of RAM.** Double-click one file, wait about a minute, and chat in your browser: no WSL, no Linux, no
 flags to tune. On a GTX 1070 it reads prompts at 360-430 tokens/s, writes at about 45 tokens/s, handles images and
-holds up to 263K tokens of context.
+holds up to 264K tokens of context. Follow-up questions about an image, and repeated prompts, answer in
+under a second because their work is cached.
 
 This is a fork of [extensa](https://github.com/dialectmaterial/extensa), a C++/CUDA engine built to fit this model
 on 8 GB GPUs. Upstream targets Linux and RTX 50-series laptops. This fork makes it build, run and perform on
@@ -23,7 +24,9 @@ adds a zero-configuration launcher. Every change was measured on a GTX 1070.
 - **Automatic settings for your card.** The engine picks the largest context that fits in VRAM and keeps the KV cache
   at lossless int8. Nothing to configure.
 - **A preflight check** that tells you exactly what is missing (driver, RAM, model files, ...) instead of crashing.
-- **Long context:** about 263K tokens on an 8 GB card and an estimated 420K on an 11 GB card.
+- **Long context:** about 264K tokens on an 8 GB card and an estimated 420K on an 11 GB card.
+- **Caching:** images already in the conversation are not encoded again, and a prompt that repeats an earlier one
+  (a retry or regenerate) skips the work already done.
 - **Images:** screenshots and photos, scaled to 1920x1080 at most; small text stays readable.
 
 ## Will it run on my PC?
@@ -124,33 +127,38 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 
 | Prompt | Read (tok/s) | Time to first token | Write (tok/s) | Experts on GPU / on CPU | Basis |
 |---|---|---|---|---|---|
-| 1920x1080 image + short question (~2K tokens) | - | **~20 s** (12 s image encoding) | 45.3 | 2,994 (29%) / 71% | measured |
+| 1920x1080 image + short question (~2K tokens) | - | **~16 s** (11.8 s image encoding) | 45.3 | 2,994 (29%) / 71% | measured |
+| Follow-up question about the same image | - | **0.3-0.6 s** (cached) | 45 | 2,994 (29%) / 71% | measured |
+| Second image added later in the chat | - | ~15 s (only the new image is encoded) | 45 | 2,994 (29%) / 71% | measured |
+| Same 16K prompt sent again (retry) | - | **~0.5 s** (cached) | 40 | 2,896 (28%) / 72% | measured |
 | 1.5K | 362 | ~4 s | 44.6 | 2,994 (29%) / 71% | measured |
 | 5.5K | 423 | ~13 s | 41.6 | 2,966 (29%) / 71% | measured |
 | 16K | 429 | ~38 s | 40.4 | 2,896 (28%) / 72% | measured |
 | 64K | ~400 | ~2.7 min | ~37 | 2,560 (25%) / 75% | estimate: an older build measured 323-334 / 36, plus measured gains since |
 | 128K | 356 | ~6 min | 33.1 | 2,126 (21%) / 79% | measured |
 | 250K | 269 | ~15.5 min | 31-37 | 1,293 (13%) / 87% | two single runs (36.6 and 31.5), before a 5% read-speed gain |
-| **263K (max, picked automatically)** | ~275 | ~16 min | ~30-35 | 1,209 (12%) / 88% | estimate |
+| **264K (max, picked automatically)** | ~275 | ~16 min | ~30-35 | 1,209 (12%) / 88% | estimate |
 
 ### GTX 1080 8 GB: inferred from specs, not measured (assumes a 6-core AVX2 CPU and 32 GB RAM)
 
 | Prompt | Read (tok/s) | Time to first token | Write (tok/s) | Experts on GPU / on CPU |
 |---|---|---|---|---|
-| 1920x1080 image + short question (~2K tokens) | - | **~15-16 s** (9-10 s image encoding) | 50-54 | ~2,994 (29%) / 71% |
+| 1920x1080 image + short question (~2K tokens) | - | **~12-13 s** (9 s image encoding) | 50-54 | ~2,994 (29%) / 71% |
+| Follow-up about the same image | - | <0.5 s (cached) | 50-54 | ~2,994 (29%) / 71% |
 | 1.5K | 450-490 | ~3.3 s | 49-54 | ~2,994 (29%) / 71% |
 | 5.5K | 530-570 | ~10 s | 46-50 | ~2,966 (29%) / 71% |
 | 16K | 535-580 | ~29 s | 44-48 | ~2,896 (28%) / 72% |
 | 64K | 500-540 | ~2.1 min | 41-44 | ~2,560 (25%) / 75% |
 | 128K | 445-480 | ~4.6 min | 36-40 | ~2,126 (21%) / 79% |
 | 250K | 350-380 | ~11.5 min | 34-42 | ~1,293 (13%) / 87% |
-| **~263K (max, est.)** | 345-370 | ~12.3 min | 33-41 | ~1,209 (12%) / 88% |
+| **~264K (max, est.)** | 345-370 | ~12.3 min | 33-41 | ~1,209 (12%) / 88% |
 
 ### GTX 1080 Ti 11 GB: inferred from specs, not measured (assumes a 6-core AVX2 CPU and 32 GB RAM)
 
 | Prompt | Read (tok/s) | Time to first token | Write (tok/s) | Experts on GPU / on CPU |
 |---|---|---|---|---|
-| 1920x1080 image + short question (~2K tokens) | - | **~12-14 s** (7-8 s image encoding) | 58-68 | ~4,814 (47%) / 53% |
+| 1920x1080 image + short question (~2K tokens) | - | **~10-11 s** (7-8 s image encoding) | 58-68 | ~4,814 (47%) / 53% |
+| Follow-up about the same image | - | <0.5 s (cached) | 58-68 | ~4,814 (47%) / 53% |
 | 1.5K | 540-620 | ~3 s | 58-67 | ~4,814 (47%) / 53% |
 | 5.5K | 630-720 | ~8 s | 54-62 | ~4,786 (47%) / 53% |
 | 16K | 640-730 | ~24 s | 53-61 | ~4,716 (46%) / 54% |
@@ -167,7 +175,7 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 | FP32 compute (int8 dp4a is 4x) | 6.5 TFLOPS | 8.9 TFLOPS (1.37x) | 11.3 TFLOPS (1.75x) |
 | Memory bandwidth | 256 GB/s | 320 GB/s (1.25x) | 484 GB/s (1.89x) |
 | VRAM / expert slots | 8 GB / 3,008 (measured) | 8 GB / ~3,008 | 11 GB / ~4,830 |
-| Max context (int8 KV in VRAM) | 263K (measured) | ~263K | ~420K |
+| Max context (int8 KV in VRAM) | 264K (measured) | ~264K | ~420K |
 | Read and image-encoding factor | 1x | 1.25-1.35x | 1.5-1.7x |
 | Write factor | 1x | 1.1-1.2x | 1.3-1.5x |
 
@@ -176,7 +184,7 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 - About 17% of each write step is CPU and driver overhead that does not get faster with the GPU; the rest is
   memory-bandwidth-bound GPU work.
 - The engine prints the real slot count and context at startup. Expect less if the card also drives large or
-  multiple monitors. Factory clocks vary by card model (about +/-10%). Rows above 263K are the least certain.
+  multiple monitors. Factory clocks vary by card model (about +/-10%). Rows above 264K are the least certain.
 
 **CPU.** The CPU runs the experts that are not in VRAM and part of prompt processing, so it affects write speed
 more than read speed. Any AVX2 CPU works; 6 cores and dual-channel RAM are a good baseline. Reference examples:
@@ -200,9 +208,11 @@ context than its table assumes.
 
 **Images are reduced to 1080p.** Any image larger than 1920x1080 (2,073,600 pixels) is scaled down to that size,
 keeping its aspect ratio; a 4K screenshot becomes 1920x1080. On the 8 GB 1070 a 4K image ran out of VRAM, and the
-cap keeps image time near 20 s. Small text survives: a 1080p screenshot of a system monitor was read correctly.
+cap keeps image time near 16 s. Small text survives: a 1080p screenshot of a system monitor was read correctly.
 Set `EXTENSA_IMAGE_MAX_PIXELS=<pixels>` before starting to change the cap (`0` = only the model's own limit). An
 image deep into a long conversation is not measured; image encoding borrows expert slots for its workspace.
+Each image's encoding is cached in RAM, so asking about it again costs almost nothing, and the same image in a
+new chat takes about 5 s instead of 16 s.
 
 **Run to run:** write speed varies about +/-15% between identical runs (how many drafted tokens are accepted), and
 output is not bit-reproducible. Predictable text such as code usually writes faster (not measured here).
@@ -222,18 +232,21 @@ All changes are measured on the GTX 1070; the full list with file names is in
 - **Zero-config start:** `--ctx auto` and int8-first KV; int4 (lossy) only when you ask for more context than fits.
 - **Images capped at 1080p** so a 4K image no longer runs out of VRAM.
 - **Windows launcher, preflight, chat page and a packaging script** for PCs without the build tools.
-- **The full test suite passes on sm_61** (135 tests).
+- **Includes upstream's December 2026 changes** (merged and re-measured on the 1070): image and prompt caching,
+  speculative-decoding fixes for sampling, and a fix for an FP16 rounding bug in the Windows CPU expert path.
+  Upstream's new tensor-core kernels need newer GPUs and stay off on Pascal.
+- **The full test suite passes on sm_61** (165 tests).
 
 ## Known limitations
 
 - **Quality vs the reference weights:** on Pascal the always-used weights are stored at 6.25 bits (newer GPUs use
-  other formats). Against full-precision weights this measures KL 0.095 (top-1 agreement 92%), above upstream's
-  0.025 gate. That gate saturates on this model (0.1% random noise already scores 0.038); needle recall and answer
-  checks pass. Being investigated.
+  other formats). Measured the way upstream measures it (code and chat prompts, 129 scored tokens), KL against
+  full-precision weights is 0.024, the same as upstream's 0.018-0.023. Long prose scores higher (0.095 on our
+  3,795-token test; top-1 agreement 92%). Almost all of it comes from tiny weight differences flipping which experts
+  a token is routed to, which happens with any small perturbation. Needle recall and answer checks pass.
 - **Speed varies about +/-15% between identical runs**, and output is not bit-reproducible.
 - **Python 3 is required** for the launcher and chat page (the engine itself has no Python).
 - **The GTX 1080 and 1080 Ti numbers are estimates**; only the GTX 1070 has been measured.
-- **Not yet merged with upstream's latest changes** (December 2026); that merge is being tested.
 
 ## Upstream
 
