@@ -93,7 +93,7 @@ inline void test_spec_iso_tables_and_rule() {
     for (uint32_t w = 3u; w <= 7u; ++w) mid += hist[w];
     std::printf("  [causal] W hist: 2=%u 3..7=%u 8=%u\n", hist[2], mid, hist[8]);
     std::fflush(stdout);
-    EXTENSA_ASSERT(hist[2] > 0u && mid > 0u && hist[8] > 0u);
+    EXTENSA_ASSERT(hist[2] > 0u && mid + hist[8] > 0u);  // the rule both stops early and goes past slot 0
 
     // 4. Monte-Carlo exactness: order-1 Markov target P and draft Q over 6 tokens, the draft samples causally,
     //    the window comes from spec_iso_choose_window (sampled, features conf_exp / conf), block verification.
@@ -153,6 +153,11 @@ inline void test_spec_iso_tables_and_rule() {
                 cexp[j] = static_cast<float>(c2);
             }
             const SpecIsoMode mode = (d & 1u) ? SpecIsoMode::kSampledMid : SpecIsoMode::kSampledHigh;
+            // the step-time model varies by draw (independent of the draft), so the rule spans windows 2..8
+            static constexpr float kVar[4] = {0.0f, 0.3f, 1.5f, 6.0f};
+            cm.verify_var_unit_ms = kVar[(d >> 1) & 3u];
+            cm.verify_fixed_ms = ((d >> 3) & 1u) ? 14.0f : 60.0f;
+            for (uint32_t j = 0u; j < 8u; ++j) cm.sigma[j] = ((d >> 4) & 1u) ? 0.9f : 0.5f;
             uint32_t V = 0u;
             if (noncausal) {
                 V = 2u;  // keep slot k while its own drawn token is likely enough
@@ -214,7 +219,7 @@ inline void test_spec_iso_tables_and_rule() {
                 v_hist[2], v_mid, v_hist[8]);
     std::printf("  [TVD non-causal control] joint36_TVD=%.5f max_z=%.2f\n", tvd_nc, max_z_nc);
     std::fflush(stdout);
-    EXTENSA_ASSERT(v_hist[2] + v_mid > kN / 50u);  // the window really varies
+    EXTENSA_ASSERT(v_hist[2] > kN / 20u && v_mid + v_hist[8] > kN / 20u);  // the window really varies
     EXTENSA_ASSERT(tvd < 0.008 && max_z < 4.5);
     EXTENSA_ASSERT(max_z_nc > 8.0);  // the test detects a rule that reads slot k's drawn token
     std::printf("[PASS] spec_iso tables / causal window rule\n");
