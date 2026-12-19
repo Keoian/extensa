@@ -331,6 +331,35 @@ void SpecCostModel::reset_all() {
     verify_fixed_ms = 14.0f;
     verify_var_unit_ms = 2.2f;
     cost_obs = 0u;
+    lin_s1 = lin_sw = lin_sww = lin_st = lin_swt = 0.0f;
+}
+
+void SpecCostModel::lin_observe(uint32_t W, float step_ms) {
+    if (W < 2u || !(step_ms > 0.1f) || step_ms > 1000.0f) return;
+    const float k = 1.0f - kLinDecay;
+    const float w = static_cast<float>(W);
+    lin_s1 = k * lin_s1 + 1.0f;
+    lin_sw = k * lin_sw + w;
+    lin_sww = k * lin_sww + w * w;
+    lin_st = k * lin_st + step_ms;
+    lin_swt = k * lin_swt + w * step_ms;
+}
+
+float SpecCostModel::step_ms_linear(uint32_t W) const {
+    // prior: kLinPriorW pseudo-rounds on the prior line at W = 3 and at W = 8
+    const float pw = kLinPriorW;
+    const float p3 = kLinPriorA + 3.0f * kLinPriorB, p8 = kLinPriorA + 8.0f * kLinPriorB;
+    const float s1 = lin_s1 + 2.0f * pw;
+    const float sw = lin_sw + pw * 11.0f;
+    const float sww = lin_sww + pw * 73.0f;
+    const float st = lin_st + pw * (p3 + p8);
+    const float swt = lin_swt + pw * (3.0f * p3 + 8.0f * p8);
+    const float mw = sw / s1, mt = st / s1;
+    const float var = sww / s1 - mw * mw;
+    float b = (var > 1e-3f) ? (swt / s1 - mw * mt) / var : kLinPriorB;
+    b = std::max(b, 0.0f);
+    const float a = mt - b * mw;
+    return std::max(0.1f, a + b * static_cast<float>(W));
 }
 
 bool SpecCostModel::enabled() {
@@ -442,6 +471,7 @@ void SpecCostModel::observe_round(uint32_t W_verified,
             : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
         ++cost_obs;
     }
+    if (draft_plus_commit_ms > 0.05f && W_verified >= 2u) lin_observe(W_verified, draft_plus_commit_ms + verify_ms);
 
     if (update_acceptance && n_draft_verify > 0u) {
         const uint32_t lim = std::min<uint32_t>(n_draft_verify, kMaxSlots);

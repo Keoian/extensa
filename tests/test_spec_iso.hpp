@@ -66,9 +66,21 @@ inline void test_spec_iso_tables_and_rule() {
     SpecCostModel cm;
     std::mt19937 rng(12345u);
     std::uniform_real_distribution<float> U(0.0f, 1.0f);
+    // step time a + b * W as the rule sees it (SpecCostModel::step_ms_linear after many observed rounds)
+    auto set_linear_cost = [](SpecCostModel& c, float a, float b) {
+        c.lin_s1 = c.lin_sw = c.lin_sww = c.lin_st = c.lin_swt = 0.0f;
+        for (uint32_t i = 0u; i < 300u; ++i) {
+            const uint32_t W = 2u + (i % 7u);
+            c.lin_observe(W, a + b * static_cast<float>(W));
+        }
+    };
+    set_linear_cost(cm, 30.0f, 6.0f);
+    EXTENSA_ASSERT(std::fabs(cm.step_ms_linear(2u) - 42.0f) < 1.5f && std::fabs(cm.step_ms_linear(8u) - 78.0f) < 1.5f);
+    SpecCostModel cm_prior;
+    EXTENSA_ASSERT(std::fabs(cm_prior.step_ms_linear(4u) - (SpecCostModel::kLinPriorA + 4.0f * SpecCostModel::kLinPriorB)) < 0.01f);
     uint32_t hist[9]{};
     for (uint32_t trial = 0u; trial < 4000u; ++trial) {
-        cm.verify_var_unit_ms = 0.5f + 6.0f * U(rng);
+        if (trial % 50u == 0u) set_linear_cost(cm, 20.0f + 40.0f * U(rng), 12.0f * U(rng));
         for (uint32_t j = 0u; j < 8u; ++j) cm.sigma[j] = 0.2f + 0.7f * U(rng);
         float pre[7], post[7];
         for (uint32_t j = 0u; j < 7u; ++j) {
@@ -124,9 +136,9 @@ inline void test_spec_iso_tables_and_rule() {
         }
         return n - 1u;
     };
-    cm = SpecCostModel{};
-    cm.verify_var_unit_ms = 3.0f;
-    for (uint32_t j = 0u; j < 8u; ++j) cm.sigma[j] = 0.5f;
+    SpecCostModel cms[4];
+    static constexpr float kSlope[4] = {0.0f, 1.0f, 4.0f, 12.0f};
+    for (uint32_t i = 0u; i < 4u; ++i) set_linear_cost(cms[i], 30.0f, kSlope[i]);
     constexpr uint32_t kN = 200000u;
     // noncausal = true is a control: slot k's window decision reads slot k's own drawn-token probability (the
     // shape of the default sampled rule, whose draft_probs[k] is the drawn token's probability). It must show bias,
@@ -154,16 +166,14 @@ inline void test_spec_iso_tables_and_rule() {
             }
             const SpecIsoMode mode = (d & 1u) ? SpecIsoMode::kSampledMid : SpecIsoMode::kSampledHigh;
             // the step-time model varies by draw (independent of the draft), so the rule spans windows 2..8
-            static constexpr float kVar[4] = {0.0f, 0.3f, 1.5f, 6.0f};
-            cm.verify_var_unit_ms = kVar[(d >> 1) & 3u];
-            cm.verify_fixed_ms = ((d >> 3) & 1u) ? 14.0f : 60.0f;
-            for (uint32_t j = 0u; j < 8u; ++j) cm.sigma[j] = ((d >> 4) & 1u) ? 0.9f : 0.5f;
+            SpecCostModel& cmd = cms[(d >> 1) & 3u];
+            for (uint32_t j = 0u; j < 8u; ++j) cmd.sigma[j] = ((d >> 3) & 1u) ? 0.9f : 0.5f;
             uint32_t V = 0u;
             if (noncausal) {
                 V = 2u;  // keep slot k while its own drawn token is likely enough
                 while (V < 8u && conf[V - 1u] >= 0.45f) ++V;
             } else {
-                V = spec_iso_choose_window(cm, mode, cexp, conf, 8u, 2u);
+                V = spec_iso_choose_window(cmd, mode, cexp, conf, 8u, 2u);
             }
             EXTENSA_ASSERT(V >= 2u && V <= 8u);
             ++v_hist[V];

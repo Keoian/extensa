@@ -93,7 +93,7 @@ uint32_t spec_iso_choose_window(const SpecCostModel& cm,
             cum *= spec_iso_pre(mode, W - 2u, pre_feat[W - 2u]);
             exp_tok += cum;
             if (W >= w_min) {
-                const float rate = exp_tok / cm.predict_step_ms(W);
+                const float rate = exp_tok / cm.step_ms_linear(W);
                 if (rate > best_rate) {
                     best_rate = rate;
                     best_W = W;
@@ -116,14 +116,14 @@ uint32_t spec_iso_choose_window(const SpecCostModel& cm,
     for (uint32_t k = 0u; k < n; ++k) {
         const float b = spec_iso_pre(mode, k, pre_feat[k]);
         if (k + 2u > w_min) {
-            const float cur_rate = exp_cur / cm.predict_step_ms(W);
+            const float cur_rate = exp_cur / cm.step_ms_linear(W);
             float s = cum * b;
             float e = exp_cur + s;
-            float best_ext = e / cm.predict_step_ms(k + 2u);
+            float best_ext = e / cm.step_ms_linear(k + 2u);
             for (uint32_t j = k + 1u; j < n; ++j) {
                 s *= prior[std::min<uint32_t>(j, SpecCostModel::kMaxSlots)];
                 e += s;
-                best_ext = std::max(best_ext, e / cm.predict_step_ms(j + 2u));
+                best_ext = std::max(best_ext, e / cm.step_ms_linear(j + 2u));
             }
             if (best_ext <= cur_rate) break;
         }

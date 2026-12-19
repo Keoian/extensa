@@ -58,8 +58,8 @@ uint32_t spec_iso_mode_mask();  // cached getenv
 // Which table set a round uses, or false when the rule is off for it.
 bool spec_iso_mode_for(bool stochastic_draft, float temperature, uint32_t mask, SpecIsoMode& out);
 
-// Verify window W (anchor + W-1 drafts) from the isotonic estimates and the cost model's step-time prediction.
-//   greedy: maximise E[tokens(W)] / predict_step_ms(W) over W using every slot's pre feature.
+// Verify window W (anchor + W-1 drafts) from the isotonic estimates and the cost model's online linear step time.
+//   greedy: maximise E[tokens(W)] / step_ms_linear(W) over W using every slot's pre feature.
 //   sampled: causal stopping rule; slot k is added only if some window through k beats stopping before k, with
 //            slots < k at their post estimates, slot k at its pre estimate and later slots at the live sigma[].
 // pre_feat / post_feat hold max_V - 1 slots. out_q (optional) receives the per-slot pre estimates.
