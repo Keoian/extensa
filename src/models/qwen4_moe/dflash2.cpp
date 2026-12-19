@@ -365,7 +365,7 @@ float SpecCostModel::step_ms_linear(uint32_t W) const {
 bool SpecCostModel::linear_cost_enabled() {
     static const bool on = [] {
         const char* env = std::getenv("EXTENSA_SPEC_COST_LINEAR");
-        return (env == nullptr || env[0] == '\0') ? true : (std::atoi(env) != 0);
+        return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;  // opt-in: A/B on the 1070 was neutral
     }();
     return on;
 }
