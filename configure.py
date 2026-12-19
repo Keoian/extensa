@@ -57,6 +57,7 @@ MODEL_SOURCES = {
             "src/models/qwen4_moe/vision.cpp",
             "src/models/qwen4_moe/vision_npu.cpp",
             "src/models/qwen4_moe/spec_tree.cpp",
+            "src/models/qwen4_moe/spec_iso.cpp",
             "src/models/qwen4_moe/dflash2.cpp",
             "src/models/qwen4_moe/decode_graph.cpp",
             "src/models/qwen4_moe/engine_init.cpp",

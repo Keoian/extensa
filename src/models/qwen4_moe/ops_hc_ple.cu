@@ -1824,6 +1824,8 @@ __global__ void test_philox_u01_kernel(uint64_t seed,
     out_u01[idx] = ops::philox_u01(seed, pos[idx], purpose[idx]);
 }
 
+__device__ int g_capture_slot_ratio = 0;  // EXTENSA_SPEC_TRACE: fill VerifyAcceptResult::slot_ratio
+
 __device__ __forceinline__ double lookup_q_sum_dev(const DraftPosDist* __restrict__ draft_dists,
                                                    const int32_t* __restrict__ draft_ids,
                                                    bool has_stoch_draft,
@@ -2446,6 +2448,17 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
                     out_res->rej_top_probs[i] = s_p_probs[rej_row][i] * inv_r;
                 }
             }
+        }
+        const bool cap_ratio = (g_capture_slot_ratio != 0) && !is_tree_mode && has_stoch_draft && draft_dists != nullptr;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            float r = -1.0f;
+            if (cap_ratio && i < n_draft && i + 1u < V) {
+                const int32_t d = draft_ids[i];
+                const double pd = lookup_p(i, d);
+                const double qd = lookup_q_sum_dev(draft_dists, draft_ids, true, i, d);
+                r = (qd > 0.0) ? static_cast<float>(fmin(1.0, pd / qd)) : 0.0f;
+            }
+            out_res->slot_ratio[i] = r;
         }
     }
 }
@@ -3527,6 +3540,16 @@ bool quantize_f32_to_q8_16_interleaved(const float* x_dev,
     quantize_f32_to_q8_16_interleaved_kernel<<<grid, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         x_dev, q_even_dev, q_odd_dev, bias12_dev, scales_dev, hidden);
     return check_launch("quantize_f32_to_q8_16_interleaved", err);
+}
+
+bool set_verify_slot_ratio_capture(bool on, std::string& err) {
+    const int v = on ? 1 : 0;
+    const cudaError_t e = cudaMemcpyToSymbol(g_capture_slot_ratio, &v, sizeof(int));
+    if (e != cudaSuccess) {
+        err = std::string("set_verify_slot_ratio_capture: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
 }
 
 }  // namespace extensa::models::qwen4_moe::kernels

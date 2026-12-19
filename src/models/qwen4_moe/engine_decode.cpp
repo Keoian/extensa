@@ -3,6 +3,7 @@
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/spec_iso.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
 #include "extensa/server/json_grammar.hpp"
@@ -2826,6 +2827,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     int32_t sam_alt_ids[kMaxVerifyWindow]{};
     uint32_t sam_alt_len = 0u;
     uint32_t V = max_V;
+    uint32_t trace_v_rule = 0u;  // EXTENSA_SPEC_TRACE: window the active rule chose
+    float trace_calq[kSpecTraceSlots]{};
     bool ngram_hit = false;
     bool sam_skip_used = false;
     bool suffix_cache_used = false;
@@ -3194,7 +3197,28 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // preventing silent window collapse on creative prose (DEAD_ENDS.md #7) and ensuring 0% TVD bias.
         const char* env_cm = std::getenv("EXTENSA_SPEC_COST_MODEL");
         const bool explicit_cost_model_on = (env_cm != nullptr && env_cm[0] != '\0' && std::atoi(env_cm) != 0);
-        if (causal_trim_enabled() && !spec_conf_override_) {
+        if (SpecTrace::get().on()) {
+            const auto& cm_t = drafter_->cost_model(has_stochastic_draft);
+            for (uint32_t j = 0u; j < kSpecTraceSlots && j + 1u < max_V; ++j) {
+                trace_calq[j] = cm_t.calibrated_slot_prob(j, draft_probs[j]);
+            }
+        }
+        // EXTENSA_SPEC_ISO (opt-in): isotonic acceptance tables fitted on traced rounds + the cost model's step
+        // time. Sampled rounds use a causal stopping rule (never reads slot k's drawn token to decide slot k).
+        SpecIsoMode iso_mode = SpecIsoMode::kGreedy;
+        const bool use_spec_iso = !spec_conf_override_ && !causal_trim_enabled() && SpecCostModel::enabled() &&
+                                  spec_iso_mode_for(has_stochastic_draft, params.temperature, spec_iso_mode_mask(),
+                                                    iso_mode);
+        if (use_spec_iso) {
+            static const uint32_t iso_min_v = [] {
+                const char* e = std::getenv("EXTENSA_SPEC_ISO_MINV");
+                return (e != nullptr && e[0] != '\0') ? static_cast<uint32_t>(std::clamp(std::atoi(e), 2, 8)) : 2u;
+            }();
+            const bool greedy_iso = (iso_mode == SpecIsoMode::kGreedy);
+            V = spec_iso_choose_window(drafter_->cost_model(has_stochastic_draft), iso_mode,
+                                       greedy_iso ? draft_probs : draft_conf_exp,
+                                       greedy_iso ? draft_probs : draft_conf, max_V, iso_min_v);
+        } else if (causal_trim_enabled() && !spec_conf_override_) {
             V = compute_causal_trim_window(draft_conf, draft_conf_exp, max_V, params.temperature <= 0.0f);
         } else if (causal_alpha_fix_enabled() && has_stochastic_draft && !spec_conf_override_ &&
                    !explicit_cost_model_on && max_V <= 8u) {
@@ -3220,6 +3244,9 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             }
             V = compute_moe_tail_mask_window(causal_surv_p, V, moe_tail_mask_tau(), /*min_tail_p=*/4u);
         }
+        trace_v_rule = V;
+        // EXTENSA_SPEC_TRACE_FULLV=1 (trace collection only): verify the whole block so every slot gets a label.
+        if (SpecTrace::get().full_v() && !constrained_active) V = max_V;
         // When JSON grammar is active on free-value spans, pre-prune invalid DFlash2 drafts AND fuse
         // any deterministic schema-forced suffix (e.g. `,"next_key":`) onto the tail of the SAME window!
         if (grammar_active) {
@@ -4353,6 +4380,33 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 static_cast<float>(round_verify_ms),
                 static_cast<float>(round_cpu_ms),
                 update_acc);
+        }
+        if (SpecTrace::get().on()) {
+            SpecTraceRound tr{};
+            tr.temperature = params.temperature;
+            tr.top_p = params.top_p;
+            tr.pos = base_pos;
+            tr.stochastic = has_stochastic_draft ? 1u : 0u;
+            tr.ngram = ngram_hit ? 1u : 0u;
+            tr.tree = active_tree.has_branch() ? 1u : 0u;
+            tr.v_rule = trace_v_rule;
+            tr.v_a = V_A;
+            tr.v_b = V_B;
+            tr.n_draft = n_draft_verify;
+            tr.matched = matched_drafts;
+            tr.win_branch = win_branch;
+            tr.eos = stopped_on_draft_eos ? 1u : 0u;
+            tr.verify_ms = static_cast<float>(round_verify_ms);
+            tr.cpu_ms = static_cast<float>(round_cpu_ms);
+            tr.draft_ms = static_cast<float>(round_draft_ms);
+            for (uint32_t j = 0u; j < kSpecTraceSlots; ++j) {
+                tr.dp[j] = draft_probs[j];
+                tr.conf[j] = draft_conf[j];
+                tr.cexp[j] = draft_conf_exp[j];
+                tr.calq[j] = trace_calq[j];
+                tr.ratio[j] = (use_gpu_accept_ran && j < 8u) ? h_verify_res_->slot_ratio[j] : -1.0f;
+            }
+            SpecTrace::get().write(tr);
         }
         const bool is_stoch_req = (params.temperature > 0.0f);
         if (sam_skip_used) {

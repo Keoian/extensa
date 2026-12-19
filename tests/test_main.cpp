@@ -3,6 +3,7 @@
 #include "test_w1_cpu.hpp"
 #include "test_w2_sc6.hpp"
 #include "test_w2_spec.hpp"
+#include "test_spec_iso.hpp"
 #include "test_w2_lmhead.hpp"
 #include "test_w2_prefill.hpp"
 #endif
@@ -31,6 +32,7 @@ int main(int argc, char** argv) {
     test_p1_ple_cache_layout();
     test_qwen4_vram_kv_auto_fit();
     test_track_bc_stoch_tree_tvd_cpu();
+    extensa::tests::test_spec_iso_tables_and_rule();
 #endif
     test_stop_sequence_filter_and_host_mem();
     test_top3_radix_prefix_cache();

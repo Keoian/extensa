@@ -1321,6 +1321,10 @@ struct alignas(16) VerifyAcceptResult {
     uint32_t rej_count{0};
     int32_t rej_top_ids[8]{};
     float rej_top_probs[8]{};
+
+    // EXTENSA_SPEC_TRACE only (set_verify_slot_ratio_capture): per linear slot j, min(1, p(d_j) / q(d_j)) of the
+    // drafted token under the target / draft distributions; -1 when not captured (tree rounds, greedy, capture off).
+    float slot_ratio[8]{};
 };
 static_assert(sizeof(VerifyAcceptResult) <= 256u, "VerifyAcceptResult must fit in 256-byte pinned slot");
 

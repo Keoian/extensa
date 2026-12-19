@@ -660,6 +660,9 @@ bool verify_accept_stochastic_batch_ex(const int32_t* tk_ids_dev,
                                        float spec_relaxed_tau = 0.0f,
                                        float spec_relaxed_entropy = 1.2f,
                                        bool greedy_relaxed = false);
+
+// EXTENSA_SPEC_TRACE: when on, the verify kernel also writes VerifyAcceptResult::slot_ratio (off by default).
+bool set_verify_slot_ratio_capture(bool on, std::string& err);
 }  // namespace kernels
 
 }  // namespace extensa::models::qwen4_moe
