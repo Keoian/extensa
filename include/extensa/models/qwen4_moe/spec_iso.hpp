@@ -1,6 +1,6 @@
 #pragma once
 
-// Isotonic acceptance tables for the DFlash2 verify window (EXTENSA_SPEC_ISO, default off) and the verify-round
+// Isotonic acceptance tables for the DFlash2 verify window (EXTENSA_SPEC_ISO, default on for greedy rounds only) and the verify-round
 // trace they are fitted from (EXTENSA_SPEC_TRACE=<path>).
 //
 // The tables map a per-slot confidence feature to the probability that the target accepts that draft slot, given
@@ -52,7 +52,7 @@ inline uint32_t spec_iso_bucket(uint32_t slot) { return slot < kSpecIsoPosBucket
 float spec_iso_pre(SpecIsoMode mode, uint32_t slot, float feat);
 float spec_iso_post(SpecIsoMode mode, uint32_t slot, float feat);
 
-// EXTENSA_SPEC_ISO: unset / 0 = off; 1 / all = every mode; otherwise a comma list of greedy, mid, high.
+// EXTENSA_SPEC_ISO: unset = greedy only (default); 0 = off; 1 / all = every mode; else a comma list of greedy, mid, high.
 uint32_t spec_iso_mode_mask_from_env(const char* raw);
 uint32_t spec_iso_mode_mask();  // cached getenv
 // Which table set a round uses, or false when the rule is off for it.

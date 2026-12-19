@@ -35,7 +35,8 @@ float spec_iso_post(SpecIsoMode mode, uint32_t slot, float feat) {
 }
 
 uint32_t spec_iso_mode_mask_from_env(const char* raw) {
-    if (raw == nullptr || raw[0] == '\0') return 0u;
+    // Default: greedy only (GTX 1070 A/B/B/A: greedy +3.5%; sampled within noise, so the sampled rule stays opt-in).
+    if (raw == nullptr || raw[0] == '\0') return 1u << static_cast<uint32_t>(SpecIsoMode::kGreedy);
     const std::string s(raw);
     if (s == "0" || s == "off" || s == "false") return 0u;
     if (s == "1" || s == "all" || s == "on" || s == "true") return 7u;

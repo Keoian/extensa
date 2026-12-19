@@ -49,7 +49,8 @@ inline void test_spec_iso_tables_and_rule() {
     EXTENSA_ASSERT(spec_iso_bucket(0u) == 0u && spec_iso_bucket(2u) == 2u && spec_iso_bucket(6u) == 3u);
 
     // 2. Mode gate.
-    EXTENSA_ASSERT(spec_iso_mode_mask_from_env(nullptr) == 0u);
+    EXTENSA_ASSERT(spec_iso_mode_mask_from_env(nullptr) == 1u);  // default: greedy only
+    EXTENSA_ASSERT(spec_iso_mode_mask_from_env("") == 1u);
     EXTENSA_ASSERT(spec_iso_mode_mask_from_env("0") == 0u);
     EXTENSA_ASSERT(spec_iso_mode_mask_from_env("1") == 7u);
     EXTENSA_ASSERT(spec_iso_mode_mask_from_env("greedy,high") == 5u);
