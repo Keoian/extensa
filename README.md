@@ -134,10 +134,10 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 | 1.5K | 362 | ~4 s | 44.6 | 2,994 (29%) / 71% | measured |
 | 5.5K | 423 | ~13 s | 41.6 | 2,966 (29%) / 71% | measured |
 | 16K | 429 | ~38 s | 40.4 | 2,896 (28%) / 72% | measured |
-| 64K | ~400 | ~2.7 min | ~37 | 2,560 (25%) / 75% | estimate: an older build measured 323-334 / 36, plus measured gains since |
-| 128K | 356 | ~6 min | 33.1 | 2,126 (21%) / 79% | measured |
-| 250K | 269 | ~15.5 min | 31-37 | 1,293 (13%) / 87% | two single runs (36.6 and 31.5), before a 5% read-speed gain |
-| **264K (max, picked automatically)** | ~275 | ~16 min | ~30-35 | 1,209 (12%) / 88% | estimate |
+| 64K | 402 | ~2.6 min | 44 (47 at T 0.7) | 2,570 (25%) / 75% | measured, 8 runs |
+| 128K | 358 | ~6 min | 43 (40 at T 0.7) | 2,129 (21%) / 79% | measured, 8 runs |
+| 250K | 279 | ~15 min | 35 (35 at T 0.7) | 1,296 (13%) / 87% | measured, 4 runs |
+| **264K (max, picked automatically)** | 272 | ~16 min | 35 (34 at T 0.7) | 1,205 (12%) / 88% | measured, 4 runs |
 
 ### GTX 1080 8 GB: inferred from specs, not measured (assumes a 6-core AVX2 CPU and 32 GB RAM)
 
@@ -174,7 +174,7 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 |---|---|---|---|
 | FP32 compute (int8 dp4a is 4x) | 6.5 TFLOPS | 8.9 TFLOPS (1.37x) | 11.3 TFLOPS (1.75x) |
 | Memory bandwidth | 256 GB/s | 320 GB/s (1.25x) | 484 GB/s (1.89x) |
-| VRAM / expert slots | 8 GB / 3,008 (measured) | 8 GB / ~3,008 | 11 GB / ~4,830 |
+| VRAM / expert slots | 8 GB / 3,011 (measured) | 8 GB / ~3,008 | 11 GB / ~4,830 |
 | Max context (int8 KV in VRAM) | 264K (measured) | ~264K | ~420K |
 | Read and image-encoding factor | 1x | 1.25-1.35x | 1.5-1.7x |
 | Write factor | 1x | 1.1-1.2x | 1.3-1.5x |
@@ -234,7 +234,8 @@ All changes are measured on the GTX 1070; the full list with file names is in
 - **Windows launcher, preflight, chat page and a packaging script** for PCs without the build tools.
 - **Includes upstream's December 2026 changes** (merged and re-measured on the 1070): image and prompt caching,
   speculative-decoding fixes for sampling, and a fix for an FP16 rounding bug in the Windows CPU expert path.
-  Upstream's new tensor-core kernels need newer GPUs and stay off on Pascal.
+  Upstream's new tensor-core kernels need newer GPUs and stay off on Pascal. From 64K to 264K, prompt reading is
+  unchanged and writing stays within about 6% of the previous release, with all needle-recall checks passing.
 - **The full test suite passes on sm_61** (165 tests).
 
 ## Known limitations
