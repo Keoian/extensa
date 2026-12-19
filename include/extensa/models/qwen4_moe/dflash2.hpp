@@ -164,7 +164,7 @@ struct SpecCostModel {
     // Minimum window 2, no floor.
     uint32_t choose_verify_window_defx(const float* draft_probs, const float* conf_exp, uint32_t max_V) const;
     // EXTENSA_SPEC_DEFX: unset/empty = kSpecDefxDefault, 0 = off (the old sampled rule), nonzero = on.
-    static constexpr bool kSpecDefxDefault = false;
+    static constexpr bool kSpecDefxDefault = true;
     static bool defx_enabled_from_env(const char* raw);
     static bool defx_enabled();  // cached getenv
     void observe_round(uint32_t W_verified,
