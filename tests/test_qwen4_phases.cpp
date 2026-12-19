@@ -4259,6 +4259,7 @@ static void test_phase10_cost_model_and_reanchor() {
     // 1. Phase 10A: Closed-Form Online Speculative Draft-Width Cost Model
     {
         SpecCostModel cm;
+        cm.linear_cost = false;  // this block checks the concave predict_step_ms model (EXTENSA_SPEC_COST_LINEAR=0)
         const float hi[7] = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f};
         const float weak[7] = {0.50f, 0.25f, 0.15f, 0.10f, 0.08f, 0.05f, 0.05f};
 

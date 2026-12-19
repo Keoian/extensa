@@ -236,4 +236,55 @@ inline void test_spec_iso_tables_and_rule() {
     std::printf("[PASS] spec_iso tables / causal window rule\n");
 }
 
+// EXTENSA_SPEC_COST_LINEAR (CPU only): online linear step-time fit and the default verify-window rule priced with it.
+inline void test_spec_cost_linear() {
+    using namespace extensa::models::qwen4_moe;
+    // observe_round feeds the online linear step-time fit, and choose_verify_window maximises
+    // E[tokens(W)] / (a + b * W) with it (checked against a brute-force argmax).
+    {
+        SpecCostModel lin;
+        lin.linear_cost = true;
+        for (uint32_t i = 0u; i < 400u; ++i) {
+            const uint32_t W = 2u + (i % 7u);
+            // draft 4 ms + verify 20 ms + 6.5 ms per row (CPU part arbitrary: the linear fit uses the round total)
+            lin.observe_round(W, W - 1u, 0u, nullptr, 4.0f, 20.0f + 6.5f * static_cast<float>(W), 5.0f, false);
+        }
+        EXTENSA_ASSERT(std::fabs(lin.step_ms_linear(2u) - 37.0f) < 1.0f);
+        EXTENSA_ASSERT(std::fabs(lin.step_ms_linear(8u) - 76.0f) < 1.0f);
+        EXTENSA_ASSERT(std::fabs(lin.step_ms(5u) - lin.step_ms_linear(5u)) < 1e-6f);
+
+        const float probs[4][7] = {{0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f},
+                                   {0.72f, 0.65f, 0.58f, 0.52f, 0.48f, 0.45f, 0.42f},
+                                   {0.50f, 0.25f, 0.15f, 0.10f, 0.08f, 0.05f, 0.05f},
+                                   {0.90f, 0.85f, 0.30f, 0.90f, 0.90f, 0.90f, 0.90f}};
+        uint32_t w_lin[4]{}, w_old[4]{};
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            for (uint32_t min_v = 2u; min_v <= 4u; ++min_v) {
+                float cum = 1.0f, e = 1.0f, best = -1.0f;
+                uint32_t best_w = 0u;
+                for (uint32_t W = 2u; W <= 8u; ++W) {
+                    cum *= lin.calibrated_slot_prob(W - 2u, probs[c][W - 2u]);
+                    e += cum;
+                    if (W >= min_v && e / lin.step_ms_linear(W) > best) {
+                        best = e / lin.step_ms_linear(W);
+                        best_w = W;
+                    }
+                }
+                EXTENSA_ASSERT(lin.choose_verify_window(probs[c], 8u, min_v, false) == best_w);
+            }
+            w_lin[c] = lin.choose_verify_window(probs[c], 8u, 2u, false);
+            SpecCostModel old = lin;
+            old.linear_cost = false;
+            w_old[c] = old.choose_verify_window(probs[c], 8u, 2u, false);
+            EXTENSA_ASSERT(w_lin[c] <= w_old[c]);  // linear rows are dearer than the concave model's: never wider
+        }
+        EXTENSA_ASSERT(w_lin[0] >= 6u);  // a strong chain still earns a wide window
+        EXTENSA_ASSERT(w_lin[2] <= 3u);
+        EXTENSA_ASSERT(w_lin[1] < w_old[1]);
+        std::printf("[PASS] spec_cost_linear (t2=%.1f t8=%.1f W lin/old: %u/%u %u/%u %u/%u %u/%u)\n",
+                    lin.step_ms_linear(2u), lin.step_ms_linear(8u), w_lin[0], w_old[0], w_lin[1], w_old[1],
+                    w_lin[2], w_old[2], w_lin[3], w_old[3]);
+    }
+}
+
 }  // namespace extensa::tests

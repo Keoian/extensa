@@ -33,6 +33,7 @@ int main(int argc, char** argv) {
     test_qwen4_vram_kv_auto_fit();
     test_track_bc_stoch_tree_tvd_cpu();
     extensa::tests::test_spec_iso_tables_and_rule();
+    extensa::tests::test_spec_cost_linear();
 #endif
     test_stop_sequence_filter_and_host_mem();
     test_top3_radix_prefix_cache();

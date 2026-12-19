@@ -362,6 +362,14 @@ float SpecCostModel::step_ms_linear(uint32_t W) const {
     return std::max(0.1f, a + b * static_cast<float>(W));
 }
 
+bool SpecCostModel::linear_cost_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_SPEC_COST_LINEAR");
+        return (env == nullptr || env[0] == '\0') ? true : (std::atoi(env) != 0);
+    }();
+    return on;
+}
+
 bool SpecCostModel::enabled() {
     const char* env = std::getenv("EXTENSA_SPEC_COST_MODEL");
     if (env != nullptr && env[0] != '\0') {
@@ -432,8 +440,7 @@ uint32_t SpecCostModel::choose_verify_window(const float* draft_probs,
         cum_p *= q_j;
         exp_tok += cum_p;
         if (W >= eff_min) {
-            const float step_ms = predict_step_ms(W);
-            const float rate = exp_tok / step_ms;
+            const float rate = exp_tok / step_ms(W);
             if (rate > best_rate) {
                 best_rate = rate;
                 best_W = W;

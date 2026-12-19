@@ -121,9 +121,9 @@ struct SpecCostModel {
     uint32_t dflash2_acc_obs{0u};
 
     // Online linear step time t(W) = a + b * W (draft + verify ms of a round that verified W rows), least squares
-    // over an exponentially weighted window of rounds plus a weak prior. Used by EXTENSA_SPEC_ISO only: on the
-    // GTX 1070 a round costs ~29.5 ms + 5.8 ms per row, close to linear, while predict_step_ms() above is concave
-    // and understates the cost of wide windows.
+    // over an exponentially weighted window of rounds plus a weak prior. Prices windows for EXTENSA_SPEC_ISO and,
+    // unless EXTENSA_SPEC_COST_LINEAR=0, for choose_verify_window: on the GTX 1070 a round costs ~29.5 ms + 5.8 ms
+    // per row, close to linear, while predict_step_ms() is concave and understates the cost of wide windows.
     static constexpr float kLinPriorA = 29.5f;
     static constexpr float kLinPriorB = 5.75f;
     static constexpr float kLinPriorW = 4.0f;   // pseudo-rounds at W = 3 and at W = 8
@@ -131,6 +131,11 @@ struct SpecCostModel {
     float lin_s1{0.0f}, lin_sw{0.0f}, lin_sww{0.0f}, lin_st{0.0f}, lin_swt{0.0f};
     void lin_observe(uint32_t W, float step_ms);
     float step_ms_linear(uint32_t W) const;
+
+    // EXTENSA_SPEC_COST_LINEAR (default 1): choose_verify_window prices W with step_ms_linear; 0 = predict_step_ms.
+    static bool linear_cost_enabled();
+    bool linear_cost{linear_cost_enabled()};
+    float step_ms(uint32_t W) const { return linear_cost ? step_ms_linear(W) : predict_step_ms(W); }
 
     SpecCostModel();
     void reset_acceptance();
