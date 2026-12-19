@@ -141,10 +141,23 @@ inline void test_spec_iso_tables_and_rule() {
     static constexpr float kSlope[4] = {0.0f, 1.0f, 4.0f, 12.0f};
     for (uint32_t i = 0u; i < 4u; ++i) set_linear_cost(cms[i], 30.0f, kSlope[i]);
     constexpr uint32_t kN = 200000u;
-    // noncausal = true is a control: slot k's window decision reads slot k's own drawn-token probability (the
+    // rule kNonCausal is a control: slot k's window decision reads slot k's own drawn-token probability (the
     // shape of the default sampled rule, whose draft_probs[k] is the drawn token's probability). It must show bias,
-    // which proves the test can see one.
-    auto run_mc = [&](bool noncausal, double& tvd, double& max_z, uint32_t* v_hist) {
+    // which proves the test can see one. kDefx is EXTENSA_SPEC_DEFX (choose_verify_window_defx) with draft_probs =
+    // the drawn token's probability (as the live sampled path passes it) and a calibration state that varies by draw.
+    enum McRule { kIso, kNonCausal, kDefx };
+    SpecCostModel cmx[8];
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        set_linear_cost(cmx[i], 30.0f, kSlope[i & 3u]);
+        for (uint32_t j = 0u; j < SpecCostModel::kMaxSlots; ++j) {
+            // half the states uncalibrated (slot_obs 0: raw conf_exp), half with acceptance / EMA mismatch
+            cmx[i].slot_obs[j] = (i < 4u) ? 0u : 5u + 3u * j;
+            cmx[i].sigma[j] = (i & 1u) ? 0.85f : 0.45f;
+            cmx[i].draft_p_ema[j] = 0.6f;
+            cmx[i].ce_ema[j] = (i & 2u) ? 0.5f : 0.8f;
+        }
+    }
+    auto run_mc = [&](McRule rule, double& tvd, double& max_z, uint32_t* v_hist) {
         std::vector<uint32_t> counts(K * K, 0u);
         for (uint32_t d = 0u; d < kN; ++d) {
             int32_t draft_tok[7]{};
@@ -170,9 +183,11 @@ inline void test_spec_iso_tables_and_rule() {
             SpecCostModel& cmd = cms[(d >> 1) & 3u];
             for (uint32_t j = 0u; j < 8u; ++j) cmd.sigma[j] = ((d >> 3) & 1u) ? 0.9f : 0.5f;
             uint32_t V = 0u;
-            if (noncausal) {
+            if (rule == kNonCausal) {
                 V = 2u;  // keep slot k while its own drawn token is likely enough
                 while (V < 8u && conf[V - 1u] >= 0.45f) ++V;
+            } else if (rule == kDefx) {
+                V = cmx[(d >> 1) & 7u].choose_verify_window_defx(conf, cexp, 8u);
             } else {
                 V = spec_iso_choose_window(cmd, mode, cexp, conf, 8u, 2u);
             }
@@ -220,20 +235,133 @@ inline void test_spec_iso_tables_and_rule() {
             }
         }
     };
-    double tvd = 0.0, max_z = 0.0, tvd_nc = 0.0, max_z_nc = 0.0;
-    uint32_t v_hist[9]{}, v_hist_nc[9]{};
-    run_mc(false, tvd, max_z, v_hist);
-    run_mc(true, tvd_nc, max_z_nc, v_hist_nc);
-    uint32_t v_mid = 0u;
-    for (uint32_t w = 3u; w <= 7u; ++w) v_mid += v_hist[w];
+    double tvd = 0.0, max_z = 0.0, tvd_nc = 0.0, max_z_nc = 0.0, tvd_dx = 0.0, max_z_dx = 0.0;
+    uint32_t v_hist[9]{}, v_hist_nc[9]{}, v_hist_dx[9]{};
+    run_mc(kIso, tvd, max_z, v_hist);
+    run_mc(kNonCausal, tvd_nc, max_z_nc, v_hist_nc);
+    run_mc(kDefx, tvd_dx, max_z_dx, v_hist_dx);
+    uint32_t v_mid = 0u, v_mid_dx = 0u;
+    for (uint32_t w = 3u; w <= 7u; ++w) {
+        v_mid += v_hist[w];
+        v_mid_dx += v_hist_dx[w];
+    }
     std::printf("  [TVD SpecIso dyn V] N=%u joint36_TVD=%.5f max_z=%.2f (V2=%u V3..7=%u V8=%u)\n", kN, tvd, max_z,
                 v_hist[2], v_mid, v_hist[8]);
+    std::printf("  [TVD SpecDefx dyn V] N=%u joint36_TVD=%.5f max_z=%.2f (V2=%u V3..7=%u V8=%u)\n", kN, tvd_dx,
+                max_z_dx, v_hist_dx[2], v_mid_dx, v_hist_dx[8]);
     std::printf("  [TVD non-causal control] joint36_TVD=%.5f max_z=%.2f\n", tvd_nc, max_z_nc);
     std::fflush(stdout);
     EXTENSA_ASSERT(v_hist[2] > kN / 20u && v_mid + v_hist[8] > kN / 20u);  // the window really varies
+    EXTENSA_ASSERT(v_hist_dx[2] > kN / 20u && v_mid_dx > kN / 20u);  // DEFX window varies too
     EXTENSA_ASSERT(tvd < 0.008 && max_z < 4.5);
+    EXTENSA_ASSERT(tvd_dx < 0.008 && max_z_dx < 4.5);
     EXTENSA_ASSERT(max_z_nc > 8.0);  // the test detects a rule that reads slot k's drawn token
     std::printf("[PASS] spec_iso tables / causal window rule\n");
+}
+
+// EXTENSA_SPEC_DEFX (CPU only): env switch, ce_ema bookkeeping, the rule against a reference implementation, and the
+// causal property: whether slot k is verified never depends on slot k's drawn-token probability draft_probs[k] (nor on
+// anything of later slots).
+inline void test_spec_defx() {
+    using namespace extensa::models::qwen4_moe;
+    EXTENSA_ASSERT(SpecCostModel::defx_enabled_from_env(nullptr) == SpecCostModel::kSpecDefxDefault);
+    EXTENSA_ASSERT(SpecCostModel::defx_enabled_from_env("") == SpecCostModel::kSpecDefxDefault);
+    EXTENSA_ASSERT(!SpecCostModel::defx_enabled_from_env("0"));
+    EXTENSA_ASSERT(SpecCostModel::defx_enabled_from_env("1"));
+
+    // ce_ema: updated on the observed slots like draft_p_ema (clamped to [0.01, 0.99]), untouched without conf_exp,
+    // reset with sigma.
+    {
+        SpecCostModel c;
+        const float dp[7] = {0.9f, 0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.3f};
+        const float ce[7] = {1.0f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f};
+        c.observe_round(8u, 7u, 2u, dp, 3.0f, 40.0f, 5.0f, true, ce);  // slots 0, 1 accepted, slot 2 rejected
+        EXTENSA_ASSERT(std::fabs(c.ce_ema[0] - (0.5f * 0.65f + 0.5f * 0.99f)) < 1e-6f);
+        EXTENSA_ASSERT(std::fabs(c.ce_ema[1] - (0.5f * 0.65f + 0.5f * 0.2f)) < 1e-6f);
+        EXTENSA_ASSERT(std::fabs(c.ce_ema[2] - (0.5f * 0.65f + 0.5f * 0.3f)) < 1e-6f);
+        EXTENSA_ASSERT(c.ce_ema[3] == 0.65f && c.slot_obs[2] == 1u && c.slot_obs[3] == 0u);
+        c.observe_round(8u, 7u, 7u, dp, 3.0f, 40.0f, 5.0f, true, nullptr);
+        EXTENSA_ASSERT(c.ce_ema[3] == 0.65f && c.slot_obs[3] == 1u);
+        // calibrated_conf_exp is calibrated_slot_prob with ce_ema in place of draft_p_ema
+        SpecCostModel e = c;
+        for (uint32_t j = 0u; j < SpecCostModel::kMaxSlots; ++j) e.draft_p_ema[j] = c.ce_ema[j];
+        for (uint32_t j = 0u; j < 7u; ++j) {
+            for (float x : {0.0f, 0.3f, 0.77f, 1.0f}) {
+                EXTENSA_ASSERT(c.calibrated_conf_exp(j, x) == e.calibrated_slot_prob(j, x));
+            }
+        }
+        c.reset_acceptance();
+        EXTENSA_ASSERT(c.ce_ema[0] == 0.65f && c.ce_ema[2] == 0.65f && c.slot_obs[0] == 0u);
+    }
+
+    std::mt19937 rng(777u);
+    std::uniform_real_distribution<float> U(0.0f, 1.0f);
+    SpecCostModel cm;
+    uint32_t hist[9]{};
+    for (uint32_t trial = 0u; trial < 20000u; ++trial) {
+        if (trial % 100u == 0u) {
+            cm.lin_s1 = cm.lin_sw = cm.lin_sww = cm.lin_st = cm.lin_swt = 0.0f;
+            const float a = 20.0f + 30.0f * U(rng), b = 10.0f * U(rng);
+            for (uint32_t i = 0u; i < 300u; ++i) cm.lin_observe(2u + (i % 7u), a + b * static_cast<float>(2u + (i % 7u)));
+        }
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            cm.slot_obs[j] = (U(rng) < 0.2f) ? 0u : static_cast<uint32_t>(40.0f * U(rng));
+            cm.sigma[j] = 0.2f + 0.75f * U(rng);
+            cm.draft_p_ema[j] = 0.2f + 0.75f * U(rng);
+            cm.ce_ema[j] = 0.2f + 0.75f * U(rng);
+        }
+        float dp[7], ce[7];
+        for (uint32_t j = 0u; j < 7u; ++j) {
+            dp[j] = U(rng);
+            ce[j] = (U(rng) < 0.15f) ? 1.0f : U(rng);
+        }
+        const uint32_t max_V = (trial % 10u == 0u) ? 3u + trial % 6u : 8u;
+        const uint32_t W = cm.choose_verify_window_defx(dp, ce, max_V);
+        EXTENSA_ASSERT(W >= 2u && W <= max_V);
+        ++hist[W];
+        // reference: the replay's rule_default_exact (min window 2, myopic stop, linear cost)
+        {
+            float cum = 1.0f, e = 1.0f;
+            uint32_t Wr = 1u;
+            for (uint32_t k = 0u; k + 1u < max_V; ++k) {
+                const float b = cm.calibrated_conf_exp(k, ce[k]);
+                if (k + 2u > 2u && (e + cum * b) / cm.step_ms_linear(k + 2u) <= e / cm.step_ms_linear(Wr)) break;
+                Wr = k + 2u;
+                cum *= cm.calibrated_slot_prob(k, dp[k]);
+                e += cum;
+            }
+            EXTENSA_ASSERT(Wr == W);
+        }
+        // causal: re-drawing draft_probs[>= k] (slot k's drawn-token probability and later) and conf_exp[> k] never
+        // changes whether slot k is verified; with only draft_probs[k] perturbed it also never changes it.
+        for (uint32_t k = 0u; k + 1u < max_V; ++k) {
+            float dp2[7], ce2[7], dp3[7];
+            for (uint32_t j = 0u; j < 7u; ++j) {
+                dp2[j] = (j >= k) ? U(rng) : dp[j];
+                ce2[j] = (j > k) ? U(rng) : ce[j];
+                dp3[j] = (j == k) ? ((dp[j] < 0.5f) ? 0.99f : 0.01f) : dp[j];
+            }
+            const uint32_t W2 = cm.choose_verify_window_defx(dp2, ce2, max_V);
+            const uint32_t W3 = cm.choose_verify_window_defx(dp3, ce, max_V);
+            EXTENSA_ASSERT((W >= k + 2u) == (W2 >= k + 2u));
+            EXTENSA_ASSERT((W >= k + 2u) == (W3 >= k + 2u));
+        }
+    }
+    uint32_t mid = 0u;
+    for (uint32_t w = 3u; w <= 7u; ++w) mid += hist[w];
+    EXTENSA_ASSERT(hist[2] > 200u && mid > 200u);
+    // the drawn-token probabilities of earlier slots do matter (so the rule is not ignoring them)
+    {
+        SpecCostModel c;
+        for (uint32_t i = 0u; i < 300u; ++i) c.lin_observe(2u + (i % 7u), 30.0f + 6.0f * static_cast<float>(2u + (i % 7u)));
+        const float ce[7] = {0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+        const float hi[7] = {0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f};
+        const float lo[7] = {0.05f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f};
+        const uint32_t w_hi = c.choose_verify_window_defx(hi, ce, 8u);
+        const uint32_t w_lo = c.choose_verify_window_defx(lo, ce, 8u);
+        EXTENSA_ASSERT(w_hi >= 5u && w_lo == 2u);
+    }
+    std::printf("[PASS] spec_defx (W hist 2=%u 3..7=%u 8=%u)\n", hist[2], mid, hist[8]);
 }
 
 // EXTENSA_SPEC_COST_LINEAR (CPU only): online linear step-time fit and the default verify-window rule priced with it.

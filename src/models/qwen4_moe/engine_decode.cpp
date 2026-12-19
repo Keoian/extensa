@@ -3227,6 +3227,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         } else if (causal_alpha_fix_enabled() && has_stochastic_draft && !spec_conf_override_ &&
                    !explicit_cost_model_on && max_V <= 8u) {
             V = max_V;
+        } else if (has_stochastic_draft && SpecCostModel::enabled() && SpecCostModel::defx_enabled() &&
+                   !spec_conf_override_) {
+            // EXTENSA_SPEC_DEFX (sampled rounds): the default calibration made causal (slot k priced from its
+            // conf_exp, never its drawn token), linear step time, min window 2. Exact under block verification.
+            V = drafter_->cost_model(true).choose_verify_window_defx(draft_probs, draft_conf_exp, max_V);
         } else if (SpecCostModel::enabled() && !spec_conf_override_) {
             const uint32_t min_v = (has_stochastic_draft && draft_probs[0] >= 0.35f) ? 4u : 3u;
             V = drafter_->cost_model(has_stochastic_draft).choose_verify_window(
@@ -4356,7 +4361,9 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                                  (active_tree.has_branch() || win_branch == 0u || stoch_kcand32_enabled()));
         uint32_t obs_drafts = n_draft_verify;
         float path_probs[kMaxVerifyWindow]{};
+        float path_cexp[kMaxVerifyWindow]{};
         const float* obs_probs = draft_probs;
+        const float* obs_cexp = draft_conf_exp;
         if (active_tree.has_branch()) {
             const uint32_t max_d = active_tree.depth[win_leaf];
             const uint8_t cm = active_tree.child_mask[win_leaf] &
@@ -4365,13 +4372,18 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             for (uint32_t k = 0u; k < max_d && k < kMaxVerifyWindow; ++k) {
                 const uint32_t node = active_tree.anc(win_leaf, k + 1u);
                 path_probs[k] = (node > 0u && node - 1u < kMaxVerifyWindow) ? draft_probs[node - 1u] : 0.0f;
+                path_cexp[k] = (node > 0u && node - 1u < kMaxVerifyWindow) ? draft_conf_exp[node - 1u] : 0.0f;
             }
             if (cm != 0u && max_d < kMaxVerifyWindow) {
                 uint32_t rc = 0u;
                 while (rc < TreeSpecDesc::kMaxNodes && ((cm >> rc) & 1u) == 0u) ++rc;
-                if (rc > 0u && rc - 1u < kMaxVerifyWindow) path_probs[max_d] = draft_probs[rc - 1u];
+                if (rc > 0u && rc - 1u < kMaxVerifyWindow) {
+                    path_probs[max_d] = draft_probs[rc - 1u];
+                    path_cexp[max_d] = draft_conf_exp[rc - 1u];
+                }
             }
             obs_probs = path_probs;
+            obs_cexp = path_cexp;
         }
         // Isolate DFlash2 SpecCostModel from wide V=16 SAM-skip / suffix-cache lookup rounds so
         // lookup verify timings never pollute DFlash2 cost slopes (and T>0 lookups never pollute greedy!).
@@ -4383,7 +4395,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 ngram_hit ? 0.0f : draft_ov_ms,
                 static_cast<float>(round_verify_ms),
                 static_cast<float>(round_cpu_ms),
-                update_acc);
+                update_acc,
+                update_acc ? obs_cexp : nullptr);
         }
         if (SpecTrace::get().on()) {
             SpecTraceRound tr{};

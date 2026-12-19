@@ -111,6 +111,9 @@ struct SpecCostModel {
 
     float sigma[kMaxSlots]{};
     float draft_p_ema[kMaxSlots]{};
+    // EMA of the drafter's conf_exp (sum_x q_k(x)^2 of slot k's sampling distribution) on the same observed slots as
+    // draft_p_ema; calibrates conf_exp for EXTENSA_SPEC_DEFX. Reset per request with sigma.
+    float ce_ema[kMaxSlots]{};
     uint32_t slot_obs[kMaxSlots]{};
 
     float draft_overhead_ms{2.8f};
@@ -145,12 +148,25 @@ struct SpecCostModel {
 
     float predict_step_ms(uint32_t W) const;
     float calibrated_slot_prob(uint32_t j, float raw_p) const;
+    // calibrated_slot_prob with draft_p_ema replaced by ce_ema: acceptance estimate of slot j from its conf_exp.
+    float calibrated_conf_exp(uint32_t j, float conf_exp) const;
     float expected_accepted_drafts(uint32_t max_drafts = 7u) const;
     float expected_accepted_ema() const;
     uint32_t choose_verify_window(const float* draft_probs,
                                   uint32_t max_V,
                                   uint32_t min_V = 3u,
                                   bool stochastic = false) const;
+    // EXTENSA_SPEC_DEFX (sampled DFlash2 rounds): exact causal verify window. Myopic stopping rule priced with
+    // step_ms_linear: W = 1, cum = 1, e = 1; for slot k: b = calibrated_conf_exp(k, conf_exp[k]); stop (k >= 1) when
+    // (e + cum * b) / t(k + 2) <= e / t(W); else W = k + 2, cum *= calibrated_slot_prob(k, draft_probs[k]), e += cum.
+    // Whether slot k is verified depends on conf_exp[<= k] (a function of each slot's distribution only) and
+    // draft_probs[< k], never on slot k's drawn token, so block verification keeps the output distribution exact.
+    // Minimum window 2, no floor.
+    uint32_t choose_verify_window_defx(const float* draft_probs, const float* conf_exp, uint32_t max_V) const;
+    // EXTENSA_SPEC_DEFX: unset/empty = kSpecDefxDefault, 0 = off (the old sampled rule), nonzero = on.
+    static constexpr bool kSpecDefxDefault = false;
+    static bool defx_enabled_from_env(const char* raw);
+    static bool defx_enabled();  // cached getenv
     void observe_round(uint32_t W_verified,
                        uint32_t n_draft_verify,
                        uint32_t matched_drafts,
@@ -158,7 +174,8 @@ struct SpecCostModel {
                        float draft_plus_commit_ms,
                        float verify_ms,
                        float cpu_miss_ms,
-                       bool update_acceptance = true);
+                       bool update_acceptance = true,
+                       const float* conf_exp = nullptr);
 };
 
 // Phase 10B + Track C2: Rejected-row target argmax & stochastic distribution state for opt-in ReAnchor

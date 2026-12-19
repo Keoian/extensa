@@ -319,6 +319,7 @@ void SpecCostModel::reset_acceptance() {
     for (uint32_t j = 0u; j < kMaxSlots; ++j) {
         sigma[j] = 0.65f;
         draft_p_ema[j] = 0.65f;
+        ce_ema[j] = 0.65f;
         slot_obs[j] = 0u;
     }
     dflash2_acc_ema = 0.0f;
@@ -398,6 +399,45 @@ float SpecCostModel::calibrated_slot_prob(uint32_t j, float raw_p) const {
     return std::clamp(rp * cal, 0.02f, 0.99f);
 }
 
+float SpecCostModel::calibrated_conf_exp(uint32_t j, float conf_exp) const {
+    const float rp = std::clamp(conf_exp, 0.01f, 0.99f);
+    if (j >= kMaxSlots || slot_obs[j] == 0u) return rp;
+    const float n = static_cast<float>(slot_obs[j]);
+    const float w = n / (n + 6.0f);
+    const float ratio = std::clamp(sigma[j] / std::max(ce_ema[j], 0.15f), 0.45f, 1.75f);
+    const float cal = 1.0f + w * (ratio - 1.0f);
+    return std::clamp(rp * cal, 0.02f, 0.99f);
+}
+
+uint32_t SpecCostModel::choose_verify_window_defx(const float* draft_probs,
+                                                  const float* conf_exp,
+                                                  uint32_t max_V) const {
+    if (max_V <= 2u || draft_probs == nullptr || conf_exp == nullptr) return max_V;
+    const uint32_t n = max_V - 1u;  // draft slots available
+    float cum = 1.0f;               // estimated P(slots < k accepted), from the drawn tokens of slots < k
+    float exp_cur = 1.0f;           // E[tokens] when verifying slots < k
+    uint32_t W = 1u;
+    for (uint32_t k = 0u; k < n; ++k) {
+        // slot k is priced from its distribution only (conf_exp[k]); draft_probs[k] is read after the decision
+        const float b = calibrated_conf_exp(k, conf_exp[k]);
+        if (k >= 1u && (exp_cur + cum * b) / step_ms_linear(k + 2u) <= exp_cur / step_ms_linear(W)) break;
+        W = k + 2u;
+        cum *= calibrated_slot_prob(k, draft_probs[k]);
+        exp_cur += cum;
+    }
+    return W;
+}
+
+bool SpecCostModel::defx_enabled_from_env(const char* raw) {
+    if (raw == nullptr || raw[0] == '\0') return kSpecDefxDefault;
+    return std::atoi(raw) != 0;
+}
+
+bool SpecCostModel::defx_enabled() {
+    static const bool on = defx_enabled_from_env(std::getenv("EXTENSA_SPEC_DEFX"));
+    return on;
+}
+
 float SpecCostModel::expected_accepted_drafts(uint32_t max_drafts) const {
     const uint32_t lim = std::min<uint32_t>(max_drafts, kMaxSlots);
     float cum = 1.0f;
@@ -457,7 +497,8 @@ void SpecCostModel::observe_round(uint32_t W_verified,
                                   float draft_plus_commit_ms,
                                   float verify_ms,
                                   float cpu_miss_ms,
-                                  bool update_acceptance) {
+                                  bool update_acceptance,
+                                  const float* conf_exp) {
     if (verify_ms > 0.1f && verify_ms < 500.0f && W_verified >= 2u) {
         const float alpha_c = (cost_obs < 8u) ? (1.0f / static_cast<float>(cost_obs + 1u)) : 0.12f;
         if (draft_plus_commit_ms > 0.05f && draft_plus_commit_ms < 50.0f) {
@@ -490,6 +531,9 @@ void SpecCostModel::observe_round(uint32_t W_verified,
             if (draft_probs != nullptr) {
                 const float rp = std::clamp(draft_probs[j], 0.01f, 0.99f);
                 draft_p_ema[j] = (1.0f - alpha_a) * draft_p_ema[j] + alpha_a * rp;
+            }
+            if (conf_exp != nullptr) {
+                ce_ema[j] = (1.0f - alpha_a) * ce_ema[j] + alpha_a * std::clamp(conf_exp[j], 0.01f, 0.99f);
             }
             ++slot_obs[j];
         }
