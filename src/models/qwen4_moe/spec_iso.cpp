@@ -155,7 +155,7 @@ SpecTrace::SpecTrace() {
     std::fseek(file_, 0, SEEK_END);
     if (std::ftell(file_) == 0) {
         std::string h = "temp,top_p,pos,stoch,ngram,tree,v_rule,v_a,v_b,n_draft,matched,win_branch,eos,"
-                        "verify_ms,cpu_ms,draft_ms";
+                        "verify_ms,cpu_ms,draft_ms,cm_draft_ms,cm_fixed_ms,cm_var_ms";
         for (const char* nm : {"dp", "conf", "cexp", "calq", "ratio"}) {
             for (uint32_t j = 0u; j < kSpecTraceSlots; ++j) h += "," + std::string(nm) + std::to_string(j);
         }
@@ -172,9 +172,10 @@ SpecTrace::~SpecTrace() {
 void SpecTrace::write(const SpecTraceRound& r) {
     if (file_ == nullptr) return;
     char buf[2048];
-    int n = std::snprintf(buf, sizeof(buf), "%.3f,%.3f,%d,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%.3f,%.3f,%.3f",
+    int n = std::snprintf(buf, sizeof(buf), "%.3f,%.3f,%d,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f",
                           r.temperature, r.top_p, r.pos, r.stochastic, r.ngram, r.tree, r.v_rule, r.v_a, r.v_b,
-                          r.n_draft, r.matched, r.win_branch, r.eos, r.verify_ms, r.cpu_ms, r.draft_ms);
+                          r.n_draft, r.matched, r.win_branch, r.eos, r.verify_ms, r.cpu_ms, r.draft_ms, r.cm_draft_ms,
+                          r.cm_fixed_ms, r.cm_var_ms);
     for (const float* arr : {r.dp, r.conf, r.cexp, r.calq, r.ratio}) {
         for (uint32_t j = 0u; j < kSpecTraceSlots && n > 0 && n < static_cast<int>(sizeof(buf)) - 16; ++j) {
             n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), ",%.4f", arr[j]);

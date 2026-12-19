@@ -91,6 +91,9 @@ struct SpecTraceRound {
     float verify_ms{0.0f};
     float cpu_ms{0.0f};
     float draft_ms{0.0f};
+    float cm_draft_ms{0.0f};  // SpecCostModel state before this round: draft_overhead_ms, verify_fixed_ms,
+    float cm_fixed_ms{0.0f};  // verify_var_unit_ms
+    float cm_var_ms{0.0f};
     float dp[kSpecTraceSlots]{};     // draft_probs
     float conf[kSpecTraceSlots]{};   // drawn token probability
     float cexp[kSpecTraceSlots]{};   // sum q^2

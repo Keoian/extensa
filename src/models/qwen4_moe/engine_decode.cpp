@@ -2829,6 +2829,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     uint32_t V = max_V;
     uint32_t trace_v_rule = 0u;  // EXTENSA_SPEC_TRACE: window the active rule chose
     float trace_calq[kSpecTraceSlots]{};
+    float trace_cm[3]{};
     bool ngram_hit = false;
     bool sam_skip_used = false;
     bool suffix_cache_used = false;
@@ -3202,6 +3203,9 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             for (uint32_t j = 0u; j < kSpecTraceSlots && j + 1u < max_V; ++j) {
                 trace_calq[j] = cm_t.calibrated_slot_prob(j, draft_probs[j]);
             }
+            trace_cm[0] = cm_t.draft_overhead_ms;
+            trace_cm[1] = cm_t.verify_fixed_ms;
+            trace_cm[2] = cm_t.verify_var_unit_ms;
         }
         // EXTENSA_SPEC_ISO (opt-in): isotonic acceptance tables fitted on traced rounds + the cost model's step
         // time. Sampled rounds use a causal stopping rule (never reads slot k's drawn token to decide slot k).
@@ -4399,6 +4403,9 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             tr.verify_ms = static_cast<float>(round_verify_ms);
             tr.cpu_ms = static_cast<float>(round_cpu_ms);
             tr.draft_ms = static_cast<float>(round_draft_ms);
+            tr.cm_draft_ms = trace_cm[0];
+            tr.cm_fixed_ms = trace_cm[1];
+            tr.cm_var_ms = trace_cm[2];
             for (uint32_t j = 0u; j < kSpecTraceSlots; ++j) {
                 tr.dp[j] = draft_probs[j];
                 tr.conf[j] = draft_conf[j];
