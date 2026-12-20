@@ -92,6 +92,40 @@ __global__ void quantize_mixed_q8_per32_sm61_kernel(const float* __restrict__ x,
     if (t == 0u) x_sc[static_cast<size_t>(b) * (cols >> 5) + g] = nz ? (am / 127.0f) : 1.0f;
 }
 
+// quantize_mixed_q8_per32_sm61_kernel + zeroing of the grouped MoE output (same grid covers batch x cols).
+// Replaces the cudaMemsetAsync in nvfp4_experts_batch_grouped_q8: on a GTX 1070 under WDDM a memset node
+// followed by a kernel costs ~40 us even inside a CUDA graph (memset 5 us, kernel 5 us, pair 47 us).
+__global__ void quantize_mixed_q8_per32_zero_sm61_kernel(const float* __restrict__ x,
+                                                         uint8_t* __restrict__ x_q8,
+                                                         float* __restrict__ x_sc,
+                                                         uint32_t cols,
+                                                         float* __restrict__ zero_out) {
+    const uint32_t g = blockIdx.x;
+    const uint32_t b = blockIdx.y;
+    const uint32_t t = threadIdx.x;
+    const uint32_t e = g * 32u + t;
+    const float v = x[static_cast<size_t>(b) * cols + e];
+    float am = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off));
+    const bool nz = (am > 1e-30f);
+    int q = __float2int_rn(v * (nz ? (127.0f / am) : 0.0f));
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    x_q8[static_cast<size_t>(b) * cols + e] = static_cast<uint8_t>(q);
+    if (t == 0u) x_sc[static_cast<size_t>(b) * (cols >> 5) + g] = nz ? (am / 127.0f) : 1.0f;
+    zero_out[static_cast<size_t>(b) * cols + e] = 0.0f;
+}
+
+// EXTENSA_MOE_ZERO_FUSE=0 restores the cudaMemsetAsync of the grouped MoE output.
+static bool moe_zero_fuse_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_MOE_ZERO_FUSE");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    return on;
+}
+
 // sm_61 dp4a batched NVFP4 GEMV (4 warps = 4 rows/CTA) for DFlash2 / Inkling2 draft linears.
 template <int B>
 __global__ void __launch_bounds__(128)
@@ -3297,7 +3331,10 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
                                     float up_softcap) {
     auto cs = static_cast<cudaStream_t>(stream);
     cudaError_t e = cudaSuccess;
-    if (zero_out) {
+    // Zero the output inside the quantize kernel when it runs (same batch x hidden grid), else memset.
+    const bool fuse_zero = zero_out && !x_q8_ready && num_unique != 0 && batch != 0 && (hidden_size & 31u) == 0 &&
+                           out_dev != x_dev && moe_zero_fuse_enabled();
+    if (zero_out && !fuse_zero) {
         e = cudaMemsetAsync(out_dev, 0, static_cast<size_t>(batch) * hidden_size * sizeof(float), cs);
         if (e != cudaSuccess) {
             err = std::string("nvfp4_experts_batch_grouped_q8 memset: ") + cudaGetErrorString(e);
@@ -3310,7 +3347,15 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
         return false;
     }
     const bool has_softcap = (gate_softcap > 0.0f || up_softcap > 0.0f);
-    if (!x_q8_ready) {
+    if (fuse_zero) {
+        quantize_mixed_q8_per32_zero_sm61_kernel<<<dim3(hidden_size >> 5, batch), 32u, 0, cs>>>(
+            x_dev, x_q8_scratch, x_sc_scratch, hidden_size, out_dev);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("quantize_mixed_q8_per32_zero_sm61 launch: ") + cudaGetErrorString(e);
+            return false;
+        }
+    } else if (!x_q8_ready) {
         quantize_mixed_q8_per32_sm61_kernel<<<dim3(hidden_size >> 5, batch), 32u, 0, cs>>>(
             x_dev, x_q8_scratch, x_sc_scratch, hidden_size);
         e = cudaGetLastError();
