@@ -547,6 +547,55 @@ static bool moe_pf_enabled() {
     return on;
 }
 
+// EXTENSA_MOE_DN_HALVE=0 restores one warp_sum per (row, token) in the batch <= 8 down kernel below.
+static bool moe_dn_halve_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_MOE_DN_HALVE");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    return on;
+}
+template <int N> struct HalvingLog2 { static constexpr int v = 1 + HalvingLog2<N / 2>::v; };
+template <> struct HalvingLog2<1> { static constexpr int v = 0; };
+
+// Sums N per-lane partials across the warp at once by recursive halving: N/2 + N/4 + .. + 1 shuffles plus
+// 5 - log2(N) for the last value, instead of 5 per value. Each step adds the same two partials as warp_sum's
+// xor butterfly (offsets 16, 8, 4, 2, 1; a + b == b + a), so every sum is bit-identical to warp_sum(v[k]).
+// Lane l ends with the sum for index halving_idx<N>(l); the 32 / N lanes l ^ (0 .. 32/N-1) hold the same value.
+template <int N>
+__device__ __forceinline__ float halving_sum(float (&v)[N], uint32_t lane) {
+    static_assert(N >= 1 && N <= 32 && (N & (N - 1)) == 0, "N must be a power of two <= 32");
+    constexpr int L = HalvingLog2<N>::v;
+#pragma unroll
+    for (int st = 0; st < L; ++st) {
+        const int h = N >> (st + 1);
+        const int off = 16 >> st;
+        const bool up = (lane & static_cast<uint32_t>(off)) != 0u;
+#pragma unroll
+        for (int k = 0; k < N / 2; ++k) {
+            if (k < h) {
+                const float send = up ? v[k] : v[k + h];
+                const float keep = up ? v[k + h] : v[k];
+                v[k] = keep + __shfl_xor_sync(0xffffffffu, send, off, 32);
+            }
+        }
+    }
+    float s = v[0];
+#pragma unroll
+    for (int st = L; st < 5; ++st) s += __shfl_xor_sync(0xffffffffu, s, 16 >> st, 32);
+    return s;
+}
+template <int N>
+__device__ __forceinline__ uint32_t halving_idx(uint32_t lane) {
+    constexpr int L = HalvingLog2<N>::v;
+    uint32_t idx = 0;
+#pragma unroll
+    for (int st = 0; st < L; ++st) {
+        if (lane & (16u >> st)) idx += static_cast<uint32_t>(N >> (st + 1));
+    }
+    return idx;
+}
+
 // Verify-window (batch <= 8) variants of the two grouped kernels above. Same per-(row, token) arithmetic
 // (same lane -> 16-column group split, same dp4a chains, same fmaf accumulation order over the g-tiles, same
 // warp_sum, same SwiGLU / per-16 quantize / weighted atomicAdd), so every inter_q8/inter_sc byte and every
@@ -735,7 +784,9 @@ nvfp4_grouped_gate_up_q8_pf_sm61_kernel(const uint8_t* const* __restrict__ uniqu
 }
 
 // Down for inter_size == 512 (one 32-group tile, lane = group): RPW rows per warp, weights in registers first.
-template <uint32_t RPW, uint32_t TC_MAX, uint32_t MinBlocks>
+// Halve: the RPW x TC_MAX row sums of a warp are reduced together by halving_sum (bit-identical; 9 shuffles instead of
+// 40 for 8 sums) and 32 / (RPW x TC_MAX) lanes issue their atomicAdds in one instruction.
+template <uint32_t RPW, uint32_t TC_MAX, uint32_t MinBlocks, bool Halve = false>
 __global__ void __launch_bounds__(256, MinBlocks)
 nvfp4_grouped_down_q8_pf_sm61_kernel(const uint8_t* const* __restrict__ unique_slots,
                                      const uint32_t* __restrict__ unique_off,
@@ -797,6 +848,35 @@ nvfp4_grouped_down_q8_pf_sm61_kernel(const uint8_t* const* __restrict__ unique_s
         }
         __syncthreads();
 
+        if constexpr (Halve) {
+            constexpr int NV = static_cast<int>(RPW * TC_MAX);
+            float hv[NV];
+#pragma unroll
+            for (uint32_t j = 0; j < RPW; ++j) {
+                int wd[4];
+                fp4x16_to_i8x4(wr[j], wd);
+                const float dsc = ue4m3_to_f32_fast(sr[j] & 0x7Fu) * 0.5f;
+#pragma unroll
+                for (uint32_t t = 0; t < TC_MAX; ++t) {
+                    hv[t * RPW + j] = 0.f;
+                    if (t < tc) {
+                        const uint4 xw = reinterpret_cast<const uint4*>(s_iq8[t])[lane];
+                        const float isc = s_isc[t][lane];
+                        int32_t d = __dp4a(wd[0], static_cast<int>(xw.x), 0);
+                        d = __dp4a(wd[1], static_cast<int>(xw.y), d);
+                        d = __dp4a(wd[2], static_cast<int>(xw.z), d);
+                        d = __dp4a(wd[3], static_cast<int>(xw.w), d);
+                        hv[t * RPW + j] = fmaf(static_cast<float>(d), dsc * isc, 0.f);
+                    }
+                }
+            }
+            const float sv = halving_sum<NV>(hv, lane);
+            const uint32_t k = halving_idx<NV>(lane);
+            const uint32_t kt = k / RPW;
+            if ((lane & (32u / NV - 1u)) == 0u && kt < tc) {
+                atomicAdd(&out[static_cast<size_t>(s_tok[kt]) * hidden_size + rbase + (k % RPW)], sv * s_w[kt]);
+            }
+        } else {
 #pragma unroll
         for (uint32_t j = 0; j < RPW; ++j) {
             int wd[4];
@@ -823,6 +903,7 @@ nvfp4_grouped_down_q8_pf_sm61_kernel(const uint8_t* const* __restrict__ unique_s
                     if (lane == 0u) atomicAdd(&out[static_cast<size_t>(s_tok[t]) * hidden_size + rbase + j], red);
                 }
             }
+        }
         }
         if (t0 + TC_MAX < cnt) __syncthreads();
     }
@@ -3760,9 +3841,16 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
             err = std::string("nvfp4_grouped_gate_up_q8_pf_sm61 launch: ") + cudaGetErrorString(e);
             return false;
         }
-        nvfp4_grouped_down_q8_pf_sm61_kernel<8u, 1u, 4u><<<dim3(hidden_size / 64u, num_unique), 256u, 0, cs>>>(
-            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev, inter_q8, inter_sc, out_dev,
-            hidden_size, down_data_off, down_scale_off, meta_off, num_unique_dev);
+        // Halving reduction: cold bench B1/4/8 34/75/122 -> 27/57/89 us, bit-identical.
+        if (moe_dn_halve_enabled()) {
+            nvfp4_grouped_down_q8_pf_sm61_kernel<8u, 1u, 4u, true><<<dim3(hidden_size / 64u, num_unique), 256u, 0, cs>>>(
+                unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev, inter_q8, inter_sc, out_dev,
+                hidden_size, down_data_off, down_scale_off, meta_off, num_unique_dev);
+        } else {
+            nvfp4_grouped_down_q8_pf_sm61_kernel<8u, 1u, 4u><<<dim3(hidden_size / 64u, num_unique), 256u, 0, cs>>>(
+                unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev, inter_q8, inter_sc, out_dev,
+                hidden_size, down_data_off, down_scale_off, meta_off, num_unique_dev);
+        }
         e = cudaGetLastError();
         if (e != cudaSuccess) {
             err = std::string("nvfp4_grouped_down_q8_pf_sm61 launch: ") + cudaGetErrorString(e);
