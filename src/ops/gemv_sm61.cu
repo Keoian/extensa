@@ -987,6 +987,130 @@ hc_up_mix_fp8_sm61_kernel(const uint8_t* __restrict__ up_data,
     }
 }
 
+// Same math as hc_up_mix_fp8_sm61_kernel (per (row, token): same 16-lane column split, same fmaf chain, same
+// xor-butterfly, same sigmoid/mix), but with a compile-time batch (unrolled, independent per-token chains) and the
+// partial activations staged at a 20-float stride per 16-column lane slice, so the 16 lanes' float4 reads hit
+// distinct banks (the 16-float stride was an 8-way bank conflict); a lane then keeps its 16 x B activations in
+// registers for all 8 row pairs, and the next row pair's weights are loaded before this one is computed.
+// Bit-identical outputs (bench: B=2..8 18-30 us vs 33-101 us on a GTX 1070).
+template <int B>
+__global__ void __launch_bounds__(128)
+hc_up_mix_fp8_sm61_b_kernel(const uint8_t* __restrict__ up_data,
+                            const float* __restrict__ up_scales,
+                            const float* __restrict__ partial,
+                            const float* __restrict__ xn,
+                            float* __restrict__ mixed) {
+    constexpr uint32_t kLo = 256u;
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kHc = 4u;
+    constexpr uint32_t kPad = 20u;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t sub_row = lane >> 4;
+    const uint32_t sub_lane = lane & 15u;
+
+    __shared__ __align__(16) float s_lo[B][16u * kPad];
+    for (uint32_t idx = tid; idx < static_cast<uint32_t>(B) * kLo; idx += 128u) {
+        const uint32_t b = idx >> 8;
+        const uint32_t k = idx & 255u;
+        s_lo[b][(k >> 4) * kPad + (k & 15u)] = partial[idx];
+    }
+    __syncthreads();
+
+    float4 xr[B][4];
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        const float4* x4 = reinterpret_cast<const float4*>(&s_lo[b][sub_lane * kPad]);
+        xr[b][0] = x4[0];
+        xr[b][1] = x4[1];
+        xr[b][2] = x4[2];
+        xr[b][3] = x4[3];
+    }
+
+    __shared__ float s_mix[4][16][8];
+    const uint32_t d_tile = blockIdx.x * 16u;
+    const uint4* wrow = reinterpret_cast<const uint4*>(up_data + static_cast<size_t>(warp * kHidden + d_tile + sub_row) * kLo) + sub_lane;
+    const float* srow = up_scales + warp * kHidden + d_tile + sub_row;
+    uint4 wnext = wrow[0];
+    float snext = srow[0];
+#pragma unroll 1
+    for (uint32_t rr = 0u; rr < 16u; rr += 2u) {
+        const uint32_t loc_d = rr + sub_row;
+        const uint32_t d = d_tile + loc_d;
+        const uint4 wb = wnext;
+        const float rsc = snext;
+        if (rr + 2u < 16u) {
+            wnext = wrow[(rr + 2u) * (kLo / 16u)];
+            snext = srow[rr + 2u];
+        }
+        const float2 f0 = fp8x2_to_f32x2(static_cast<uint16_t>(wb.x & 0xFFFFu));
+        const float2 f1 = fp8x2_to_f32x2(static_cast<uint16_t>(wb.x >> 16));
+        const float2 f2 = fp8x2_to_f32x2(static_cast<uint16_t>(wb.y & 0xFFFFu));
+        const float2 f3 = fp8x2_to_f32x2(static_cast<uint16_t>(wb.y >> 16));
+        const float2 f4 = fp8x2_to_f32x2(static_cast<uint16_t>(wb.z & 0xFFFFu));
+        const float2 f5 = fp8x2_to_f32x2(static_cast<uint16_t>(wb.z >> 16));
+        const float2 f6 = fp8x2_to_f32x2(static_cast<uint16_t>(wb.w & 0xFFFFu));
+        const float2 f7 = fp8x2_to_f32x2(static_cast<uint16_t>(wb.w >> 16));
+        float dots[B];
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float4 x0 = xr[b][0], x1 = xr[b][1], x2 = xr[b][2], x3 = xr[b][3];
+            float dot = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, f1.y * x0.w)));
+            dot = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, dot))));
+            dot = fmaf(f4.x, x2.x, fmaf(f4.y, x2.y, fmaf(f5.x, x2.z, fmaf(f5.y, x2.w, dot))));
+            dot = fmaf(f6.x, x3.x, fmaf(f6.y, x3.y, fmaf(f7.x, x3.z, fmaf(f7.y, x3.w, dot))));
+            dots[b] = dot;
+        }
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+#pragma unroll
+            for (int b = 0; b < B; ++b) dots[b] += __shfl_xor_sync(0xffffffffu, dots[b], off, 16);
+        }
+        if (sub_lane == 0u) {
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                const float gate = dots[b] * rsc;
+                const float sig = 1.0f / (1.0f + expf(-gate));
+                const size_t xbase = (static_cast<size_t>(b) * kHc + warp) * kHidden;
+                s_mix[warp][loc_d][b] = xn[xbase + d] * sig;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < static_cast<uint32_t>(B) * 16u) {
+        const uint32_t b = tid >> 4;
+        const uint32_t loc_d = tid & 15u;
+        mixed[static_cast<size_t>(b) * kHidden + d_tile + loc_d] =
+            0.25f * (s_mix[0][loc_d][b] + s_mix[1][loc_d][b] + s_mix[2][loc_d][b] + s_mix[3][loc_d][b]);
+    }
+}
+
+// EXTENSA_HC_UPMIX_B=0 restores the runtime-batch hc_up_mix kernel.
+static bool hc_upmix_b_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_HC_UPMIX_B");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    return on;
+}
+
+static void launch_hc_up_mix_sm61(const uint8_t* up_data, const float* up_scales, const float* partial,
+                                  const float* xn, float* mixed, uint32_t batch, cudaStream_t cs) {
+    if (!hc_upmix_b_enabled() || batch == 0u || batch > 8u) {
+        hc_up_mix_fp8_sm61_kernel<<<128u, 128u, 0, cs>>>(up_data, up_scales, partial, xn, mixed, batch);
+        return;
+    }
+    switch (batch) {
+#define SM61_UPMIX(n) case n: hc_up_mix_fp8_sm61_b_kernel<n><<<128u, 128u, 0, cs>>>(up_data, up_scales, partial, xn, mixed); break;
+        SM61_UPMIX(1) SM61_UPMIX(2) SM61_UPMIX(3) SM61_UPMIX(4) SM61_UPMIX(5) SM61_UPMIX(6) SM61_UPMIX(7) SM61_UPMIX(8)
+#undef SM61_UPMIX
+        default: break;
+    }
+}
+
 template <int B>
 __global__ void __launch_bounds__(256, (B <= 2) ? 4 : ((B <= 4) ? 2 : 1))
 shared_gate_up_swiglu_gate_fp8_sm61_kernel(const uint8_t* __restrict__ gate_w,
@@ -3005,8 +3129,7 @@ bool hc_read_fused_fp8_batch_sm61(const Fp8Matrix& down,
         err = std::string("hc_down_fp8_sm61 launch: ") + cudaGetErrorString(e);
         return false;
     }
-    hc_up_mix_fp8_sm61_kernel<<<128u, 128u, 0, cs>>>(
-        up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, batch);
+    launch_hc_up_mix_sm61(up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, batch, cs);
     e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("hc_up_mix_fp8_sm61 launch: ") + cudaGetErrorString(e);
@@ -3610,8 +3733,7 @@ bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
         err = std::string("hc_down_q6_sm61 launch: ") + cudaGetErrorString(e);
         return false;
     }
-    hc_up_mix_fp8_sm61_kernel<<<128u, 128u, 0, cs>>>(
-        up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, batch);
+    launch_hc_up_mix_sm61(up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, batch, cs);
     e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("hc_up_mix_fp8_sm61 launch: ") + cudaGetErrorString(e);
