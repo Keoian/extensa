@@ -1699,6 +1699,65 @@ __device__ __forceinline__ void q6_block1024_dp4a_batch(const Q6Block1024Pod* __
     run_half(k0 + 4u, hp.y, gs1);
 }
 
+// R-row form of q6_block1024_dp4a_batch: bps[r] is row r's block. Each activation word is loaded once per
+// (half, token) and reused for all R rows; every acc[r][b] gets exactly the dp4a/fmaf sequence that
+// q6_block1024_dp4a_batch gives it, in the same order (bit-identical per row).
+template <int B, int R>
+__device__ __forceinline__ void q6_block1024_dp4a_batch_rows(const Q6Block1024Pod* const (&bps)[R],
+                                                            uint32_t kg_blk,
+                                                            uint32_t lane,
+                                                            const uint4* __restrict__ xq_base,
+                                                            const int32_t* __restrict__ xsum16_base,
+                                                            const float* __restrict__ xsc32_base,
+                                                            uint32_t n16,
+                                                            uint32_t nsc,
+                                                            uint32_t batch,
+                                                            float (&acc)[R][B]) {
+    const uint32_t p = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t k0 = p * 8u + c;
+    uint2 hp[R];
+    float gs_h[2][R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        hp[r] = bps[r]->hi_pair[lane];
+        const uint32_t gs_w = reinterpret_cast<const uint32_t*>(bps[r]->gs)[p];
+        gs_h[0][r] = ue4m3_to_f32_fast((gs_w >> ((c >> 1) * 8u)) & 0x7Fu);
+        gs_h[1][r] = ue4m3_to_f32_fast((gs_w >> ((2u + (c >> 1)) * 8u)) & 0x7Fu);
+    }
+#pragma unroll
+    for (uint32_t h = 0u; h < 2u; ++h) {
+        const uint32_t k = k0 + 4u * h;
+        int w02x[R], w13x[R], w02y[R], w13y[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint2 lo = bps[r]->lo[k];
+            const uint32_t hi = (h == 0u) ? hp[r].x : hp[r].y;
+            const uint32_t hi_y = hi >> 8;
+            w02x[r] = static_cast<int>((lo.x & 0x0F0F0F0Fu) | ((hi & 0x00030003u) << 4) | ((hi & 0x00300030u) << 8));
+            w13x[r] = static_cast<int>(((lo.x >> 4) & 0x0F0F0F0Fu) | ((hi & 0x000C000Cu) << 2) | ((hi & 0x00C000C0u) << 6));
+            w02y[r] = static_cast<int>((lo.y & 0x0F0F0F0Fu) | ((hi_y & 0x00030003u) << 4) | ((hi_y & 0x00300030u) << 8));
+            w13y[r] = static_cast<int>(((lo.y >> 4) & 0x0F0F0F0Fu) | ((hi_y & 0x000C000Cu) << 2) | ((hi_y & 0x00C000C0u) << 6));
+        }
+        const uint32_t kg = kg_blk + k;
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            if (b >= static_cast<int>(batch)) break;
+            const uint4 xw = xq_base[static_cast<size_t>(b) * n16 + kg];
+            const int32_t b32 = xsum16_base[static_cast<size_t>(b) * n16 + kg];
+            const float xsc = xsc32_base[static_cast<size_t>(b) * nsc + (kg >> 1)];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                int32_t d = __dp4a(w02x[r], static_cast<int>(xw.x), 0);
+                d = __dp4a(w13x[r], static_cast<int>(xw.y), d);
+                d = __dp4a(w02y[r], static_cast<int>(xw.z), d);
+                d = __dp4a(w13y[r], static_cast<int>(xw.w), d);
+                acc[r][b] = fmaf(static_cast<float>(d - b32), gs_h[h][r] * xsc, acc[r][b]);
+            }
+        }
+    }
+}
+
 template <int B>
 __global__ void __launch_bounds__(128)
 gemv_q6_sm61_warp_batch_dp4a_kernel(const uint8_t* __restrict__ blocks,
@@ -1736,6 +1795,73 @@ gemv_q6_sm61_warp_batch_dp4a_kernel(const uint8_t* __restrict__ blocks,
         const float sum = warp_sum(acc[b]) * sc;
         if (lane == 0u) y[static_cast<size_t>(b) * rows + row] = sum;
     }
+}
+
+// Same math as gemv_q6_sm61_warp_batch_dp4a_kernel, but each warp owns R consecutive rows and loads each
+// activation word (x_q8 / x_sum16 / x_sc32) once per (half, token) for all R rows. The one-row kernel
+// re-reads every token's activations per row; at B >= 5 that traffic, not the weights, sets its speed (GTX 1070:
+// 8192x2048 at B=4 -> 5 went 120 -> 159 us, the step-time jump between verify windows 4 and 5). Every (row, token)
+// accumulator sees the same dp4a/fmaf sequence in the same order, so the output is bit-identical.
+template <int B, int R>
+__global__ void __launch_bounds__(128)
+gemv_q6_sm61_rows_batch_dp4a_kernel(const uint8_t* __restrict__ blocks,
+                                    const float* __restrict__ r_scales,
+                                    const uint8_t* __restrict__ x_q8,
+                                    const int32_t* __restrict__ x_sum16,
+                                    const float* __restrict__ x_sc32,
+                                    float* __restrict__ y,
+                                    uint32_t rows,
+                                    uint32_t cols) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row0 = (blockIdx.x * 4u + warp) * static_cast<uint32_t>(R);
+    if (row0 >= rows) return;
+    const uint32_t nblk = cols >> 10;
+    const uint32_t n16 = cols >> 4;
+    const uint32_t nsc = cols >> 5;
+    const uint4* xq_base = reinterpret_cast<const uint4*>(x_q8);
+
+    const Q6Block1024Pod* row_blks[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const uint32_t rr = (row0 + static_cast<uint32_t>(r) < rows) ? (row0 + static_cast<uint32_t>(r)) : row0;
+        row_blks[r] = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(rr) * nblk * 800ull);
+    }
+    float acc[R][B];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int b = 0; b < B; ++b) acc[r][b] = 0.f;
+    }
+
+    for (uint32_t blk = 0u; blk < nblk; ++blk) {
+        const Q6Block1024Pod* bps[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) bps[r] = row_blks[r] + blk;
+        q6_block1024_dp4a_batch_rows<B, R>(bps, blk * 64u, lane, xq_base, x_sum16, x_sc32, n16, nsc,
+                                           static_cast<uint32_t>(B), acc);
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const uint32_t row = row0 + static_cast<uint32_t>(r);
+        if (row >= rows) break;
+        const float sc = r_scales[row];
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float sum = warp_sum(acc[r][b]) * sc;
+            if (lane == 0u) y[static_cast<size_t>(b) * rows + row] = sum;
+        }
+    }
+}
+
+// EXTENSA_Q6_ROWS4=0 restores the one-row-per-warp sm_61 batch kernel (A/B switch; outputs are identical).
+static bool q6_rows4_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_Q6_ROWS4");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    return on;
 }
 
 template <int NW, int B>
@@ -1829,7 +1955,7 @@ gemv_q6_sm61_gather_batch_dp4a_kernel(const uint8_t* __restrict__ blocks,
     }
 }
 
-template <int B>
+template <int B, bool Rows4 = false>
 __global__ void __launch_bounds__(128)
 gemv_q6_lmhead_argmax_tile16_dp4a_sm61_kernel(const uint8_t* __restrict__ blocks,
                                               const float* __restrict__ r_scales,
@@ -1851,6 +1977,44 @@ gemv_q6_lmhead_argmax_tile16_dp4a_sm61_kernel(const uint8_t* __restrict__ blocks
 #pragma unroll
     for (int b = 0; b < B; ++b) w_best[b] = 0ull;
     const uint32_t row_base = blockIdx.x * 16u + warp * 4u;
+    if constexpr (Rows4) {
+        // The warp's 4 rows in one pass (x loaded once per 4 rows); same per-row sums and keys as below.
+        if (row_base < rows) {
+            const Q6Block1024Pod* row_blks[4];
+#pragma unroll
+            for (uint32_t rr = 0u; rr < 4u; ++rr) {
+                const uint32_t r = (row_base + rr < rows) ? (row_base + rr) : row_base;
+                row_blks[rr] = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r) * nblk * 800ull);
+            }
+            float acc[4][B];
+#pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+#pragma unroll
+                for (int i = 0; i < B; ++i) acc[rr][i] = 0.f;
+            }
+            for (uint32_t blk = 0u; blk < nblk; ++blk) {
+                const Q6Block1024Pod* bps[4];
+#pragma unroll
+                for (int rr = 0; rr < 4; ++rr) bps[rr] = row_blks[rr] + blk;
+                q6_block1024_dp4a_batch_rows<B, 4>(bps, blk * 64u, lane, xq_base, x_sum16, x_sc32, n16, nsc,
+                                                   static_cast<uint32_t>(B), acc);
+            }
+#pragma unroll
+            for (uint32_t rr = 0u; rr < 4u; ++rr) {
+                const uint32_t r = row_base + rr;
+                if (r >= rows) break;
+                const float sc = r_scales[r];
+#pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    const float sum = warp_sum(acc[rr][b]) * sc;
+                    if (lane == 0u) {
+                        const uint64_t key = q6_lmhead_order_key(sum, r);
+                        if (key > w_best[b]) w_best[b] = key;
+                    }
+                }
+            }
+        }
+    } else {
 #pragma unroll
     for (uint32_t rr = 0u; rr < 4u; ++rr) {
         const uint32_t r = row_base + rr;
@@ -1875,6 +2039,7 @@ gemv_q6_lmhead_argmax_tile16_dp4a_sm61_kernel(const uint8_t* __restrict__ blocks
             }
         }
     }
+    }
 
     __shared__ uint64_t s_best[4][B];
     if (lane == 0u) {
@@ -1891,7 +2056,9 @@ gemv_q6_lmhead_argmax_tile16_dp4a_sm61_kernel(const uint8_t* __restrict__ blocks
     }
 }
 
-template <int B>
+// RPB = HC rows per block. RPB > 1 loads each activation word once for RPB rows; every row keeps the same warp
+// split (warp w: Q6 blocks w and w + 4), the same per-warp dp4a/fmaf order and the same 4-warp reduction (bit-identical).
+template <int B, int RPB = 1>
 __global__ void __launch_bounds__(128)
 hc_down_q6_dp4a_sm61_kernel(const uint8_t* __restrict__ blocks,
                             const float* __restrict__ r_scales,
@@ -1910,8 +2077,11 @@ hc_down_q6_dp4a_sm61_kernel(const uint8_t* __restrict__ blocks,
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    if (blockIdx.x >= kRows) {
-        const uint32_t r = blockIdx.x - kRows;
+    constexpr uint32_t kRowBlocks = kRows / static_cast<uint32_t>(RPB);
+    static_assert(kRows % static_cast<uint32_t>(RPB) == 0u);
+
+    if (blockIdx.x >= kRowBlocks) {
+        const uint32_t r = blockIdx.x - kRowBlocks;
         const uint16_t* wr = block_inject_bf16 + static_cast<size_t>(r) * kCols;
         float acc[B];
 #pragma unroll
@@ -1936,6 +2106,47 @@ hc_down_q6_dp4a_sm61_kernel(const uint8_t* __restrict__ blocks,
         if (tid < static_cast<uint32_t>(B)) {
             inject_out[static_cast<size_t>(tid) * 4u + r] =
                 s_inj[tid][0] + s_inj[tid][1] + s_inj[tid][2] + s_inj[tid][3];
+        }
+        return;
+    }
+
+    if constexpr (RPB > 1) {
+        const uint32_t r0 = blockIdx.x * static_cast<uint32_t>(RPB);
+        const uint4* xq_base = reinterpret_cast<const uint4*>(x_q8);
+        float acc[RPB][B];
+#pragma unroll
+        for (int rr = 0; rr < RPB; ++rr) {
+#pragma unroll
+            for (int i = 0; i < B; ++i) acc[rr][i] = 0.f;
+        }
+#pragma unroll
+        for (uint32_t half = 0u; half < 2u; ++half) {
+            const uint32_t blk = warp + half * 4u;
+            const Q6Block1024Pod* bps[RPB];
+#pragma unroll
+            for (int rr = 0; rr < RPB; ++rr) {
+                bps[rr] = reinterpret_cast<const Q6Block1024Pod*>(
+                              blocks + static_cast<size_t>(r0 + static_cast<uint32_t>(rr)) * kNblk * 800ull) + blk;
+            }
+            q6_block1024_dp4a_batch_rows<B, RPB>(bps, blk * 64u, lane, xq_base, x_sum16, x_sc32, kCols >> 4, kCols >> 5,
+                                                 static_cast<uint32_t>(B), acc);
+        }
+        __shared__ float s_red_r[RPB][4][B];
+#pragma unroll
+        for (int rr = 0; rr < RPB; ++rr) {
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                const float ws = warp_sum(acc[rr][b]);
+                if (lane == 0u) s_red_r[rr][warp][b] = ws;
+            }
+        }
+        __syncthreads();
+        if (tid < static_cast<uint32_t>(B * RPB)) {
+            const uint32_t rr = tid / static_cast<uint32_t>(B);
+            const uint32_t b = tid % static_cast<uint32_t>(B);
+            const uint32_t r = r0 + rr;
+            const float v = (s_red_r[rr][0][b] + s_red_r[rr][1][b] + s_red_r[rr][2][b] + s_red_r[rr][3][b]) * r_scales[r] * 0.25f;
+            partial[static_cast<size_t>(b) * kRows + r] = v / (1.0f + expf(-v));
         }
         return;
     }
@@ -2338,6 +2549,7 @@ gemv_q6_lmhead_argmax_tile16_sm61_kernel(const uint8_t* __restrict__ blocks,
     }
 }
 
+template <bool Rows4 = false>
 __global__ void __launch_bounds__(128, 4)
 gemv_q6_lmhead_topk_persistent_sm61_kernel(const uint8_t* __restrict__ blocks,
                                            const float* __restrict__ r_scales,
@@ -2382,6 +2594,40 @@ gemv_q6_lmhead_topk_persistent_sm61_kernel(const uint8_t* __restrict__ blocks,
 
     for (uint32_t step = 0u; step < my_steps; ++step) {
         const uint32_t row0 = start_row + step * row_stride;
+        if constexpr (Rows4) {
+            // The warp's 4 rows in one pass (x loaded once per 4 rows); same s_vals as the per-row loop below.
+            const uint32_t rbase = row0 + warp * 4u;
+            if (rbase < rows) {
+                const Q6Block1024Pod* row_blks[4];
+#pragma unroll
+                for (uint32_t rr = 0u; rr < 4u; ++rr) {
+                    const uint32_t r = (rbase + rr < rows) ? (rbase + rr) : rbase;
+                    row_blks[rr] = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r) * nblk * 800ull);
+                }
+                float acc[4][8];
+#pragma unroll
+                for (int rr = 0; rr < 4; ++rr) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[rr][i] = 0.f;
+                }
+                for (uint32_t blk = 0u; blk < nblk; ++blk) {
+                    const Q6Block1024Pod* bps[4];
+#pragma unroll
+                    for (int rr = 0; rr < 4; ++rr) bps[rr] = row_blks[rr] + blk;
+                    q6_block1024_dp4a_batch_rows<8, 4>(bps, blk * 64u, lane, xq_base, x_sum16, x_sc32, n16, nsc,
+                                                       batch, acc);
+                }
+#pragma unroll
+                for (uint32_t rr = 0u; rr < 4u; ++rr) {
+                    if (rbase + rr >= rows) break;
+                    const float sc = r_scales[rbase + rr];
+                    for (uint32_t b = 0u; b < batch; ++b) {
+                        const float sum = warp_sum(acc[rr][b]);
+                        if (lane == 0u) s_vals[warp * 4u + rr][b] = sum * sc;
+                    }
+                }
+            }
+        } else
         for (uint32_t rr = 0u; rr < 4u; ++rr) {
             const uint32_t loc_r = warp * 4u + rr;
             const uint32_t r = row0 + loc_r;
@@ -3121,6 +3367,10 @@ bool gemv_q6_batch_sm61(const Q6Matrix& w,
                     } else if (w.rows <= 64u && nblk >= 2u) {
                         gemv_q6_sm61_splitk_batch_dp4a_kernel<2, BT><<<w.rows, 64u, 0, cs>>>(
                             w.blocks, w.row_scales, xq8, xsum16, xsc32, yb, w.rows, w.cols);
+                    } else if (q6_rows4_enabled()) {
+                        const uint32_t grid = (w.rows + 15u) / 16u;
+                        gemv_q6_sm61_rows_batch_dp4a_kernel<BT, 4><<<grid, 128u, 0, cs>>>(
+                            w.blocks, w.row_scales, xq8, xsum16, xsc32, yb, w.rows, w.cols);
                     } else {
                         const uint32_t grid = (w.rows + 3u) / 4u;
                         gemv_q6_sm61_warp_batch_dp4a_kernel<BT><<<grid, 128u, 0, cs>>>(
@@ -3238,8 +3488,13 @@ bool gemv_q6_lmhead_argmax_tile16_sm61(const Q6Matrix& w,
         }
         auto run_b = [&](auto Bc) {
             constexpr int BT = decltype(Bc)::value;
-            gemv_q6_lmhead_argmax_tile16_dp4a_sm61_kernel<BT><<<num_ctas, 128u, 0, cs>>>(
-                w.blocks, w.row_scales, xq8, xsum16, xsc32, cta_best, w.rows, w.cols);
+            if (BT >= 2 && q6_rows4_enabled()) {
+                gemv_q6_lmhead_argmax_tile16_dp4a_sm61_kernel<BT, true><<<num_ctas, 128u, 0, cs>>>(
+                    w.blocks, w.row_scales, xq8, xsum16, xsc32, cta_best, w.rows, w.cols);
+            } else {
+                gemv_q6_lmhead_argmax_tile16_dp4a_sm61_kernel<BT, false><<<num_ctas, 128u, 0, cs>>>(
+                    w.blocks, w.row_scales, xq8, xsum16, xsc32, cta_best, w.rows, w.cols);
+            }
         };
         switch (batch) {
             case 1: run_b(std::integral_constant<int, 1>{}); break;
@@ -3283,8 +3538,13 @@ bool gemv_q6_lmhead_topk_persistent_sm61(const Q6Matrix& w,
             err = std::string("quantize_x_q8_sm61 launch: ") + cudaGetErrorString(qe);
             return false;
         }
-        gemv_q6_lmhead_topk_persistent_sm61_kernel<<<num_ctas, 128u, 0, cs>>>(
-            w.blocks, w.row_scales, xq8, xsum16, xsc32, cta_topk, batch, top_k, w.rows, w.cols);
+        if (q6_rows4_enabled()) {
+            gemv_q6_lmhead_topk_persistent_sm61_kernel<true><<<num_ctas, 128u, 0, cs>>>(
+                w.blocks, w.row_scales, xq8, xsum16, xsc32, cta_topk, batch, top_k, w.rows, w.cols);
+        } else {
+            gemv_q6_lmhead_topk_persistent_sm61_kernel<false><<<num_ctas, 128u, 0, cs>>>(
+                w.blocks, w.row_scales, xq8, xsum16, xsc32, cta_topk, batch, top_k, w.rows, w.cols);
+        }
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
             err = std::string("gemv_q6_lmhead_topk_persistent_sm61 launch: ") + cudaGetErrorString(e);
@@ -3321,9 +3581,15 @@ bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
         }
         auto run_b = [&](auto Bc) {
             constexpr int BT = decltype(Bc)::value;
-            hc_down_q6_dp4a_sm61_kernel<BT><<<grid_down, 128u, 0, cs>>>(
-                down.blocks, down.row_scales, xn_dev, xq8, xsum16, xsc32,
-                partial_dev, block_inject_bf16, inject_out_dev);
+            if (BT >= 2 && q6_rows4_enabled()) {
+                hc_down_q6_dp4a_sm61_kernel<BT, 4><<<64u + (grid_down - 256u), 128u, 0, cs>>>(
+                    down.blocks, down.row_scales, xn_dev, xq8, xsum16, xsc32,
+                    partial_dev, block_inject_bf16, inject_out_dev);
+            } else {
+                hc_down_q6_dp4a_sm61_kernel<BT><<<grid_down, 128u, 0, cs>>>(
+                    down.blocks, down.row_scales, xn_dev, xq8, xsum16, xsc32,
+                    partial_dev, block_inject_bf16, inject_out_dev);
+            }
         };
         switch (batch) {
             case 1: run_b(std::integral_constant<int, 1>{}); break;
