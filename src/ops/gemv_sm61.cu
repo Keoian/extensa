@@ -3954,6 +3954,7 @@ bool shared_expert_fused_mxfp8_batch_sm61(const MxFp8Matrix& gate_w,
     const uint32_t n_gu_blocks = (gate_w.rows + 7u) / 8u;
     const uint32_t n_dn_blocks = (down_w.rows + 7u) / 8u;
     const bool use_f32_inter = (2u * gate_w.rows <= gate_w.cols);
+    // Verify windows only: B=1 decode keeps the old kernels (no measured gain there).
     const bool use_pf = shx_enabled() && (gate_w.cols % 512u) == 0u && (gate_w.rows % 8u) == 0u &&
                         down_w.cols == 512u && (down_w.rows % 32u) == 0u;
     for (uint32_t off = 0u; off < batch; off += 8u) {
@@ -3971,10 +3972,9 @@ bool shared_expert_fused_mxfp8_batch_sm61(const MxFp8Matrix& gate_w,
                 gate_w.data, gate_w.scales, up_w.data, up_w.scales, expert_gate_bf16,
                 xb, if16_b, f32_out, gb, gate_w.rows, gate_w.cols, n_gu_blocks);
         };
-        if (use_f32_inter && use_pf) {
+        if (use_f32_inter && use_pf && b >= 2u) {
             auto* inter_f32 = reinterpret_cast<float*>(xf16_b);
             switch (b) {
-                case 1: launch_shared_expert_mxfp8_pf_sm61<1>(gate_w, up_w, down_w, expert_gate_bf16, xb, inter_f32, ob, gb, cs); break;
                 case 2: launch_shared_expert_mxfp8_pf_sm61<2>(gate_w, up_w, down_w, expert_gate_bf16, xb, inter_f32, ob, gb, cs); break;
                 case 3: launch_shared_expert_mxfp8_pf_sm61<3>(gate_w, up_w, down_w, expert_gate_bf16, xb, inter_f32, ob, gb, cs); break;
                 case 4: launch_shared_expert_mxfp8_pf_sm61<4>(gate_w, up_w, down_w, expert_gate_bf16, xb, inter_f32, ob, gb, cs); break;
