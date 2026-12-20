@@ -4211,6 +4211,15 @@ bool gemv_nvfp4_gate_up_swiglu_batch_sm61(const Nvfp4Matrix& gate_w,
     return true;
 }
 
+// EXTENSA_Q6_SMALL_R1=0 keeps 4 rows per warp for Q6 matrices of <= 512 rows (A/B switch; outputs are identical).
+static bool q6_small_rows1_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_Q6_SMALL_R1");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    return on;
+}
+
 bool gemv_q6_batch_sm61(const Q6Matrix& w,
                         const float* x_dev,
                         float* y_dev,
@@ -4245,6 +4254,13 @@ bool gemv_q6_batch_sm61(const Q6Matrix& w,
                             w.blocks, w.row_scales, xq8, xsum16, xsc32, yb, w.rows, w.cols);
                     } else if (w.rows <= 64u && nblk >= 2u) {
                         gemv_q6_sm61_splitk_batch_dp4a_kernel<2, BT><<<w.rows, 64u, 0, cs>>>(
+                            w.blocks, w.row_scales, xq8, xsum16, xsc32, yb, w.rows, w.cols);
+                    } else if (q6_rows4_enabled() && w.rows <= 512u && q6_small_rows1_enabled()) {
+                        // Small matrices (MoE router, 256 rows): one row per warp runs 64 blocks instead of 16
+                        // on 15 SMs (GTX 1070 bench: router 11-21 -> 8-14 us at B=2..8; 2 rows per warp was
+                        // in between). Same per-row arithmetic as the 4-row kernel.
+                        const uint32_t grid = (w.rows + 3u) / 4u;
+                        gemv_q6_sm61_rows_batch_dp4a_kernel<BT, 1><<<grid, 128u, 0, cs>>>(
                             w.blocks, w.row_scales, xq8, xsum16, xsc32, yb, w.rows, w.cols);
                     } else if (q6_rows4_enabled()) {
                         const uint32_t grid = (w.rows + 15u) / 16u;
