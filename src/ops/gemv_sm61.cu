@@ -245,12 +245,64 @@ gemv_nvfp4_sm61_gate_up_swiglu_dp4a_kernel(const uint8_t* __restrict__ g_data,
     }
 }
 
+// EXTENSA_MOE_PF_HALVE=0 restores per-(row, token) warp_sum epilogues in the prefill (batch > 8) grouped kernels.
+static bool moe_pf_halve_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_MOE_PF_HALVE");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    return on;
+}
+template <int N> struct HalvingLog2 { static constexpr int v = 1 + HalvingLog2<N / 2>::v; };
+template <> struct HalvingLog2<1> { static constexpr int v = 0; };
+
+// Sums N per-lane partials across the warp at once by recursive halving: N/2 + N/4 + .. + 1 shuffles plus
+// 5 - log2(N) for the last value, instead of 5 per value. Each step adds the same two partials as warp_sum's
+// xor butterfly (offsets 16, 8, 4, 2, 1; a + b == b + a), so every sum is bit-identical to warp_sum(v[k]).
+// Lane l ends with the sum for index halving_idx<N>(l); the 32 / N lanes l ^ (0 .. 32/N-1) hold the same value.
+template <int N>
+__device__ __forceinline__ float halving_sum(float (&v)[N], uint32_t lane) {
+    static_assert(N >= 1 && N <= 32 && (N & (N - 1)) == 0, "N must be a power of two <= 32");
+    constexpr int L = HalvingLog2<N>::v;
+#pragma unroll
+    for (int st = 0; st < L; ++st) {
+        const int h = N >> (st + 1);
+        const int off = 16 >> st;
+        const bool up = (lane & static_cast<uint32_t>(off)) != 0u;
+#pragma unroll
+        for (int k = 0; k < N / 2; ++k) {
+            if (k < h) {
+                const float send = up ? v[k] : v[k + h];
+                const float keep = up ? v[k + h] : v[k];
+                v[k] = keep + __shfl_xor_sync(0xffffffffu, send, off, 32);
+            }
+        }
+    }
+    float s = v[0];
+#pragma unroll
+    for (int st = L; st < 5; ++st) s += __shfl_xor_sync(0xffffffffu, s, 16 >> st, 32);
+    return s;
+}
+template <int N>
+__device__ __forceinline__ uint32_t halving_idx(uint32_t lane) {
+    constexpr int L = HalvingLog2<N>::v;
+    uint32_t idx = 0;
+#pragma unroll
+    for (int st = 0; st < L; ++st) {
+        if (lane & (16u >> st)) idx += static_cast<uint32_t>(N >> (st + 1));
+    }
+    return idx;
+}
+
 // sm_61 B2 grouped Gate+Up+SwiGLU: 16 inter rows/CTA (= one per-16 quantize group), 8 warps x 2 rows,
 // TC_MAX-token sub-batches, fused per-16 q8 quantization of the SwiGLU output for the down kernel.
 // ShiftLoad=true replaces the runtime div/mod in the cooperative smem-load loops with shift/mask
 // (valid only when every g-tile is full, i.e. hidden % 512 == 0; host-guarded in the dispatch below).
 // Both paths load the exact same values -> bit-identical outputs.
-template <bool HasSoftcap, uint32_t TC_MAX, bool ShiftLoad>
+// Halve=true (TC_MAX == 16, prefill) reduces the warp's 2 x 16 gate and 2 x 16 up partial sums by recursive
+// halving (halving_sum: same pairs as warp_sum, so bit-identical) and lets 32 lanes apply SwiGLU in parallel,
+// instead of 64 serial warp_sums + a lane-0 epilogue (62 shuffles instead of 320 per sub-batch).
+template <bool HasSoftcap, uint32_t TC_MAX, bool ShiftLoad, bool Halve = false>
 __global__ void __launch_bounds__(256, 2)
 nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ unique_slots,
                                           const uint32_t* __restrict__ unique_off,
@@ -377,7 +429,30 @@ nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ uni
             if (g0 + 32u < num_groups) __syncthreads();
         }
 
-        if (ok) {
+        if constexpr (Halve) {
+            static_assert(TC_MAX == 16u, "Halve needs 2 x 16 partials per warp");
+            if (ok) {
+                float hg[32], hu[32];
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+#pragma unroll
+                    for (int t = 0; t < 16; ++t) {
+                        hg[r * 16 + t] = g_acc[r][t];
+                        hu[r * 16 + t] = u_acc[r][t];
+                    }
+                }
+                const float gv = halving_sum<32>(hg, lane);
+                const float uv = halving_sum<32>(hu, lane);
+                const uint32_t hi = halving_idx<32>(lane);
+                const uint32_t r = hi >> 4, t = hi & 15u;
+                if (t < tc) {
+                    const float val = HasSoftcap
+                        ? gated_swiglu_act(gv, uv, gate_softcap, up_softcap)
+                        : (gv / (1.0f + expf(-gv))) * uv;
+                    s_sw[t][warp * 2u + r] = val;
+                }
+            }
+        } else if (ok) {
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
                 for (uint32_t t = 0; t < tc; ++t) {
@@ -424,7 +499,9 @@ nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ uni
 // ShiftLoad = shift/mask smem loads (needs every g-tile full: inter % 512 == 0, host-guarded);
 // MinBlocks lets the prefill <32>-token instantiation use __launch_bounds__(256,1) (measured on a GTX 1070: 32 tok +
 // lb1 = +29% on down at the 16K wave shape; decode keeps lb2). Bit-identical math order either way.
-template <bool ShiftLoad, uint32_t TC_MAX, uint32_t MinBlocks>
+// Halve=true (TC_MAX == 32, prefill): both rows' 32 token sums by recursive halving (bit-identical to warp_sum),
+// then each lane scales and atomically adds the sum it holds (64 atomics in 2 instructions instead of 64 serial).
+template <bool ShiftLoad, uint32_t TC_MAX, uint32_t MinBlocks, bool Halve = false>
 __global__ void __launch_bounds__(256, MinBlocks)
 nvfp4_grouped_down_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ unique_slots,
                                        const uint32_t* __restrict__ unique_off,
@@ -526,6 +603,16 @@ nvfp4_grouped_down_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ unique
             if (g0 + 32u < num_groups) __syncthreads();
         }
 
+        if constexpr (Halve) {
+            static_assert(TC_MAX == 32u, "Halve needs 32 partials per row");
+            const float s0 = halving_sum<32>(acc0, lane);
+            const float s1 = halving_sum<32>(acc1, lane);
+            const uint32_t t = halving_idx<32>(lane);
+            if (t < tc) {
+                atomicAdd(&out[static_cast<size_t>(s_tok[t]) * hidden_size + row0], s0 * s_w[t]);
+                atomicAdd(&out[static_cast<size_t>(s_tok[t]) * hidden_size + row1], s1 * s_w[t]);
+            }
+        } else
         for (uint32_t t = 0; t < tc; ++t) {
             const float red0 = warp_sum(acc0[t]) * s_w[t];
             const float red1 = warp_sum(acc1[t]) * s_w[t];
@@ -555,47 +642,6 @@ static bool moe_dn_halve_enabled() {
     }();
     return on;
 }
-template <int N> struct HalvingLog2 { static constexpr int v = 1 + HalvingLog2<N / 2>::v; };
-template <> struct HalvingLog2<1> { static constexpr int v = 0; };
-
-// Sums N per-lane partials across the warp at once by recursive halving: N/2 + N/4 + .. + 1 shuffles plus
-// 5 - log2(N) for the last value, instead of 5 per value. Each step adds the same two partials as warp_sum's
-// xor butterfly (offsets 16, 8, 4, 2, 1; a + b == b + a), so every sum is bit-identical to warp_sum(v[k]).
-// Lane l ends with the sum for index halving_idx<N>(l); the 32 / N lanes l ^ (0 .. 32/N-1) hold the same value.
-template <int N>
-__device__ __forceinline__ float halving_sum(float (&v)[N], uint32_t lane) {
-    static_assert(N >= 1 && N <= 32 && (N & (N - 1)) == 0, "N must be a power of two <= 32");
-    constexpr int L = HalvingLog2<N>::v;
-#pragma unroll
-    for (int st = 0; st < L; ++st) {
-        const int h = N >> (st + 1);
-        const int off = 16 >> st;
-        const bool up = (lane & static_cast<uint32_t>(off)) != 0u;
-#pragma unroll
-        for (int k = 0; k < N / 2; ++k) {
-            if (k < h) {
-                const float send = up ? v[k] : v[k + h];
-                const float keep = up ? v[k + h] : v[k];
-                v[k] = keep + __shfl_xor_sync(0xffffffffu, send, off, 32);
-            }
-        }
-    }
-    float s = v[0];
-#pragma unroll
-    for (int st = L; st < 5; ++st) s += __shfl_xor_sync(0xffffffffu, s, 16 >> st, 32);
-    return s;
-}
-template <int N>
-__device__ __forceinline__ uint32_t halving_idx(uint32_t lane) {
-    constexpr int L = HalvingLog2<N>::v;
-    uint32_t idx = 0;
-#pragma unroll
-    for (int st = 0; st < L; ++st) {
-        if (lane & (16u >> st)) idx += static_cast<uint32_t>(N >> (st + 1));
-    }
-    return idx;
-}
-
 // Verify-window (batch <= 8) variants of the two grouped kernels above. Same per-(row, token) arithmetic
 // (same lane -> 16-column group split, same dp4a chains, same fmaf accumulation order over the g-tiles, same
 // warp_sum, same SwiGLU / per-16 quantize / weighted atomicAdd), so every inter_q8/inter_sc byte and every
@@ -3863,12 +3909,16 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
     // ShiftLoad=true when hidden % 512 == 0 (every gate_up g-tile is a full 32 groups):
     // shift/mask instead of runtime div/mod in the smem-load loops; bit-identical, +12% (GTX 1070 kernel bench).
     const bool gu_shift = (hidden_size % 512u) == 0u;
-#define SM61_LAUNCH_GATE_UP(SOFT, TC, SL)                                                            \
-    nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel<SOFT, TC, SL><<<grid_gu, 256u, 0, cs>>>(               \
+    const bool pf_halve = moe_pf_halve_enabled();
+#define SM61_LAUNCH_GATE_UP_H(SOFT, TC, SL, H)                                                       \
+    nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel<SOFT, TC, SL, H><<<grid_gu, 256u, 0, cs>>>(            \
         unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,                               \
         x_q8_scratch, x_sc_scratch, inter_q8, inter_sc, hidden_size, inter_size,                     \
         gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev,           \
         gate_softcap, up_softcap)
+#define SM61_LAUNCH_GATE_UP(SOFT, TC, SL)                                                            \
+    do { if (TC == 16u && pf_halve) { SM61_LAUNCH_GATE_UP_H(SOFT, 16u, SL, true); }                    \
+         else { SM61_LAUNCH_GATE_UP_H(SOFT, TC, SL, false); } } while (0)
     if (gu_shift) {
         if (has_softcap) {
             if (batch <= 8u) { SM61_LAUNCH_GATE_UP(true, 8u, true); }
@@ -3887,6 +3937,7 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
         }
     }
 #undef SM61_LAUNCH_GATE_UP
+#undef SM61_LAUNCH_GATE_UP_H
     e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("nvfp4_grouped_gate_up_q8_dp4a_sm61 launch: ") + cudaGetErrorString(e);
@@ -3909,6 +3960,11 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
         // bit-identical out=0) and is the robust winner; per-token math order unchanged.
         if (dn_shift) { SM61_LAUNCH_DOWN(true, 2u, 2); }
         else { SM61_LAUNCH_DOWN(false, 2u, 2); }
+    } else if (dn_shift && pf_halve) {
+        nvfp4_grouped_down_q8_dp4a_sm61_kernel<true, 32u, 1u, true><<<grid_d, 256u, 0, cs>>>(
+            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
+            inter_q8, inter_sc, out_dev, hidden_size, inter_size,
+            down_data_off, down_scale_off, meta_off, num_unique_dev);
     } else if (dn_shift) {
         SM61_LAUNCH_DOWN(true, 32u, 1);
     } else {
