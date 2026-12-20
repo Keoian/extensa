@@ -127,17 +127,22 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 
 | Prompt | Read (tok/s) | Time to first token | Write (tok/s) | Experts on GPU / on CPU | Basis |
 |---|---|---|---|---|---|
-| 1920x1080 image + short question (~2K tokens) | - | **~16 s** (11.8 s image encoding) | 45.3 | 2,994 (29%) / 71% | measured |
-| Follow-up question about the same image | - | **0.3-0.6 s** (cached) | 45 | 2,994 (29%) / 71% | measured |
-| Second image added later in the chat | - | ~15 s (only the new image is encoded) | 45 | 2,994 (29%) / 71% | measured |
-| Same 16K prompt sent again (retry) | - | **~0.5 s** (cached) | 40 | 2,896 (28%) / 72% | measured |
-| 1.5K | 362 | ~4 s | 44.6 | 2,994 (29%) / 71% | measured |
-| 5.5K | 423 | ~13 s | 41.6 | 2,966 (29%) / 71% | measured |
-| 16K | 429 | ~38 s | 40.4 | 2,896 (28%) / 72% | measured |
-| 64K | 402 | ~2.6 min | 44 (47 at T 0.7) | 2,570 (25%) / 75% | measured, 8 runs |
-| 128K | 358 | ~6 min | 43 (40 at T 0.7) | 2,129 (21%) / 79% | measured, 8 runs |
-| 250K | 279 | ~15 min | 35 (35 at T 0.7) | 1,296 (13%) / 87% | measured, 4 runs |
-| **264K (max, picked automatically)** | 272 | ~16 min | 35 (34 at T 0.7) | 1,205 (12%) / 88% | measured, 4 runs |
+| 1920x1080 image + short question (~2K tokens) | - | **~16 s** (11.8 s image encoding) | 45.3 | 2,994 (29%) / 71% | measured, previous build (write is faster now) |
+| Follow-up question about the same image | - | **0.3-0.6 s** (cached) | 45 | 2,994 (29%) / 71% | measured, previous build (write is faster now) |
+| Second image added later in the chat | - | ~15 s (only the new image is encoded) | 45 | 2,994 (29%) / 71% | measured, previous build (write is faster now) |
+| Same 16K prompt sent again (retry) | - | **~0.5 s** (cached) | 40 | 2,896 (28%) / 72% | measured, previous build (write is faster now) |
+| 1K | ~360 | ~3 s | 60 (62 at T 0.7) | 2,994 (29%) / 71% | write measured, 12 runs; read from the previous build |
+| 16K | 526 | ~31 s | 58 (53 at T 0.7) | 2,896 (28%) / 72% | measured |
+| 64K | 528 | ~2 min | 52 (53 at T 0.7) | 2,570 (25%) / 75% | measured |
+| 128K | 513 | ~4.2 min | 43 (46 at T 0.7) | 2,129 (21%) / 79% | measured |
+| 250K | 279 | ~15 min | 35 (35 at T 0.7) | 1,296 (13%) / 87% | previous build, 4 runs; not yet re-measured (both should be faster now) |
+| **264K (max, picked automatically)** | 272 | ~16 min | 35 (34 at T 0.7) | 1,205 (12%) / 88% | previous build, 4 runs; not yet re-measured |
+
+Write speeds are for chat-style text. Code is more predictable and writes 40-60% faster: about 92 tok/s at 1K,
+88 at 16K and 75 at 64K (greedy).
+
+The GTX 1080 and 1080 Ti tables below were scaled from the previous 1070 numbers and have not been updated for
+the newer kernels. For a rough current estimate, multiply the 1070 table above by the factors listed under them.
 
 ### GTX 1080 8 GB: inferred from specs, not measured (assumes a 6-core AVX2 CPU and 32 GB RAM)
 
@@ -228,7 +233,13 @@ All changes are measured on the GTX 1070; the full list with file names is in
   is now shared dynamically between experts and the KV cache, so contexts past 64K no longer fail.
 - **Faster long context:** the KV cache may use up to 60% of the expert cache (was 10%): 128K prompts read 37%
   faster and write 15% faster.
-- **Faster Pascal kernels** for the experts: prompt reading +5-6%, identical output.
+- **Faster speculative decoding:** calibrated window-size tables for greedy text and an exact stop rule for
+  sampled text decide how many drafted tokens to check per step: writing +2-6%.
+- **Faster Pascal kernels**, all with bit-identical output: the attention, expert, router and output kernels used
+  to check drafted tokens and to read prompts were reworked for the GTX 10-series. Writing is 20-29% faster at
+  1K-64K and 11-13% faster at 128K; prompt reading is 23% faster at 16K, 33% at 64K and 43% at 128K.
+- **Steadier CPU expert threads:** when Windows pauses one worker thread, the others take over its share instead
+  of waiting.
 - **Zero-config start:** `--ctx auto` and int8-first KV; int4 (lossy) only when you ask for more context than fits.
 - **Images capped at 1080p** so a 4K image no longer runs out of VRAM.
 - **Windows launcher, preflight, chat page and a packaging script** for PCs without the build tools.
@@ -236,7 +247,7 @@ All changes are measured on the GTX 1070; the full list with file names is in
   speculative-decoding fixes for sampling, and a fix for an FP16 rounding bug in the Windows CPU expert path.
   Upstream's new tensor-core kernels need newer GPUs and stay off on Pascal. From 64K to 264K, prompt reading is
   unchanged and writing stays within about 6% of the previous release, with all needle-recall checks passing.
-- **The full test suite passes on sm_61** (165 tests).
+- **The full test suite passes on sm_61** (168 tests).
 
 ## Known limitations
 
