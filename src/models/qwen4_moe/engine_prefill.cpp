@@ -2194,20 +2194,25 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 float* w_k_f32 = w_o_f32 + static_cast<size_t>(S::kHiddenSize) * (S::kQsaQHeads * S::kQsaHeadDim); // 4 MiB
                 float* w_v_f32 = w_k_f32 + static_cast<size_t>(S::kQsaKvDim) * S::kHiddenSize;                    // 4 MiB
                 float* w_idx_f32 = w_v_f32 + static_cast<size_t>(S::kQsaKvDim) * S::kHiddenSize;                  // 5 MiB (total 45 MiB <= 64 MiB!)
+                const auto ts_deq = pf_t0();
                 if (!blas_.dequant_q6_to_f32(lw.qsa_q, w_q_f32, stream_, err)) return fail();
                 if (!blas_.dequant_q6_to_f32(lw.qsa_o, w_o_f32, stream_, err)) return fail();
                 if (!blas_.dequant_q6_to_f32(lw.qsa_k, w_k_f32, stream_, err)) return fail();
                 if (!blas_.dequant_q6_to_f32(lw.qsa_v, w_v_f32, stream_, err)) return fail();
                 if (!blas_.dequant_q6_to_f32(lw.idx_qk, w_idx_f32, stream_, err)) return fail();
+                qsa_sub_add(ts_deq, qsa_sub_deq_ms);
 
                 for (uint32_t off = 0; off < batch; off += T) {
                     const uint32_t tc = std::min<uint32_t>(T, batch - off);
                     const int32_t cur_base = base_pos + static_cast<int32_t>(off);
                     const float* mx_f32 = d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize;
+                    const auto ts_proj = pf_t0();
                     if (!blas_.gemm_f32_raw(w_q_f32, mx_f32, d_t_tmp8192, tc, lw.qsa_q.rows, S::kHiddenSize, stream_, err)) return fail();
                     if (!blas_.gemm_f32_raw(w_k_f32, mx_f32, d_t_tmp512_c, tc, S::kQsaKvDim, S::kHiddenSize, stream_, err)) return fail();
                     if (!blas_.gemm_f32_raw(w_v_f32, mx_f32, d_t_tmp512_b, tc, S::kQsaKvDim, S::kHiddenSize, stream_, err)) return fail();
                     if (!blas_.gemm_f32_raw(w_idx_f32, mx_f32, d_t_tmp512, tc, S::kIdxProjOut, S::kHiddenSize, stream_, err)) return fail();
+                    qsa_sub_add(ts_proj, qsa_sub_proj_ms);
+                    const auto ts_kv = pf_t0();
                     const auto kv = kv_view(qsa_idx);
                     if (!kernels::qsa_prep_qkv_rope_i8_window(d_t_tmp8192, d_t_tmp512_c, d_t_tmp512_b,
                                                               lw.qsa_q_norm, lw.qsa_k_norm, d_t_hc_gate,
@@ -2222,8 +2227,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                               eps, w_->config.rope_theta, nullptr, 0, 0, stream_, err, kv,
                                                               0u, nullptr, rope_delta_, d_mrope_pos3d_all))
                         return fail();
+                    qsa_sub_add(ts_kv, qsa_sub_kv_ms);
                     const uint32_t pf_split_floats = T * S::kHcStreamDim;
                     if (cur_base + static_cast<int32_t>(tc) <= budget) {
+                        const auto ts_att = pf_t0();
                         if (!maybe_stage_nvme_kv_pages(this, qsa_idx, nullptr, 0u, false,
                                                        static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
@@ -2233,7 +2240,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                                      S::kQsaHeadDim, stream_, err, nullptr, 0, kv,
                                                                      d_t_xn, 0u, pf_split_floats))
                             return fail();
+                        qsa_sub_add(ts_att, qsa_sub_attn_dense_ms);
                     } else {
+                        const auto ts_is = pf_t0();
                         const uint32_t isub_cap = std::max<uint32_t>(1u, idx_score_rows);
                         for (uint32_t isub = 0u; isub < tc; isub += isub_cap) {
                             const uint32_t ic = std::min<uint32_t>(isub_cap, tc - isub);
@@ -2248,6 +2257,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                     /*scores_full_batch=*/true, /*compact_blocks=*/false, d_t_xn))
                                 return fail();
                         }
+                        qsa_sub_add(ts_is, qsa_sub_idx_score_ms);
+                        const auto ts_att = pf_t0();
                         if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * static_cast<uint32_t>(budget),
                                                        false, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
@@ -2258,10 +2269,13 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                                      d_t_idx_cells, budget, kv,
                                                                      d_t_xn, 0u, pf_split_floats))
                             return fail();
+                        qsa_sub_add(ts_att, qsa_sub_attn_sparse_ms);
                     }
+                    const auto ts_out = pf_t0();
                     if (!blas_.gemm_f32_raw(w_o_f32, d_t_tmp4096, d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
                                             tc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, stream_, err))
                         return fail();
+                    qsa_sub_add(ts_out, qsa_sub_out_ms);
                 }
             } else if (use_fp8_tc) {
                 EXTENSA_ASSERT(lw.qsa_q.rows <= S::kHcStreamDim);
@@ -3683,7 +3697,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     if (qsa_subprofile) {
         std::fprintf(stderr,
                      "[qsa-sub B=%u%s] deq=%.1fms proj=%.1fms kv_pack=%.1fms idx_score=%.1fms idx_topk=%.1fms attn_dense=%.1fms attn_sparse=%.1fms o_gemm=%.1fms\n",
-                     batch, qsa_legacy ? " legacy" : " p8a",
+                     batch, pf_f32 ? " f32" : (qsa_legacy ? " legacy" : " p8a"),
                      qsa_sub_deq_ms, qsa_sub_proj_ms, qsa_sub_kv_ms,
                      qsa_sub_idx_score_ms, qsa_sub_idx_topk_ms,
                      qsa_sub_attn_dense_ms, qsa_sub_attn_sparse_ms, qsa_sub_out_ms);
