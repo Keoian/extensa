@@ -2085,6 +2085,238 @@ qsa_indexer_score_fp8tc_prefill_kernel(const float* __restrict__ idx_qk_batch,
     }
 }
 
+// sm_61 (no tensor cores) version of qsa_indexer_score_fp8tc_prefill_kernel (EXTENSA_QSA_IDX_SM61=0 = the original,
+// whose mma_m16n8k16_f16 is emulated with 32 shuffles per 64 FMAs). Same Q prep (verbatim), same FP8 values, and the
+// same per-score arithmetic: the emulated MMA computes each (query-head, key) dot as ONE fmaf chain from 0 over the
+// k order 1,0,3,2,..,127,126 (exact FP8 products), then relu((d * qsc) * ksc) per head and (r0 + r1) + (r2 + r3).
+// Here each thread runs that chain itself for 4 heads x 2 keys from FP32 shared-memory copies of Q and K, so scores
+// are bit-identical. 16 queries x 32 keys per tile; Q (32 KiB) + one union of the Q prep / K tile (16 KiB) = 48 KiB.
+__global__ void __launch_bounds__(256, 2)
+qsa_indexer_score_fp8_prefill_sm61_kernel(const float* __restrict__ idx_qk_batch,
+                                          uint32_t idx_qk_stride,
+                                          const float* __restrict__ q_ln,
+                                          float* __restrict__ block_scores_batch,
+                                          uint32_t scores_stride,
+                                          int32_t orig_base_pos,
+                                          uint32_t batch,
+                                          int32_t budget,
+                                          uint32_t idx_heads,
+                                          uint32_t idx_dim,
+                                          uint32_t n_rot,
+                                          float eps,
+                                          float theta_scale,
+                                          QsaKvView kv,
+                                          int32_t rope_delta,
+                                          const int32_t* __restrict__ mrope_pos_3d_all) {
+    struct PrepSmem {
+        alignas(16) uint8_t s_q[16][4][128];  //  8,192 B
+        alignas(16) float s_qsc[16][4];       //    256 B
+    };
+    struct Sm61Smem {
+        alignas(16) float s_qf[128][16][4];   // 32,768 B: Q as FP32, [k][query][head]
+        union {
+            PrepSmem prep;
+            alignas(16) float s_kf[128][32];  // 16,384 B: K tile as FP32 (unscaled FP8 values), [k][key]
+        } u;
+    };
+    static_assert(sizeof(Sm61Smem) <= 49152u, "Sm61Smem must fit 48 KiB");
+    __shared__ Sm61Smem smx;
+    auto& sm = smx.u.prep;
+
+    const uint32_t y_off = blockIdx.y * 16u;
+    if (y_off >= batch || idx_heads == 0u || idx_heads > 4u || idx_dim != 128u) return;
+    const uint32_t local_batch = min(16u, batch - y_off);
+    const int32_t max_seq_signed = orig_base_pos + static_cast<int32_t>(y_off + local_batch);
+    if (max_seq_signed <= budget) return;  // Entire 16-token group is dense -> zero work!
+
+    const uint32_t max_blocks = static_cast<uint32_t>(max_seq_signed) >> 2;
+    if (blockIdx.x >= ((max_blocks + 31u) >> 5)) return;   // 32-key tiles here
+
+    const float* q_chunk = idx_qk_batch + static_cast<size_t>(y_off) * idx_qk_stride;
+    float* scores_chunk = block_scores_batch + static_cast<size_t>(y_off) * scores_stride;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t grp = lane >> 2;
+    const uint32_t t4 = lane & 3u;
+    const uint32_t half_rot = n_rot >> 1;
+
+    for (uint32_t i = tid; i < 16u * 4u * 32u; i += 256u) {
+        reinterpret_cast<uint32_t*>(&sm.s_q[0][0][0])[i] = 0u;
+    }
+    if (tid < 64u) {
+        (&sm.s_qsc[0][0])[tid] = 0.0f;
+    }
+    const float qln0 = q_ln[lane];
+    const float qln1 = q_ln[lane + 32u];
+    const float qln2 = q_ln[lane + 64u];
+    const float qln3 = q_ln[lane + 96u];
+    __syncthreads();
+
+    // 1. 8-warp-parallel in-register RMSNorm + RoPE + FP8-E4M3 Q-prep for 16 tokens x 4 heads.
+    const uint32_t total_qh = local_batch * idx_heads;
+    for (uint32_t q_idx = wid; q_idx < total_qh; q_idx += 8u) {
+        const uint32_t step = q_idx / idx_heads;
+        const uint32_t h = q_idx - step * idx_heads;
+        const int32_t cur_pos = orig_base_pos + static_cast<int32_t>(y_off + step);
+        if (cur_pos + 1 <= budget) continue;
+
+        const float* qr = q_chunk + static_cast<size_t>(step) * idx_qk_stride + static_cast<size_t>(h) * 128u;
+        const float x0 = qr[lane];
+        const float x1 = qr[lane + 32u];
+        const float x2 = qr[lane + 64u];
+        const float x3 = qr[lane + 96u];
+        const float ss = warp_sum(fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, x3 * x3))));
+        const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+        float y0 = x0 * inv_rms * qln0;
+        float y1 = x1 * inv_rms * qln1;
+        float y2 = x2 * inv_rms * qln2;
+        float y3 = x3 * inv_rms * qln3;
+
+        if (n_rot == 64u) {
+            const int32_t p_axis = (mrope_pos_3d_all != nullptr)
+                                       ? mrope_pos_3d_all[static_cast<size_t>(cur_pos) * 3u + (lane % 3u)]
+                                       : (cur_pos + rope_delta);
+            float s_ang, c_ang;
+            qsa_rope_sincos(p_axis, lane, theta_scale, s_ang, c_ang);
+            const float r0 = y0 * c_ang - y1 * s_ang;
+            const float r1 = y0 * s_ang + y1 * c_ang;
+            y0 = r0;
+            y1 = r1;
+        } else if (n_rot > 0u) {
+            auto pick_seg = [&](uint32_t seg_idx) -> float {
+                return (seg_idx == 0u) ? y0 : ((seg_idx == 1u) ? y1 : ((seg_idx == 2u) ? y2 : y3));
+            };
+            float ny0 = y0, ny1 = y1, ny2 = y2, ny3 = y3;
+#pragma unroll
+            for (uint32_t seg = 0u; seg < 4u; ++seg) {
+                const uint32_t d = seg * 32u + lane;
+                if (d < n_rot) {
+                    const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
+                    const uint32_t p_seg = pair >> 5;
+                    const uint32_t p_lane = pair & 31u;
+                    const uint32_t q_seg = (pair + half_rot) >> 5;
+                    const uint32_t q_lane = (pair + half_rot) & 31u;
+                    const float a = __shfl_sync(0xffffffffu, pick_seg(p_seg), p_lane);
+                    const float z = __shfl_sync(0xffffffffu, pick_seg(q_seg), q_lane);
+                    const int32_t p_axis = (mrope_pos_3d_all != nullptr)
+                                               ? mrope_pos_3d_all[static_cast<size_t>(cur_pos) * 3u + (pair % 3u)]
+                                               : (cur_pos + rope_delta);
+                    float s_ang, c_ang;
+                    qsa_rope_sincos(p_axis, pair, theta_scale, s_ang, c_ang);
+                    const float rv = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
+                    if (seg == 0u) ny0 = rv;
+                    else if (seg == 1u) ny1 = rv;
+                    else if (seg == 2u) ny2 = rv;
+                    else ny3 = rv;
+                }
+            }
+            y0 = ny0; y1 = ny1; y2 = ny2; y3 = ny3;
+        }
+
+        const float am = warp_max(fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))));
+        const float qsc = fmaxf(am * (1.0f / 448.0f), 1e-12f);
+        const float inv_qsc = 1.0f / qsc;
+        sm.s_q[step][h][lane + 0u] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(y0 * inv_qsc, __NV_SATFINITE, __NV_E4M3));
+        sm.s_q[step][h][lane + 32u] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(y1 * inv_qsc, __NV_SATFINITE, __NV_E4M3));
+        sm.s_q[step][h][lane + 64u] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(y2 * inv_qsc, __NV_SATFINITE, __NV_E4M3));
+        sm.s_q[step][h][lane + 96u] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(y3 * inv_qsc, __NV_SATFINITE, __NV_E4M3));
+        if (lane == 0u) sm.s_qsc[step][h] = qsc;
+    }
+    __syncthreads();
+
+    // 2. Q to FP32 [k][query][head] (exact: FP8 -> f16 -> f32) and per-thread Q scales.
+    for (uint32_t i = tid; i < 128u * 16u * 4u; i += 256u) {
+        const uint32_t k = i >> 6;
+        const uint32_t qh = i & 63u;
+        const uint32_t q = qh >> 2;
+        const uint32_t h = qh & 3u;
+        const uint32_t k2 = k & ~1u;
+        const uint32_t hp = fp8x2_to_f16x2_u32(*reinterpret_cast<const uint16_t*>(&sm.s_q[q][h][k2]));
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hp));
+        smx.s_qf[k][q][h] = (k & 1u) ? f.y : f.x;
+    }
+    const uint32_t my_q = (wid << 1) + (lane >> 4);   // query of this thread (2 per warp)
+    const uint32_t my_kp = lane & 15u;                // key pair inside the 32-key tile
+    float qsc[4];
+#pragma unroll
+    for (uint32_t h = 0u; h < 4u; ++h) qsc[h] = sm.s_qsc[my_q][h];
+    bool q_valid = false;
+    uint32_t q_blocks = 0u;
+    if (my_q < local_batch) {
+        const uint32_t sl = static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(y_off + my_q) + 1);
+        q_valid = (static_cast<int32_t>(sl) > budget);
+        q_blocks = sl >> 2;
+    }
+    __syncthreads();   // prep smem is dead from here; the union becomes the K tile
+
+    const uint32_t n_tiles32 = (max_blocks + 31u) >> 5;
+    for (uint32_t tile = blockIdx.x; tile < n_tiles32; tile += gridDim.x) {
+        const uint32_t gb = tile * 32u;
+        // Stage 32 keys x 128 FP8 -> FP32 (thread: 1 key, 16 values; warp w: keys 4w..4w+3).
+        {
+            const uint32_t kk = tid >> 3;              // 0..31
+            const uint32_t c16 = (tid & 7u) * 16u;     // 16-value column block
+            const uint32_t g = gb + kk;
+            uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+            if (g < max_blocks) {
+                const uint8_t* ip = kv_layer_idx_fp8_ro(kv, g >> QsaKvView::kPageIdxShift);
+                raw = *reinterpret_cast<const uint4*>(ip + static_cast<size_t>(g & QsaKvView::kPageIdxMask) * 128u + c16);
+            }
+            const uint32_t w4[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+#pragma unroll
+                for (uint32_t hw = 0u; hw < 2u; ++hw) {
+                    const uint32_t hp = fp8x2_to_f16x2_u32(static_cast<uint16_t>(w4[j] >> (16u * hw)));
+                    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hp));
+                    smx.u.s_kf[c16 + j * 4u + hw * 2u][kk] = f.x;
+                    smx.u.s_kf[c16 + j * 4u + hw * 2u + 1u][kk] = f.y;
+                }
+            }
+        }
+        __syncthreads();
+
+        float d[4][2];
+#pragma unroll
+        for (uint32_t h = 0u; h < 4u; ++h) { d[h][0] = 0.0f; d[h][1] = 0.0f; }
+#pragma unroll 4
+        for (uint32_t k = 0u; k < 128u; k += 2u) {
+            const float4 qa = *reinterpret_cast<const float4*>(&smx.s_qf[k + 1u][my_q][0]);
+            const float2 ka = *reinterpret_cast<const float2*>(&smx.u.s_kf[k + 1u][my_kp * 2u]);
+            const float4 qb = *reinterpret_cast<const float4*>(&smx.s_qf[k][my_q][0]);
+            const float2 kb = *reinterpret_cast<const float2*>(&smx.u.s_kf[k][my_kp * 2u]);
+            d[0][0] = fmaf(qb.x, kb.x, fmaf(qa.x, ka.x, d[0][0]));
+            d[1][0] = fmaf(qb.y, kb.x, fmaf(qa.y, ka.x, d[1][0]));
+            d[2][0] = fmaf(qb.z, kb.x, fmaf(qa.z, ka.x, d[2][0]));
+            d[3][0] = fmaf(qb.w, kb.x, fmaf(qa.w, ka.x, d[3][0]));
+            d[0][1] = fmaf(qb.x, kb.y, fmaf(qa.x, ka.y, d[0][1]));
+            d[1][1] = fmaf(qb.y, kb.y, fmaf(qa.y, ka.y, d[1][1]));
+            d[2][1] = fmaf(qb.z, kb.y, fmaf(qa.z, ka.y, d[2][1]));
+            d[3][1] = fmaf(qb.w, kb.y, fmaf(qa.w, ka.y, d[3][1]));
+        }
+
+        if (q_valid) {
+            const uint8_t* ip_any = nullptr;
+#pragma unroll
+            for (uint32_t c = 0u; c < 2u; ++c) {
+                const uint32_t g = gb + my_kp * 2u + c;
+                if (g < q_blocks && g < scores_stride) {
+                    ip_any = kv_layer_idx_fp8_ro(kv, g >> QsaKvView::kPageIdxShift);
+                    const float ksc = f16_to_f32(reinterpret_cast<const uint16_t*>(ip_any + QsaKvView::kIdxFp8ScaleOff)[g & QsaKvView::kPageIdxMask]);
+                    const float r0 = fmaxf(0.0f, d[0][c] * qsc[0] * ksc);
+                    const float r1 = fmaxf(0.0f, d[1][c] * qsc[1] * ksc);
+                    const float r2 = fmaxf(0.0f, d[2][c] * qsc[2] * ksc);
+                    const float r3 = fmaxf(0.0f, d[3][c] * qsc[3] * ksc);
+                    scores_chunk[static_cast<size_t>(my_q) * scores_stride + g] = (r0 + r1) + (r2 + r3);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // SPEC-05 A0 Kernel 2: Per-row 4-pass 8-bit radix selection + 256-thread parallel ascending compaction!
 __global__ void qsa_indexer_radix_compact_window_kernel(const float* __restrict__ block_scores_batch,
                                                         uint32_t scores_stride,
@@ -9738,6 +9970,17 @@ static bool use_par_qsa_radix() {
     return cached;
 }
 
+// EXTENSA_QSA_IDX_SM61=0 restores the emulated-MMA FP8 prefill indexer scorer on sm_61 (see the sm_61 kernel).
+static bool use_qsa_idx_sm61() {
+    static const bool cached = []() -> bool {
+        if (const char* env = std::getenv("EXTENSA_QSA_IDX_SM61"); env && env[0] != '\0') {
+            return std::atoi(env) != 0;
+        }
+        return true;
+    }();
+    return cached;
+}
+
 static bool use_qsa_qmma_sf() {
     if (const char* env = std::getenv("EXTENSA_QSA_QMMA_SF"); env && env[0] != '\0') {
         return std::atoi(env) != 0;
@@ -10222,6 +10465,18 @@ bool qsa_indexer_score_fp8_prefill(const float* idx_qk_batch_dev,
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     auto cs = static_cast<cudaStream_t>(stream);
     const bool qmma_sf = use_qsa_qmma_sf();
+    if (!use_legacy_qsa_prefill() && batch >= 16u && idx_heads == 4u && is_sm61_qsa() && use_qsa_idx_sm61()) {
+        const uint32_t n_groups = (batch + 15u) >> 4;
+        const uint32_t max_blocks = static_cast<uint32_t>(base_pos + static_cast<int32_t>(batch)) >> 2;
+        const uint32_t n_tiles32 = (max_blocks + 31u) >> 5;
+        // ~8 CTAs per SM-pair worth of work: enough CTAs to fill 15-20 SMs at 2 CTAs/SM without a short last wave.
+        const uint32_t n_splits = std::max<uint32_t>(1u, std::min<uint32_t>(n_tiles32, (240u + n_groups - 1u) / n_groups));
+        qsa_indexer_score_fp8_prefill_sm61_kernel<<<dim3(n_splits, n_groups), 256u, 0, cs>>>(
+            idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev,
+            block_scores_batch_dev, scores_stride, base_pos, batch, budget,
+            idx_heads, idx_dim, n_rot, eps, theta_scale, kv, rope_delta, mrope_pos_3d_all_dev);
+        return check_launch("qsa_indexer_score_fp8_prefill_sm61", err);
+    }
     if (!use_legacy_qsa_prefill() && batch >= 16u) {
         const uint32_t n_groups = (batch + 15u) >> 4;
         const uint32_t max_blocks = static_cast<uint32_t>(base_pos + static_cast<int32_t>(batch)) >> 2;
