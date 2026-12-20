@@ -61,6 +61,7 @@ struct EngineStats {
     uint64_t decode_expert_misses{0};
     uint64_t decode_pcie_split_experts{0};
     uint64_t decode_pcie_inplace_promos{0};
+    uint64_t round_promos_launched{0};
     uint64_t ple_ram_hits{0};
     uint64_t ple_ssd_reads{0};
     uint64_t nvme_kv_page_spills{0};

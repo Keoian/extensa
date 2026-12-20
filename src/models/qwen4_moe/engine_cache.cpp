@@ -1664,6 +1664,7 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
             return false;
         }
     }
+    stats_.round_promos_launched += launched;
     if (!pending_round_promos_.empty()) {
         if (!cuda_event_record(ev_promo_batch_done_, copy_stream_, err)) { finalize_queue(true); return false; }
     }

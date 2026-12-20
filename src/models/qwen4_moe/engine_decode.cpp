@@ -67,6 +67,59 @@ struct PendingMoeCombine {
 
 thread_local PendingMoeCombine tl_pending_moe_combine{};
 
+// EXTENSA_SPLIT_TRACE=<file>: per verify layer, host timings + routing (hit/miss experts), and per round the
+// GPU-side gaps from three events per layer (A = router D2H done, B = GPU hits enqueued, C = CPU result ready).
+struct SplitTrace {
+    FILE* f{nullptr};
+    bool init{false};
+    void* evA[64]{};
+    void* evB[64]{};
+    void* evC[64]{};
+    uint8_t rec[64]{};
+    uint64_t round{0};
+    std::chrono::steady_clock::time_point t0{};
+    FILE* get() {
+        if (!init) {
+            init = true;
+            if (const char* p = std::getenv("EXTENSA_SPLIT_TRACE"); p && p[0]) {
+                f = std::fopen(p, "w");
+                t0 = std::chrono::steady_clock::now();
+                std::string e;
+                for (int i = 0; i < 64; ++i) {
+                    cuda_event_create(evA[i], e);
+                    cuda_event_create(evB[i], e);
+                    cuda_event_create(evC[i], e);
+                }
+            }
+        }
+        return f;
+    }
+    double us(std::chrono::steady_clock::time_point t) const {
+        return std::chrono::duration<double, std::micro>(t - t0).count();
+    }
+    // Emit the previous round's GPU gaps (all events of that round completed before its verify result was read).
+    void harvest(uint32_t n_layers) {
+        if (!f) return;
+        bool any = false;
+        for (uint32_t l = 0; l < n_layers; ++l) any |= (rec[l] == 7u);
+        if (!any) return;
+        std::fprintf(f, "G %llu", static_cast<unsigned long long>(round));
+        for (uint32_t l = 0; l < n_layers; ++l) {
+            if (rec[l] != 7u || !cuda_event_query_ready(evC[l])) {
+                std::fprintf(f, " -");
+            } else {
+                const float ab = cuda_event_elapsed_ms(evA[l], evB[l]);
+                const float bc = cuda_event_elapsed_ms(evB[l], evC[l]);
+                const float cn = (l + 1u < n_layers && rec[l + 1u] == 7u) ? cuda_event_elapsed_ms(evC[l], evA[l + 1u]) : -1.0f;
+                std::fprintf(f, " %.0f/%.0f/%.0f", ab * 1000.0f, bc * 1000.0f, cn * 1000.0f);
+            }
+            rec[l] = 0u;
+        }
+        std::fprintf(f, "\n");
+    }
+};
+SplitTrace g_split_trace{};
+
 struct ScopedPendingMoeCombineClear {
     ~ScopedPendingMoeCombineClear() { tl_pending_moe_combine = {}; }
 };
@@ -673,6 +726,16 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     const bool all_vram = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts &&
                            w_->sc6_outlier_count == 0u);
     const bool join_prof = (profile_ && verify_mode);
+    FILE* const trf = verify_mode ? g_split_trace.get() : nullptr;
+    if (trf && layer_idx == 0u) {
+        g_split_trace.harvest(Qwen4A3BShape::kNumLayers);
+        ++g_split_trace.round;
+    }
+    const auto tr_entry = trf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    bool tr_b_done = false;
+    double tr_cpu_us = 0.0;
+    double tr_pre_us = -1.0;
+    uint32_t tr_u_pcie = 0u;
     static const bool disable_dev_plan = (std::getenv("EXTENSA_DISABLE_DEV_PLAN") != nullptr &&
                                           std::atoi(std::getenv("EXTENSA_DISABLE_DEV_PLAN")) != 0);
     static const bool force_midround = (std::getenv("EXTENSA_MIDROUND_PROMO") != nullptr &&
@@ -893,6 +956,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
         }
         if (!cuda_event_record(ev_router_, stream_, err)) return false;
+        if (trf && layer_idx < 64u) { (void) cuda_event_record(g_split_trace.evA[layer_idx], stream_, err); g_split_trace.rec[layer_idx] = 1u; }
         if (probe_gpu_arm) {
             if (!cuda_event_record(ev_arm_start_, stream_, err)) return false;
         }
@@ -961,6 +1025,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     }
 
     if (!cuda_event_sync(ev_router_, err)) return false;
+    const auto tr_rtr = trf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (pack_router_d2h) {
         std::memcpy(h_b_weights_, h_b_ids_ + static_cast<size_t>(batch) * S::kTopK,
                     static_cast<size_t>(batch) * S::kTopK * sizeof(float));
@@ -1285,6 +1350,8 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
         }
 
+        tr_u_pcie = u_pcie;
+        if (trf && layer_idx < 64u) { (void) cuda_event_record(g_split_trace.evB[layer_idx], stream_, err); g_split_trace.rec[layer_idx] |= 2u; tr_b_done = true; }
         // Concurrently compute remaining cnt < threshold (or unpinned) misses on AVX-VNNI CPU pool!
         if (u_cpu_total > 0u) {
             const auto t_cpu0 = std::chrono::steady_clock::now();
@@ -1338,6 +1405,8 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
             const double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();
             layer_cpu_compute_ms = cpu_ms;
+            tr_cpu_us = cpu_ms * 1000.0;
+            if (trf) tr_pre_us = std::chrono::duration<double, std::micro>(t_cpu0 - tr_rtr).count();
             stats_.miss_h2d_ms += cpu_ms;
             if (join_prof) {
                 if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
@@ -1358,6 +1427,28 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         }
     }
     const auto t_cpu_ready = join_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (trf && layer_idx < 64u) {
+        if (!tr_b_done) { (void) cuda_event_record(g_split_trace.evB[layer_idx], stream_, err); g_split_trace.rec[layer_idx] |= 2u; }
+        (void) cuda_event_record(g_split_trace.evC[layer_idx], stream_, err);
+        g_split_trace.rec[layer_idx] |= 4u;
+        const auto tr_end = std::chrono::steady_clock::now();
+        std::fprintf(trf, "L %llu %u %u %.1f %.1f %.1f %.1f %u %u H", static_cast<unsigned long long>(g_split_trace.round), layer_idx, batch,
+                     g_split_trace.us(tr_entry), std::chrono::duration<double, std::micro>(tr_rtr - tr_entry).count(), tr_cpu_us,
+                     std::chrono::duration<double, std::micro>(tr_end - tr_rtr).count(), tr_u_pcie,
+                     static_cast<unsigned>(stats_.round_promos_launched));
+        {
+            uint32_t n_unpinned = 0u;
+            for (uint32_t u = 0; u < num_unique_misses; ++u) {
+                const uint64_t eo = static_cast<uint64_t>(layer_idx * S::kNumExperts + active_miss_exps[u]) * el.slot_bytes;
+                if (!w_->pinned_experts.is_range_fully_pinned(eo, el.slot_bytes)) ++n_unpinned;
+            }
+            std::fprintf(trf, " U %u P %.1f", n_unpinned, tr_pre_us);
+        }
+        for (uint32_t u = 0; u < num_unique_hits; ++u) std::fprintf(trf, " %u:%u", active_hit_exps[u], static_cast<unsigned>(hit_cnt[active_hit_exps[u]]));
+        std::fprintf(trf, " M");
+        for (uint32_t u = 0; u < num_unique_misses; ++u) std::fprintf(trf, " %u:%u", active_miss_exps[u], static_cast<unsigned>(miss_cnt[active_miss_exps[u]]));
+        std::fprintf(trf, "\n");
+    }
 
     // Stage 4 C1+C3+C4 / B7: Under EXTENSA_CACHE_POLICY_V2=1, defer heap_update() and promo_queue_ scanning
     // out of the per-layer join bubble into a flat L1-resident 40x128 RoundLayerLog flushed during idle-DDR5!
