@@ -2588,19 +2588,19 @@ gemv_q6_sm61_warp_batch_dp4a_kernel(const uint8_t* __restrict__ blocks,
 // 8192x2048 at B=4 -> 5 went 120 -> 159 us, the step-time jump between verify windows 4 and 5). Every (row, token)
 // accumulator sees the same dp4a/fmaf sequence in the same order, so the output is bit-identical.
 template <int B, int R>
-__global__ void __launch_bounds__(128)
-gemv_q6_sm61_rows_batch_dp4a_kernel(const uint8_t* __restrict__ blocks,
-                                    const float* __restrict__ r_scales,
-                                    const uint8_t* __restrict__ x_q8,
-                                    const int32_t* __restrict__ x_sum16,
-                                    const float* __restrict__ x_sc32,
-                                    float* __restrict__ y,
-                                    uint32_t rows,
-                                    uint32_t cols) {
+__device__ __forceinline__ void q6_rows_batch_dp4a_body(const uint8_t* __restrict__ blocks,
+                                                        const float* __restrict__ r_scales,
+                                                        const uint8_t* __restrict__ x_q8,
+                                                        const int32_t* __restrict__ x_sum16,
+                                                        const float* __restrict__ x_sc32,
+                                                        float* __restrict__ y,
+                                                        uint32_t rows,
+                                                        uint32_t cols,
+                                                        uint32_t bid) {
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t row0 = (blockIdx.x * 4u + warp) * static_cast<uint32_t>(R);
+    const uint32_t row0 = (bid * 4u + warp) * static_cast<uint32_t>(R);
     if (row0 >= rows) return;
     const uint32_t nblk = cols >> 10;
     const uint32_t n16 = cols >> 4;
@@ -2638,6 +2638,45 @@ gemv_q6_sm61_rows_batch_dp4a_kernel(const uint8_t* __restrict__ blocks,
             if (lane == 0u) y[static_cast<size_t>(b) * rows + row] = sum;
         }
     }
+}
+
+template <int B, int R>
+__global__ void __launch_bounds__(128)
+gemv_q6_sm61_rows_batch_dp4a_kernel(const uint8_t* __restrict__ blocks,
+                                    const float* __restrict__ r_scales,
+                                    const uint8_t* __restrict__ x_q8,
+                                    const int32_t* __restrict__ x_sum16,
+                                    const float* __restrict__ x_sc32,
+                                    float* __restrict__ y,
+                                    uint32_t rows,
+                                    uint32_t cols) {
+    q6_rows_batch_dp4a_body<B, R>(blocks, r_scales, x_q8, x_sum16, x_sc32, y, rows, cols, blockIdx.x);
+}
+
+// Up to 4 Q6 matrices that read the same activations (GDN qkv + z, QSA q + k + v + indexer) in one launch:
+// blocks [start[m], start[m + 1]) run matrix m with the same per-block code as the kernel above.
+struct Q6MultiRowsArgs {
+    const uint8_t* blocks[4];
+    const float* scales[4];
+    float* y[4];
+    uint32_t rows[4];
+    uint32_t start[4];
+    uint32_t n;
+};
+
+template <int B>
+__global__ void __launch_bounds__(128)
+gemv_q6_sm61_multi_rows_batch_dp4a_kernel(const Q6MultiRowsArgs a,
+                                          const uint8_t* __restrict__ x_q8,
+                                          const int32_t* __restrict__ x_sum16,
+                                          const float* __restrict__ x_sc32,
+                                          uint32_t cols) {
+    const uint32_t bx = blockIdx.x;
+    const uint32_t m = (a.n > 3u && bx >= a.start[3]) ? 3u
+                     : (a.n > 2u && bx >= a.start[2]) ? 2u
+                     : (a.n > 1u && bx >= a.start[1]) ? 1u : 0u;
+    q6_rows_batch_dp4a_body<B, 4>(a.blocks[m], a.scales[m], x_q8, x_sum16, x_sc32, a.y[m], a.rows[m], cols,
+                                  bx - a.start[m]);
 }
 
 // EXTENSA_Q6_ROWS4=0 restores the one-row-per-warp sm_61 batch kernel (A/B switch; outputs are identical).
@@ -4246,6 +4285,72 @@ bool gemv_q6_batch_sm61(const Q6Matrix& w,
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("gemv_q6_batch_sm61 launch: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+// EXTENSA_Q6_MULTI=0 restores one quantize + one GEMV launch per matrix (A/B switch; outputs are identical).
+static bool q6_multi_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_Q6_MULTI");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    return on;
+}
+
+// Several Q6 projections of the same activations (verify windows, 2 <= batch <= 8): the activations are
+// quantized once (the per-matrix path quantized the same x once per matrix) and all matrices run in one launch
+// of the 4-rows-per-warp kernel that gemv_q6_batch_sm61 uses for them. On a GTX 1070 each extra kernel costs
+// a few microseconds of launch gap and ramp/tail even inside a CUDA graph. Sets handled = false (and does
+// nothing) when the shapes or the batch are not ones this path covers.
+bool gemv_q6_multi_batch_sm61(const Q6Matrix* const* ws,
+                              float* const* ys,
+                              uint32_t n,
+                              const float* x_dev,
+                              uint32_t batch,
+                              void* stream,
+                              std::string& err,
+                              bool& handled) {
+    handled = false;
+    if (!q6_multi_enabled() || !q6_rows4_enabled() || n == 0u || n > 4u || batch < 2u || batch > 8u) return true;
+    const uint32_t cols = ws[0]->cols;
+    if ((cols & 1023u) != 0u || cols > kSm61Q8MaxCols) return true;
+    for (uint32_t m = 0; m < n; ++m) {
+        const Q6Matrix& w = *ws[m];
+        if (w.bf16_ref != nullptr || w.is_nvfp4() || w.cols != cols || w.rows <= 64u) return true;
+    }
+    uint8_t* xq8 = nullptr;
+    int32_t* xsum16 = nullptr;
+    float* xsc32 = nullptr;
+    std::string scratch_err;
+    if (!sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) return true;
+    auto cs = static_cast<cudaStream_t>(stream);
+    Q6MultiRowsArgs a{};
+    uint32_t grid = 0u;
+    for (uint32_t m = 0; m < n; ++m) {
+        a.blocks[m] = ws[m]->blocks;
+        a.scales[m] = ws[m]->row_scales;
+        a.y[m] = ys[m];
+        a.rows[m] = ws[m]->rows;
+        a.start[m] = grid;
+        grid += (ws[m]->rows + 15u) / 16u;
+    }
+    a.n = n;
+    handled = true;
+    quantize_x_q8_sm61_kernel<<<dim3(cols >> 5, batch), 32u, 0, cs>>>(x_dev, xq8, xsum16, xsc32, cols);
+    switch (batch) {
+        case 2: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<2><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
+        case 3: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<3><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
+        case 4: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<4><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
+        case 5: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<5><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
+        case 6: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<6><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
+        case 7: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<7><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
+        default: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<8><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("gemv_q6_multi_batch_sm61 launch: ") + cudaGetErrorString(e);
         return false;
     }
     return true;

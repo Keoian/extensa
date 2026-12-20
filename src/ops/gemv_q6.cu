@@ -8701,8 +8701,16 @@ bool gemv_q6_gdn_inputs_fused(const Q6Matrix& w_qkv,
                           !q6_is_bitplane(w_qkv) && !q6_is_bitplane(w_z) &&
                           w_in_a_bf16 != nullptr && w_in_b_bf16 != nullptr;
     if (!can_fuse) {
-        if (!gemv_q6_batch(w_qkv, x_dev, y_qkv_dev, batch, stream, err, x_f16_dev)) return false;
-        if (!gemv_q6_batch(w_z, x_dev, y_z_dev, batch, stream, err, x_f16_dev)) return false;
+        bool multi = false;
+        if (detail::sm61_device()) {
+            const Q6Matrix* ws[2] = {&w_qkv, &w_z};
+            float* ys[2] = {y_qkv_dev, y_z_dev};
+            if (!detail::gemv_q6_multi_batch_sm61(ws, ys, 2u, x_dev, batch, stream, err, multi)) return false;
+        }
+        if (!multi) {
+            if (!gemv_q6_batch(w_qkv, x_dev, y_qkv_dev, batch, stream, err, x_f16_dev)) return false;
+            if (!gemv_q6_batch(w_z, x_dev, y_z_dev, batch, stream, err, x_f16_dev)) return false;
+        }
         for (uint32_t off = 0u; off < batch; off += 8u) {
             const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
             if (!gemv_bf16_pair_batch(w_in_a_bf16, w_in_b_bf16,
@@ -8787,6 +8795,13 @@ bool gemv_q6_qsa_inputs_fused(const Q6Matrix& w_q,
                           !w_q.is_nvfp4() && !w_k.is_nvfp4() && !w_v.is_nvfp4() && !w_idx.is_nvfp4() &&
                           !q6_is_bitplane(w_q) && !q6_is_bitplane(w_k) && !q6_is_bitplane(w_v) && !q6_is_bitplane(w_idx);
     if (!can_fuse) {
+        if (detail::sm61_device()) {
+            const Q6Matrix* ws[4] = {&w_q, &w_k, &w_v, &w_idx};
+            float* ys[4] = {y_q_dev, y_k_dev, y_v_dev, y_idx_dev};
+            bool multi = false;
+            if (!detail::gemv_q6_multi_batch_sm61(ws, ys, 4u, x_dev, batch, stream, err, multi)) return false;
+            if (multi) return true;
+        }
         if (!gemv_q6_batch(w_q, x_dev, y_q_dev, batch, stream, err, x_f16_dev)) return false;
         if (!gemv_q6_batch(w_k, x_dev, y_k_dev, batch, stream, err, x_f16_dev)) return false;
         if (!gemv_q6_batch(w_v, x_dev, y_v_dev, batch, stream, err, x_f16_dev)) return false;

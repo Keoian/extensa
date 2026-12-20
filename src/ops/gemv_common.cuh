@@ -590,6 +590,15 @@ bool gemv_q6_batch_sm61(const Q6Matrix& w,
                         void* stream,
                         std::string& err);
 
+bool gemv_q6_multi_batch_sm61(const Q6Matrix* const* ws,
+                              float* const* ys,
+                              uint32_t n,
+                              const float* x_dev,
+                              uint32_t batch,
+                              void* stream,
+                              std::string& err,
+                              bool& handled);
+
 bool gemv_q6_gather_batch_sm61(const Q6Matrix& w,
                                const int32_t* row_ids_dev,
                                const uint32_t* n_rows_dev,
