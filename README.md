@@ -158,20 +158,27 @@ the newer kernels. For a rough current estimate, multiply the 1070 table above b
 | 250K | 350-380 | ~11.5 min | 34-42 | ~1,293 (13%) / 87% |
 | **~264K (max, est.)** | 345-370 | ~12.3 min | 33-41 | ~1,209 (12%) / 88% |
 
-### GTX 1080 Ti 11 GB: inferred from specs, not measured (assumes a 6-core AVX2 CPU and 32 GB RAM)
+### GTX 1080 Ti 11 GB: inferred from specs, read speed and max context checked against one user's run (assumes a 6-core AVX2 CPU and 32 GB RAM)
+
+One user measured the previous build on a GTX 1080 Ti: **max context 418,816 tokens** (picked automatically),
+**read 440-534 tok/s, write 34-86 tok/s** (the high end is predictable text), about 10.8 GB of VRAM in use.
+Context sizes per number were not recorded. Read came in below the first spec-based estimate, so the read column
+below was lowered to match (factor 1.2-1.3x over the previous 1070 numbers instead of 1.5-1.7x). On the same box,
+stock llama.cpp (245,760 context, q4_0/q8_0 KV, all MoE layers on the CPU, ~6.8 GB VRAM) gave about 15 tok/s write
+and 370 tok/s read; it was not tuned to use the remaining VRAM.
 
 | Prompt | Read (tok/s) | Time to first token | Write (tok/s) | Experts on GPU / on CPU |
 |---|---|---|---|---|
 | 1920x1080 image + short question (~2K tokens) | - | **~10-11 s** (7-8 s image encoding) | 58-68 | ~4,814 (47%) / 53% |
 | Follow-up about the same image | - | <0.5 s (cached) | 58-68 | ~4,814 (47%) / 53% |
-| 1.5K | 540-620 | ~3 s | 58-67 | ~4,814 (47%) / 53% |
-| 5.5K | 630-720 | ~8 s | 54-62 | ~4,786 (47%) / 53% |
-| 16K | 640-730 | ~24 s | 53-61 | ~4,716 (46%) / 54% |
-| 64K | 600-680 | ~1.7 min | 48-56 | ~4,380 (43%) / 57% |
-| 128K | 530-600 | ~3.7 min | 43-50 | ~3,946 (39%) / 61% |
-| 250K | 400-460 | ~9.5 min | 40-50 | ~3,113 (30%) / 70% |
-| 384K | 340-390 | ~18 min | 36-45 | ~2,140 (21%) / 79% |
-| **~420K (max, est.)** | 330-375 | ~20 min | 35-44 | ~1,937 (19%) / 81% |
+| 1.5K | 435-470 | ~3.3 s | 58-67 | ~4,814 (47%) / 53% |
+| 5.5K | 510-550 | ~10 s | 54-62 | ~4,786 (47%) / 53% |
+| 16K | 515-560 | ~30 s | 53-61 | ~4,716 (46%) / 54% |
+| 64K | 480-525 | ~2.2 min | 48-56 | ~4,380 (43%) / 57% |
+| 128K | 430-465 | ~4.9 min | 43-50 | ~3,946 (39%) / 61% |
+| 250K | 335-365 | ~12 min | 40-50 | ~3,113 (30%) / 70% |
+| 384K | 270-295 | ~23 min | 36-45 | ~2,140 (21%) / 79% |
+| **419K (max, measured)** | 265-285 | ~25 min | 35-44 | ~1,937 (19%) / 81% |
 
 **How the other two cards were inferred** (all three are PCIe 3.0 x16):
 
@@ -180,8 +187,8 @@ the newer kernels. For a rough current estimate, multiply the 1070 table above b
 | FP32 compute (int8 dp4a is 4x) | 6.5 TFLOPS | 8.9 TFLOPS (1.37x) | 11.3 TFLOPS (1.75x) |
 | Memory bandwidth | 256 GB/s | 320 GB/s (1.25x) | 484 GB/s (1.89x) |
 | VRAM / expert slots | 8 GB / 3,011 (measured) | 8 GB / ~3,008 | 11 GB / ~4,830 |
-| Max context (int8 KV in VRAM) | 264K (measured) | ~264K | ~420K |
-| Read and image-encoding factor | 1x | 1.25-1.35x | 1.5-1.7x |
+| Max context (int8 KV in VRAM) | 264K (measured) | ~264K | 419K (measured by a user) |
+| Read and image-encoding factor | 1x | 1.25-1.35x (likely lower, see the 1080 Ti note) | read 1.2-1.3x (measured by a user); image 1.5-1.7x (est.) |
 | Write factor | 1x | 1.1-1.2x | 1.3-1.5x |
 
 - Read and image encoding are compute-bound on the 1070 (GPU 90-100% busy), so they scale with compute, minus
