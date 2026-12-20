@@ -2891,6 +2891,10 @@ void CpuNvfp4Pool::init(uint32_t num_threads) {
         micro_v3_ = !(env_m3 != nullptr && env_m3[0] == '0' && env_m3[1] == '\0');
     }
     {
+        const char* env_rb = std::getenv("EXTENSA_CPU_POOL_ROBUST");
+        robust_mode_ = (env_rb != nullptr && env_rb[0] != '\0') ? static_cast<uint32_t>(std::atoi(env_rb)) : 1u;
+    }
+    {
         const char* env_k43 = std::getenv("EXTENSA_CPU_K43_MICRO");
         k43_micro_ = (env_k43 != nullptr && env_k43[0] != '\0' && std::atoi(env_k43) != 0);
     }
@@ -2983,6 +2987,29 @@ void CpuNvfp4Pool::shutdown() {
     }
 }
 
+// EXTENSA_POOL_TRACE=1: per dispatch, worker start lag and finish spread (TSC), summarized to stderr every 4096 calls.
+struct PoolTrace {
+    bool on{false};
+    uint64_t t_disp{0};
+    uint64_t t_start[32]{};
+    uint64_t t_end[32]{};
+    std::vector<float> lag_us, main_us, wait_us;
+    std::vector<uint8_t> slow_tid;
+    double m_sum[2]{}; double m_slow[2]{}; uint64_t m_n[2]{}; uint64_t m_nslow[2]{};
+    PoolTrace() { const char* e = std::getenv("EXTENSA_POOL_TRACE"); on = (e && e[0] == '1'); }
+};
+static PoolTrace g_pool_trace;
+
+bool CpuNvfp4Pool::try_join_epoch(uint64_t ep) {
+    // Legacy dispatches leave join_state_ open with a stale epoch tag: every worker runs (old behaviour).
+    uint64_t s = join_state_.load(std::memory_order_acquire);
+    while (true) {
+        if ((s & kJoinRobust) == 0ull) return true;
+        if ((s >> 32) != (ep & 0xFFFFFFFFull) || (s & kJoinClosed) != 0ull) return false;
+        if (join_state_.compare_exchange_weak(s, s + 1ull, std::memory_order_acq_rel, std::memory_order_acquire)) return true;
+    }
+}
+
 void CpuNvfp4Pool::worker_loop(uint32_t tid) {
     if (tid < worker_cpus_.size() && std::thread::hardware_concurrency() >= 4u) {
         pin_thread_to_cpu(worker_cpus_[tid]);
@@ -3012,6 +3039,7 @@ void CpuNvfp4Pool::worker_loop(uint32_t tid) {
                 continue;
             }
             seen = cur;
+            if (!try_join_epoch(cur)) continue;
             run_stage_slice(tid, cur_job_);
             done_count_.fetch_add(1, std::memory_order_release);
             continue;
@@ -3095,7 +3123,10 @@ void CpuNvfp4Pool::worker_loop(uint32_t tid) {
             continue;
         }
 
+        if (!try_join_epoch(cur)) continue;
+        if (g_pool_trace.on && tid < 32u) g_pool_trace.t_start[tid] = read_tsc_fast();
         run_stage_slice(tid, cur_job_);
+        if (g_pool_trace.on && tid < 32u) g_pool_trace.t_end[tid] = read_tsc_fast();
         done_count_.fetch_add(1, std::memory_order_release);
     }
 }
@@ -3113,11 +3144,35 @@ void CpuNvfp4Pool::dispatch_stage(int stage, uint32_t active_t) {
         run_stage_slice(0, cur_job_);
         return;
     }
+    const bool robust = (stage == 58) && use_pipelined_s56_ && robust_mode_ != 0u && eff_t <= kMaxClaimThreads &&
+                        (robust_mode_ != 2u || ((robust_calls_++ & 1ull) == 0ull));
+    cur_robust_ = robust;
+    if (robust) {
+        // Static ranges stay as planned, but each must be claimed before it is run: a range whose owner has not
+        // arrived when the others run out of work is taken over. Results do not depend on which thread computes a
+        // range (each output element is produced by one chunk with the same arithmetic).
+        if (robust_mode_ == 3u) {  // all-dynamic variant (first version), for comparison
+            next_work_.store(0u, std::memory_order_relaxed);
+            next_work6_.store(0u, std::memory_order_relaxed);
+            for (uint32_t t = 0; t < eff_t; ++t) {
+                s5_start_[t] = 0u; s5_end_[t] = 0u; s6_start_[t] = 0u; s6_end_[t] = 0u;
+            }
+        }
+        for (uint32_t t = 0; t < eff_t && t < kMaxClaimThreads; ++t) {
+            s5_claim_[t].val.store(0u, std::memory_order_relaxed);
+            s6_claim_[t].val.store(0u, std::memory_order_relaxed);
+        }
+        join_state_.store((((epoch_.load(std::memory_order_relaxed) + 1ull) & 0xFFFFFFFFull) << 32) | kJoinRobust,
+                          std::memory_order_release);
+    } else {
+        join_state_.store(0ull, std::memory_order_release);
+    }
     const bool need_wake_parked = (eff_t > last_dispatched_active_);
     last_dispatched_active_ = eff_t;
     active_threads_atomic_.store(eff_t, std::memory_order_release);
 
     done_count_.store(0, std::memory_order_relaxed);
+    if (g_pool_trace.on) g_pool_trace.t_disp = read_tsc_fast();
     epoch_.fetch_add(1, std::memory_order_seq_cst);
     if (need_wake_parked || sleeping_.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(cv_mu_);
@@ -3125,8 +3180,13 @@ void CpuNvfp4Pool::dispatch_stage(int stage, uint32_t active_t) {
     }
 
     run_stage_slice(0, cur_job_);
+    const uint64_t pt_main_end = g_pool_trace.on ? read_tsc_fast() : 0ull;
 
-    const uint32_t expected = eff_t - 1u;
+    // Robust: the caller's slice returns only after every chunk was claimed; close the epoch and wait only for the
+    // workers that joined (they hold the claimed chunks). Late workers see the closed epoch and skip.
+    const uint32_t expected = robust
+        ? static_cast<uint32_t>(join_state_.fetch_or(kJoinClosed, std::memory_order_acq_rel) & kJoinCountMask)
+        : eff_t - 1u;
     if (use_waitpkg_) {
         const uint64_t tpu = tsc_per_us_;
         if (use_hybrid_spin_ && pcore_spin_us_ > 0u) {
@@ -3141,6 +3201,38 @@ void CpuNvfp4Pool::dispatch_stage(int stage, uint32_t active_t) {
     } else {
         while (done_count_.load(std::memory_order_acquire) < expected) {
             _mm_pause();
+        }
+    }
+    if (g_pool_trace.on && stage == 58) {
+        auto& pt = g_pool_trace;
+        const double inv = 1.0 / static_cast<double>(tsc_per_us_);
+        uint64_t mx = 0; uint8_t slow = 0;
+        for (uint32_t t = 1; t < eff_t && t < 32u; ++t) { const uint64_t l = pt.t_start[t] - pt.t_disp; if (l > mx) { mx = l; slow = static_cast<uint8_t>(t); } }
+        const uint64_t done = read_tsc_fast();
+        {
+            const int mi = robust ? 1 : 0; const double tot = (done - pt.t_disp) * inv;
+            pt.m_sum[mi] += tot; ++pt.m_n[mi]; if (tot > 1000.0) { pt.m_slow[mi] += tot; ++pt.m_nslow[mi]; }
+        }
+        if ((done - pt.t_disp) * inv > 2000.0) {
+            std::fprintf(stderr, "[pool-slow] total %.0f us main %.0f us |", (done - pt.t_disp) * inv, (pt_main_end - pt.t_disp) * inv);
+            for (uint32_t t = 1; t < eff_t && t < 32u; ++t) std::fprintf(stderr, " t%u %.0f-%.0f", t, (pt.t_start[t] - pt.t_disp) * inv, (pt.t_end[t] - pt.t_disp) * inv);
+            std::fprintf(stderr, "\n");
+        }
+        pt.lag_us.push_back(static_cast<float>(mx * inv));
+        pt.main_us.push_back(static_cast<float>((pt_main_end - pt.t_disp) * inv));
+        pt.wait_us.push_back(static_cast<float>((done - pt_main_end) * inv));
+        pt.slow_tid.push_back(slow);
+        if (pt.lag_us.size() >= 4096u) {
+            auto pct = [](std::vector<float> v, double q) { std::sort(v.begin(), v.end()); return v[static_cast<size_t>(q * (v.size() - 1))]; };
+            uint32_t cnt[32]{}; for (uint8_t t : pt.slow_tid) ++cnt[t];
+            std::fprintf(stderr, "[pool-trace] n=%zu start-lag p50/p90/p99 %.1f/%.1f/%.1f us | main slice p50 %.1f | main wait-after p50/p90/p99 %.1f/%.1f/%.1f us | slowest tid counts",
+                         pt.lag_us.size(), pct(pt.lag_us, 0.5), pct(pt.lag_us, 0.9), pct(pt.lag_us, 0.99), pct(pt.main_us, 0.5),
+                         pct(pt.wait_us, 0.5), pct(pt.wait_us, 0.9), pct(pt.wait_us, 0.99));
+            for (uint32_t t = 1; t < eff_t && t < 32u; ++t) std::fprintf(stderr, " %u:%u", t, cnt[t]);
+            std::fprintf(stderr, " | legacy n=%llu mean %.1f us slow>1ms n=%llu sum %.0f us | robust n=%llu mean %.1f us slow n=%llu sum %.0f us\n",
+                         (unsigned long long) pt.m_n[0], pt.m_n[0] ? pt.m_sum[0] / pt.m_n[0] : 0.0, (unsigned long long) pt.m_nslow[0], pt.m_slow[0],
+                         (unsigned long long) pt.m_n[1], pt.m_n[1] ? pt.m_sum[1] / pt.m_n[1] : 0.0, (unsigned long long) pt.m_nslow[1], pt.m_slow[1]);
+            pt.lag_us.clear(); pt.main_us.clear(); pt.wait_us.clear(); pt.slow_tid.clear();
         }
     }
 }
@@ -4333,7 +4425,9 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
         const int32_t* x_bias_ptr = has_prequant_x ? job.x_bias12 : x_bias12_;
         const float* x_scales_ptr = has_prequant_x ? job.x_scales : x_scales_;
         if (!has_prequant_x && job.x_batch_f32 != nullptr && n_active_toks_ > 0u) {
-            for (uint32_t idx = tid; idx < n_active_toks_; idx += active_t) {
+            const bool dyn_xq = cur_robust_;
+            for (uint32_t idx = dyn_xq ? next_xq_.fetch_add(1u, std::memory_order_relaxed) : tid; idx < n_active_toks_;
+                 idx = dyn_xq ? next_xq_.fetch_add(1u, std::memory_order_relaxed) : idx + active_t) {
                 const uint32_t b = active_toks_[idx];
                 quantize_split_q8_16_interleaved(job.x_batch_f32 + static_cast<size_t>(b) * job.hidden_size,
                                                  job.hidden_size,
@@ -4486,26 +4580,37 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
         };
 
         // Stage 5 static contiguous range (batch per-expert atomic increments to minimize cache-line bounces!)
-        uint32_t pending_u = UINT32_MAX;
-        uint32_t pending_cnt = 0u;
-        const uint32_t s5_b = s5_start_[tid];
-        const uint32_t s5_e = s5_end_[tid];
-        for (uint32_t cid = s5_b; cid < s5_e; ++cid) {
-            const uint32_t u = exec_s5_chunk(cid);
-            if (use_pipelined_s56_) {
-                if (u == pending_u) {
-                    ++pending_cnt;
-                } else {
-                    if (pending_cnt > 0u) {
-                        exp_s5_done_[pending_u].val.fetch_add(pending_cnt, std::memory_order_release);
+        // Robust dispatch: a range is claimed before it is run, so the owner runs it if it arrives in time and
+        // otherwise a thread that has run out of work takes it over (below).
+        const bool robust = cur_robust_;
+        auto run_s5_range = [&](uint32_t s5_b, uint32_t s5_e) {
+            uint32_t pending_u = UINT32_MAX;
+            uint32_t pending_cnt = 0u;
+            for (uint32_t cid = s5_b; cid < s5_e; ++cid) {
+                const uint32_t u = exec_s5_chunk(cid);
+                if (use_pipelined_s56_) {
+                    if (u == pending_u) {
+                        ++pending_cnt;
+                    } else {
+                        if (pending_cnt > 0u) {
+                            exp_s5_done_[pending_u].val.fetch_add(pending_cnt, std::memory_order_release);
+                        }
+                        pending_u = u;
+                        pending_cnt = 1u;
                     }
-                    pending_u = u;
-                    pending_cnt = 1u;
                 }
             }
-        }
-        if (use_pipelined_s56_ && pending_cnt > 0u) {
-            exp_s5_done_[pending_u].val.fetch_add(pending_cnt, std::memory_order_release);
+            if (use_pipelined_s56_ && pending_cnt > 0u) {
+                exp_s5_done_[pending_u].val.fetch_add(pending_cnt, std::memory_order_release);
+            }
+        };
+        auto claim = [](PaddedAtomicU32& f) {
+            uint32_t z = 0u;
+            return f.val.load(std::memory_order_relaxed) == 0u &&
+                   f.val.compare_exchange_strong(z, 1u, std::memory_order_acq_rel);
+        };
+        if (!robust || (tid < kMaxClaimThreads && claim(s5_claim_[tid]))) {
+            run_s5_range(s5_start_[tid], s5_end_[tid]);
         }
 
         // Stage 5 dynamic steal tail (E-cores yield final <=4 chunks to P-cores to eliminate straggler tail!)
@@ -4522,6 +4627,12 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
             const uint32_t u = exec_s5_chunk(cid);
             if (use_pipelined_s56_) {
                 exp_s5_done_[u].val.fetch_add(1u, std::memory_order_release);
+            }
+        }
+
+        if (robust) {
+            for (uint32_t t = 0; t < active_t && t < kMaxClaimThreads; ++t) {
+                if (t != tid && s5_end_[t] > s5_start_[t] && claim(s5_claim_[t])) run_s5_range(s5_start_[t], s5_end_[t]);
             }
         }
 
@@ -4732,7 +4843,7 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
         };
 
         // Stage 6 static contiguous band + 16-row dynamic steal tail (with P-only final-tail guard)
-        if (s6_end_[tid] > s6_start_[tid]) {
+        if (s6_end_[tid] > s6_start_[tid] && (!robust || (tid < kMaxClaimThreads && claim(s6_claim_[tid])))) {
             exec_s6_range(s6_start_[tid], s6_end_[tid]);
         }
         while (true) {
@@ -4743,6 +4854,11 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
             const uint32_t r0 = next_work6_.fetch_add(16u, std::memory_order_relaxed);
             if (r0 >= job.hidden_size) break;
             exec_s6_range(r0, std::min(r0 + 16u, job.hidden_size));
+        }
+        if (robust) {
+            for (uint32_t t = 0; t < active_t && t < kMaxClaimThreads; ++t) {
+                if (t != tid && s6_end_[t] > s6_start_[t] && claim(s6_claim_[t])) exec_s6_range(s6_start_[t], s6_end_[t]);
+            }
         }
     }
 }

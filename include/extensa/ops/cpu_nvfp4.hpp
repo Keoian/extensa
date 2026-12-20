@@ -361,6 +361,10 @@ private:
     void worker_loop(uint32_t tid);
     void run_stage_slice(uint32_t tid, const Job& job);
     void dispatch_stage(int stage, uint32_t active_t = 0u);
+    bool try_join_epoch(uint64_t ep);
+    static constexpr uint64_t kJoinClosed = 1ull << 31;
+    static constexpr uint64_t kJoinRobust = 1ull << 30;
+    static constexpr uint64_t kJoinCountMask = (1ull << 30) - 1ull;
     void plan_v2_partitions(uint32_t num_unique, uint32_t hidden_size, uint32_t inter_size, uint32_t active_t);
     uint32_t select_hybrid_active_threads(uint32_t num_unique, bool& out_measure);
     void record_hybrid_probe_sample(uint32_t used_threads, double dt_ms, double bytes_gb);
@@ -404,6 +408,9 @@ private:
         std::atomic<uint32_t> val{0};
     };
     PaddedAtomicU32 exp_s5_done_[kMaxPipelinedExperts]{};
+    static constexpr uint32_t kMaxClaimThreads = 64u;
+    PaddedAtomicU32 s5_claim_[kMaxClaimThreads]{};
+    PaddedAtomicU32 s6_claim_[kMaxClaimThreads]{};
     std::vector<std::thread> workers_;
     std::thread::id init_thread_id_{};
 #ifndef _WIN32
@@ -424,6 +431,13 @@ private:
     alignas(64) std::atomic<uint32_t> xq_done_{0};
     alignas(64) std::atomic<uint32_t> phase5_done_{0};
     alignas(64) std::atomic<uint32_t> next_work6_{0};
+    // Robust dispatch (EXTENSA_CPU_POOL_ROBUST, default 1): stage 58 work is all dynamic and a worker must join the
+    // current epoch before it takes work; the caller waits only for workers that joined, so a worker the OS has
+    // descheduled no longer stalls the call. 2 = alternate per call (diagnostics). high 32 bits = epoch, bit 31 = closed.
+    alignas(64) std::atomic<uint64_t> join_state_{0};
+    uint32_t robust_mode_{1u};
+    uint64_t robust_calls_{0};
+    bool cur_robust_{false};
     std::mutex cv_mu_;
     std::condition_variable cv_;
 

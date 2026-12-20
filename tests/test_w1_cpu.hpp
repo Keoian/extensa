@@ -458,6 +458,35 @@ inline void run_w1_cpu_tests_and_microbench() {
             }
         }
 
+        // 4c2. Robust dispatch (EXTENSA_CPU_POOL_ROBUST=1: claimed static ranges + steal; 3: all dynamic; both with
+        // join-gated workers) is bit-identical to the static+steal partition: each output element is produced by
+        // one chunk with the same arithmetic.
+        {
+            for (uint32_t nu : {1u, 2u, kNumExp}) {
+                std::vector<float> o_leg(static_cast<size_t>(kBatch) * L.H, 0.0f);
+                for (const char* mode : {"0", "1", "3"}) {
+                    std::vector<float> o(static_cast<size_t>(kBatch) * L.H, 0.0f);
+                    ScopedEnvGuard g_rb("EXTENSA_CPU_POOL_ROBUST", mode);
+                    auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+                    auto& pool = *pool_storage;
+                    pool.init(0);
+                    for (int rep = 0; rep < 3; ++rep) {
+                        pool.run_grouped_misses(slots_ptr, u_off, u_cnt, nu, p_tok.data(), p_w.data(),
+                                                x_f32.data(), o.data(), kBatch, L.H, L.I,
+                                                L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
+                                                L.down_data_off, L.down_scale_off, L.meta_off);
+                    }
+                    pool.shutdown();
+                    if (mode[0] == '0') {
+                        o_leg = o;
+                    } else {
+                        EXTENSA_ASSERT(std::memcmp(o_leg.data(), o.data(), o.size() * sizeof(float)) == 0);
+                    }
+                }
+            }
+            std::printf("[CHECK] Robust pool dispatch (claimed ranges, all-dynamic) bit-identical to static partition (nu=1,2,%u)\n", kNumExp);
+        }
+
         // 4d. Prefill Stage 57 V2 vs V1 parity (FP32 and BF16->FP16, covering cnt=1,2,3,4,6,12 + preunpack!)
         {
             constexpr uint32_t kPfBatch = 24u;
