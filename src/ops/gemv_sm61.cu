@@ -2015,6 +2015,343 @@ gemv_mxfp8_staged_sm61_kernel(const uint8_t* __restrict__ w_data,
     }
 }
 
+// sm_61 shared expert for verify windows (EXTENSA_SHX=0 restores the kernels above).
+// The old gate_up kernel runs 8 rows per 256-thread block, with launch bounds that allow 1-4 blocks per SM, and
+// each warp waits for its weights after every x tile is staged (barrier, load, compute): 60-130 GB/s. Here the
+// weights and x of tile t+1 are loaded into registers while tile t is computed, and the block shape depends on
+// the batch. The down kernel computes 4 rows per warp, so each staged x value read from shared memory feeds
+// 4 rows, and its weights are loaded before x is staged.
+// Per (row, token) arithmetic is unchanged: lane l owns groups l + 32 t, d = fma chain over the 16 columns of a
+// group from 0, acc = fmaf(d, scale, acc) over t, the same warp_sum butterfly and the same SwiGLU expression.
+// The expert-gate tail block emulates the old 256-thread block (8 virtual warps) for the same summation order.
+template <int B, int R, int NW, int MINB>
+__global__ void __launch_bounds__(NW * 32, MINB)
+shared_gate_up_swiglu_gate_mxfp8_pf_sm61_kernel(const uint8_t* __restrict__ gate_w,
+                                                const uint8_t* __restrict__ gate_sc,
+                                                const uint8_t* __restrict__ up_w,
+                                                const uint8_t* __restrict__ up_sc,
+                                                const uint16_t* __restrict__ exp_gate_bf16,
+                                                const float* __restrict__ x_f32,
+                                                float* __restrict__ inter_f32,
+                                                float* __restrict__ gate_scalar,
+                                                uint32_t inter_size,
+                                                uint32_t hidden_size,
+                                                uint32_t n_gu_blocks) {
+    constexpr int NT = NW * 32;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (blockIdx.x == n_gu_blocks) {
+        __shared__ float s_g[B][8];
+        for (uint32_t vw = warp; vw < 8u; vw += NW) {
+            const uint32_t vt = vw * 32u + lane;
+            float acc[B];
+#pragma unroll
+            for (int i = 0; i < B; ++i) acc[i] = 0.f;
+            for (uint32_t k = vt * 4u; k < hidden_size; k += 256u * 4u) {
+                const uint2 wb = *reinterpret_cast<const uint2*>(exp_gate_bf16 + k);
+                const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.x));
+                const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.y));
+#pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    const float4 xv = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(b) * hidden_size + k);
+                    acc[b] = fmaf(w01.x, xv.x, fmaf(w01.y, xv.y, fmaf(w23.x, xv.z, fmaf(w23.y, xv.w, acc[b]))));
+                }
+            }
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                const float ws = warp_sum(acc[b]);
+                if (lane == 0u) s_g[b][vw] = ws;
+            }
+        }
+        __syncthreads();
+        if (tid < static_cast<uint32_t>(B)) {
+            float sum = 0.0f;
+#pragma unroll
+            for (uint32_t w = 0; w < 8u; ++w) sum += s_g[tid][w];
+            gate_scalar[tid] = sum;
+        }
+        return;
+    }
+    const uint32_t row0 = (blockIdx.x * NW + warp) * R;
+    const uint32_t n_kblk = hidden_size >> 5;
+    const uint32_t T = hidden_size >> 9;  // tiles of 32 groups x 16 columns
+    __shared__ float s_x[B][16][32];
+    constexpr int XPT = (B * 128 + NT - 1) / NT;
+    float4 xr[XPT];
+    uint4 wg[R], wu[R], ng[R], nu[R];
+    float sg[R], su[R], nsg[R], nsu[R];
+    auto load_w = [&](uint32_t t, uint4 (&g)[R], uint4 (&u)[R], float (&gs)[R], float (&us)[R]) {
+        const uint32_t kg = t * 32u + lane;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const size_t row = row0 + r;
+            g[r] = reinterpret_cast<const uint4*>(gate_w + row * hidden_size)[kg];
+            u[r] = reinterpret_cast<const uint4*>(up_w + row * hidden_size)[kg];
+            gs[r] = ue8m0_to_f32(gate_sc[row * n_kblk + (kg >> 1)]);
+            us[r] = ue8m0_to_f32(up_sc[row * n_kblk + (kg >> 1)]);
+        }
+    };
+    auto load_x = [&](uint32_t t) {
+#pragma unroll
+        for (int i = 0; i < XPT; ++i) {
+            const uint32_t idx = tid + i * NT;
+            if (idx < B * 128u) {
+                const uint32_t b = idx >> 7, rem = idx & 127u, g_loc = rem >> 2, j0 = (rem & 3u) << 2;
+                xr[i] = *reinterpret_cast<const float4*>(
+                    x_f32 + static_cast<size_t>(b) * hidden_size + (t * 32u + g_loc) * 16u + j0);
+            }
+        }
+    };
+    auto store_x = [&]() {
+#pragma unroll
+        for (int i = 0; i < XPT; ++i) {
+            const uint32_t idx = tid + i * NT;
+            if (idx < B * 128u) {
+                const uint32_t b = idx >> 7, rem = idx & 127u, g_loc = rem >> 2, j0 = (rem & 3u) << 2;
+                s_x[b][j0 + 0u][g_loc] = xr[i].x;
+                s_x[b][j0 + 1u][g_loc] = xr[i].y;
+                s_x[b][j0 + 2u][g_loc] = xr[i].z;
+                s_x[b][j0 + 3u][g_loc] = xr[i].w;
+            }
+        }
+    };
+    float g_acc[R][B], u_acc[R][B];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            g_acc[r][b] = 0.f;
+            u_acc[r][b] = 0.f;
+        }
+    load_w(0u, wg, wu, sg, su);
+    load_x(0u);
+    store_x();
+    __syncthreads();
+    for (uint32_t t = 0; t < T; ++t) {
+        const bool more = (t + 1u < T);
+        if (more) {
+            load_w(t + 1u, ng, nu, nsg, nsu);
+            load_x(t + 1u);
+        }
+        float dg[R][B], du[R][B];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                dg[r][b] = 0.f;
+                du[r][b] = 0.f;
+            }
+#pragma unroll
+        for (int jp = 0; jp < 8; ++jp) {
+            float2 pg[R], pu[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint32_t wgw = (jp < 2) ? wg[r].x : (jp < 4) ? wg[r].y : (jp < 6) ? wg[r].z : wg[r].w;
+                const uint32_t wuw = (jp < 2) ? wu[r].x : (jp < 4) ? wu[r].y : (jp < 6) ? wu[r].z : wu[r].w;
+                pg[r] = fp8x2_to_f32x2(static_cast<uint16_t>((jp & 1) ? (wgw >> 16) : (wgw & 0xFFFFu)));
+                pu[r] = fp8x2_to_f32x2(static_cast<uint16_t>((jp & 1) ? (wuw >> 16) : (wuw & 0xFFFFu)));
+            }
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                const float x0 = s_x[b][2 * jp][lane], x1 = s_x[b][2 * jp + 1][lane];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    dg[r][b] = fmaf(pg[r].y, x1, fmaf(pg[r].x, x0, dg[r][b]));
+                    du[r][b] = fmaf(pu[r].y, x1, fmaf(pu[r].x, x0, du[r][b]));
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                g_acc[r][b] = fmaf(dg[r][b], sg[r], g_acc[r][b]);
+                u_acc[r][b] = fmaf(du[r][b], su[r], u_acc[r][b]);
+            }
+        if (more) {
+            __syncthreads();
+            store_x();
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                wg[r] = ng[r];
+                wu[r] = nu[r];
+                sg[r] = nsg[r];
+                su[r] = nsu[r];
+            }
+            __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float gv = warp_sum(g_acc[r][b]);
+            const float uv = warp_sum(u_acc[r][b]);
+            if (lane == 0u) inter_f32[static_cast<size_t>(b) * inter_size + row0 + r] = (gv / (1.0f + expf(-gv))) * uv;
+        }
+}
+
+// Shared expert down for cols == 512 (one tile: lane == group), R rows per warp, f32 input.
+template <int B, int R, int NW>
+__global__ void __launch_bounds__(NW * 32)
+gemv_mxfp8_512_rows_pf_sm61_kernel(const uint8_t* __restrict__ w_data,
+                                   const uint8_t* __restrict__ w_scales,
+                                   const float* __restrict__ x_f32,
+                                   float* __restrict__ y,
+                                   uint32_t rows) {
+    constexpr int NT = NW * 32;
+    constexpr uint32_t cols = 512u;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row0 = (blockIdx.x * NW + warp) * R;
+    __shared__ float s_x[B][16][32];
+    uint4 w[R];
+    float sc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const size_t row = row0 + r;
+        w[r] = reinterpret_cast<const uint4*>(w_data + row * cols)[lane];
+        sc[r] = ue8m0_to_f32(w_scales[row * (cols >> 5) + (lane >> 1)]);
+    }
+    for (uint32_t idx = tid; idx < B * 128u; idx += NT) {
+        const uint32_t b = idx >> 7, rem = idx & 127u, g_loc = rem >> 2, j0 = (rem & 3u) << 2;
+        const float4 xv = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(b) * cols + g_loc * 16u + j0);
+        s_x[b][j0 + 0u][g_loc] = xv.x;
+        s_x[b][j0 + 1u][g_loc] = xv.y;
+        s_x[b][j0 + 2u][g_loc] = xv.z;
+        s_x[b][j0 + 3u][g_loc] = xv.w;
+    }
+    __syncthreads();
+    float d[R][B];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int b = 0; b < B; ++b) d[r][b] = 0.f;
+#pragma unroll
+    for (int jp = 0; jp < 8; ++jp) {
+        float2 p[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint32_t ww = (jp < 2) ? w[r].x : (jp < 4) ? w[r].y : (jp < 6) ? w[r].z : w[r].w;
+            p[r] = fp8x2_to_f32x2(static_cast<uint16_t>((jp & 1) ? (ww >> 16) : (ww & 0xFFFFu)));
+        }
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float x0 = s_x[b][2 * jp][lane], x1 = s_x[b][2 * jp + 1][lane];
+#pragma unroll
+            for (int r = 0; r < R; ++r) d[r][b] = fmaf(p[r].y, x1, fmaf(p[r].x, x0, d[r][b]));
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float s = warp_sum(fmaf(d[r][b], sc[r], 0.0f));
+            if (lane == 0u) y[static_cast<size_t>(b) * rows + row0 + r] = s;
+        }
+}
+
+// Same down product with a runtime token loop (B >= 4): the unrolled B x R kernel above is large, and on sm_61
+// its instructions are refetched after the weight stream evicts them from L2, which cost more than the loop.
+template <int R, int NW>
+__global__ void __launch_bounds__(NW * 32)
+gemv_mxfp8_512_rows_loop_sm61_kernel(const uint8_t* __restrict__ w_data,
+                                     const uint8_t* __restrict__ w_scales,
+                                     const float* __restrict__ x_f32,
+                                     float* __restrict__ y,
+                                     uint32_t rows,
+                                     uint32_t batch) {
+    constexpr int NT = NW * 32;
+    constexpr uint32_t cols = 512u;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row0 = (blockIdx.x * NW + warp) * R;
+    __shared__ float s_x[8][16][32];
+    uint4 w[R];
+    float sc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const size_t row = row0 + r;
+        w[r] = reinterpret_cast<const uint4*>(w_data + row * cols)[lane];
+        sc[r] = ue8m0_to_f32(w_scales[row * (cols >> 5) + (lane >> 1)]);
+    }
+    for (uint32_t idx = tid; idx < batch * 128u; idx += NT) {
+        const uint32_t b = idx >> 7, rem = idx & 127u, g_loc = rem >> 2, j0 = (rem & 3u) << 2;
+        const float4 xv = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(b) * cols + g_loc * 16u + j0);
+        s_x[b][j0 + 0u][g_loc] = xv.x;
+        s_x[b][j0 + 1u][g_loc] = xv.y;
+        s_x[b][j0 + 2u][g_loc] = xv.z;
+        s_x[b][j0 + 3u][g_loc] = xv.w;
+    }
+    float wv[R][16];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const uint32_t ws[4] = {w[r].x, w[r].y, w[r].z, w[r].w};
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float2 a = fp8x2_to_f32x2(static_cast<uint16_t>(ws[q] & 0xFFFFu));
+            const float2 c = fp8x2_to_f32x2(static_cast<uint16_t>(ws[q] >> 16));
+            wv[r][4 * q + 0] = a.x;
+            wv[r][4 * q + 1] = a.y;
+            wv[r][4 * q + 2] = c.x;
+            wv[r][4 * q + 3] = c.y;
+        }
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (uint32_t b = 0; b < batch; ++b) {
+        float d[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) d[r] = 0.f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const float xv = s_x[b][j][lane];
+#pragma unroll
+            for (int r = 0; r < R; ++r) d[r] = fmaf(wv[r][j], xv, d[r]);
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float sum = warp_sum(fmaf(d[r], sc[r], 0.0f));
+            if (lane == 0u) y[static_cast<size_t>(b) * rows + row0 + r] = sum;
+        }
+    }
+}
+
+// EXTENSA_SHX=0 restores the old sm_61 shared expert kernels (A/B switch; outputs are identical).
+static bool shx_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_SHX");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    return on;
+}
+
+// Block shapes from a GTX 1070 kernel bench (weights rotated through DRAM, instruction caches flushed before
+// each call as in the engine): gate_up <R1, NW4, 6 blocks/SM> up to B3, <R1, NW8, 3> at B4-6, <R1, NW8, 2> at
+// B7-8; down 4 rows per warp, unrolled (4 warps at B1, 8 at B2-3), runtime token loop from B4.
+template <int B>
+static void launch_shared_expert_mxfp8_pf_sm61(const MxFp8Matrix& gate_w, const MxFp8Matrix& up_w, const MxFp8Matrix& down_w,
+                                               const uint16_t* exp_gate_bf16, const float* x, float* inter_f32,
+                                               float* out, float* gate_scalar, cudaStream_t cs) {
+    constexpr int GNW = (B <= 3) ? 4 : 8;
+    constexpr int GMB = (B <= 3) ? 6 : ((B <= 6) ? 3 : 2);
+    const uint32_t n_gu = gate_w.rows / static_cast<uint32_t>(GNW);
+    shared_gate_up_swiglu_gate_mxfp8_pf_sm61_kernel<B, 1, GNW, GMB><<<n_gu + 1u, GNW * 32, 0, cs>>>(
+        gate_w.data, gate_w.scales, up_w.data, up_w.scales, exp_gate_bf16, x, inter_f32, gate_scalar,
+        gate_w.rows, gate_w.cols, n_gu);
+    if constexpr (B <= 3) {
+        constexpr int DNW = (B == 1) ? 4 : 8;
+        gemv_mxfp8_512_rows_pf_sm61_kernel<B, 4, DNW><<<down_w.rows / (4u * DNW), DNW * 32, 0, cs>>>(
+            down_w.data, down_w.scales, inter_f32, out, down_w.rows);
+    } else {
+        gemv_mxfp8_512_rows_loop_sm61_kernel<4, 8><<<down_w.rows / 32u, 256, 0, cs>>>(
+            down_w.data, down_w.scales, inter_f32, out, down_w.rows, static_cast<uint32_t>(B));
+    }
+}
+
 // =============================================================================
 // sm_61 Pure-FP32 & __dp4a Sector-Coalesced Batched NVFP4 & Q6Block1024 Kernels
 // =============================================================================
@@ -3578,6 +3915,8 @@ bool shared_expert_fused_mxfp8_batch_sm61(const MxFp8Matrix& gate_w,
     const uint32_t n_gu_blocks = (gate_w.rows + 7u) / 8u;
     const uint32_t n_dn_blocks = (down_w.rows + 7u) / 8u;
     const bool use_f32_inter = (2u * gate_w.rows <= gate_w.cols);
+    const bool use_pf = shx_enabled() && (gate_w.cols % 512u) == 0u && (gate_w.rows % 8u) == 0u &&
+                        down_w.cols == 512u && (down_w.rows % 32u) == 0u;
     for (uint32_t off = 0u; off < batch; off += 8u) {
         const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
         const float* xb = x_dev + static_cast<size_t>(off) * gate_w.cols;
@@ -3593,7 +3932,20 @@ bool shared_expert_fused_mxfp8_batch_sm61(const MxFp8Matrix& gate_w,
                 gate_w.data, gate_w.scales, up_w.data, up_w.scales, expert_gate_bf16,
                 xb, if16_b, f32_out, gb, gate_w.rows, gate_w.cols, n_gu_blocks);
         };
-        if (use_f32_inter) {
+        if (use_f32_inter && use_pf) {
+            auto* inter_f32 = reinterpret_cast<float*>(xf16_b);
+            switch (b) {
+                case 1: launch_shared_expert_mxfp8_pf_sm61<1>(gate_w, up_w, down_w, expert_gate_bf16, xb, inter_f32, ob, gb, cs); break;
+                case 2: launch_shared_expert_mxfp8_pf_sm61<2>(gate_w, up_w, down_w, expert_gate_bf16, xb, inter_f32, ob, gb, cs); break;
+                case 3: launch_shared_expert_mxfp8_pf_sm61<3>(gate_w, up_w, down_w, expert_gate_bf16, xb, inter_f32, ob, gb, cs); break;
+                case 4: launch_shared_expert_mxfp8_pf_sm61<4>(gate_w, up_w, down_w, expert_gate_bf16, xb, inter_f32, ob, gb, cs); break;
+                case 5: launch_shared_expert_mxfp8_pf_sm61<5>(gate_w, up_w, down_w, expert_gate_bf16, xb, inter_f32, ob, gb, cs); break;
+                case 6: launch_shared_expert_mxfp8_pf_sm61<6>(gate_w, up_w, down_w, expert_gate_bf16, xb, inter_f32, ob, gb, cs); break;
+                case 7: launch_shared_expert_mxfp8_pf_sm61<7>(gate_w, up_w, down_w, expert_gate_bf16, xb, inter_f32, ob, gb, cs); break;
+                default: launch_shared_expert_mxfp8_pf_sm61<8>(gate_w, up_w, down_w, expert_gate_bf16, xb, inter_f32, ob, gb, cs); break;
+            }
+            launch_f32_to_f16_vec(xb, xf16_b, slice_x, cs);
+        } else if (use_f32_inter) {
             auto* inter_f32 = reinterpret_cast<float*>(xf16_b);
             switch (b) {
                 case 1: launch_gu(std::integral_constant<int, 1>{}, inter_f32); break;
