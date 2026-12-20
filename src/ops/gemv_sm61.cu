@@ -3909,7 +3909,9 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
     // ShiftLoad=true when hidden % 512 == 0 (every gate_up g-tile is a full 32 groups):
     // shift/mask instead of runtime div/mod in the smem-load loops; bit-identical, +12% (GTX 1070 kernel bench).
     const bool gu_shift = (hidden_size % 512u) == 0u;
-    const bool pf_halve = moe_pf_halve_enabled();
+    // Prefill only: verify windows (batch 9..16, 1-4 tokens per expert) run the halving kernels ~10% slower
+    // (GTX 1070 bench: gate_up x0.90 at 1-4 tokens per expert, break-even ~5, x1.2 from 64), so they keep the old ones.
+    const bool pf_halve = batch >= 64u && moe_pf_halve_enabled();
 #define SM61_LAUNCH_GATE_UP_H(SOFT, TC, SL, H)                                                       \
     nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel<SOFT, TC, SL, H><<<grid_gu, 256u, 0, cs>>>(            \
         unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,                               \
