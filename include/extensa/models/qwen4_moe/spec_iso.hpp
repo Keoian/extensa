@@ -99,6 +99,11 @@ struct SpecTraceRound {
     float cexp[kSpecTraceSlots]{};   // sum q^2
     float calq[kSpecTraceSlots]{};   // SpecCostModel::calibrated_slot_prob before this round
     float ratio[kSpecTraceSlots]{};  // min(1, p/q) from the verify kernel, -1 when absent
+    int32_t tok[kSpecTraceSlots]{};  // drafted token ids
+    uint32_t ml_anchor{0u};          // longest suffix of history + anchor that occurs earlier in the history (SAM)
+    uint32_t ml[kSpecTraceSlots]{};  // same, after appending drafts 0..j
+    float top1[kSpecTraceSlots]{};   // sampled: max prob of slot j's sampling distribution (else -1)
+    float ent[kSpecTraceSlots]{};    // sampled: entropy of slot j's distribution (else -1)
 };
 
 class SpecTrace {

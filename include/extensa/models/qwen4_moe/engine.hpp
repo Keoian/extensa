@@ -866,6 +866,9 @@ private:
     void sam_extend(int32_t tok, int32_t pos);
     bool sam_query_longest_suffix(int32_t anchor_tok, int32_t& out_match_pos, uint32_t& out_match_len) const;
     bool sam_query_suffix_after(int32_t anchor_tok, int32_t next_tok, int32_t& out_match_pos, uint32_t& out_match_len) const;
+    // Longest suffix of history + anchor (+ toks[0..j]) that occurs earlier in the history: out_ml_anchor, out_ml[j].
+    void sam_match_lengths(int32_t anchor_tok, const int32_t* toks, uint32_t n, uint32_t& out_ml_anchor,
+                           uint32_t* out_ml) const;
     void ngram_clear();
     void ngram_index_range(size_t begin_idx, size_t end_idx);
     void ngram_rebuild();

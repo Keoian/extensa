@@ -160,6 +160,11 @@ SpecTrace::SpecTrace() {
         for (const char* nm : {"dp", "conf", "cexp", "calq", "ratio"}) {
             for (uint32_t j = 0u; j < kSpecTraceSlots; ++j) h += "," + std::string(nm) + std::to_string(j);
         }
+        for (uint32_t j = 0u; j < kSpecTraceSlots; ++j) h += ",tok" + std::to_string(j);
+        h += ",mla";
+        for (const char* nm : {"ml", "top1", "ent"}) {
+            for (uint32_t j = 0u; j < kSpecTraceSlots; ++j) h += "," + std::string(nm) + std::to_string(j);
+        }
         h += "\n";
         std::fwrite(h.data(), 1, h.size(), file_);
     }
@@ -178,6 +183,20 @@ void SpecTrace::write(const SpecTraceRound& r) {
                           r.n_draft, r.matched, r.win_branch, r.eos, r.verify_ms, r.cpu_ms, r.draft_ms, r.cm_draft_ms,
                           r.cm_fixed_ms, r.cm_var_ms);
     for (const float* arr : {r.dp, r.conf, r.cexp, r.calq, r.ratio}) {
+        for (uint32_t j = 0u; j < kSpecTraceSlots && n > 0 && n < static_cast<int>(sizeof(buf)) - 16; ++j) {
+            n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), ",%.4f", arr[j]);
+        }
+    }
+    for (uint32_t j = 0u; j < kSpecTraceSlots && n > 0 && n < static_cast<int>(sizeof(buf)) - 16; ++j) {
+        n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), ",%d", r.tok[j]);
+    }
+    if (n > 0 && n < static_cast<int>(sizeof(buf)) - 16) {
+        n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), ",%u", r.ml_anchor);
+    }
+    for (uint32_t j = 0u; j < kSpecTraceSlots && n > 0 && n < static_cast<int>(sizeof(buf)) - 16; ++j) {
+        n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), ",%u", r.ml[j]);
+    }
+    for (const float* arr : {r.top1, r.ent}) {
         for (uint32_t j = 0u; j < kSpecTraceSlots && n > 0 && n < static_cast<int>(sizeof(buf)) - 16; ++j) {
             n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), ",%.4f", arr[j]);
         }
