@@ -1,4 +1,5 @@
 #include "ops_common.cuh"
+#include "extensa/core/env_once.hpp"
 #include "../../ops/gemv_common.cuh"
 #include "extensa/ops/q8_per32.cuh"
 
@@ -2919,7 +2920,7 @@ bool hc_cluster4_supported() {
 bool fuse_router_hc_enabled() {
     const int ov = g_fuse_router_hc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_FUSE_ROUTER_HC");
+    const char* env = EXTENSA_ENV("EXTENSA_FUSE_ROUTER_HC");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return true;
 }

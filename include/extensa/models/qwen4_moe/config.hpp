@@ -1,6 +1,7 @@
 #pragma once
 
 #include "extensa/core/memory.hpp"
+#include "extensa/core/env_once.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
 
 #include <cstdint>
@@ -47,7 +48,7 @@ struct DenseNvfp4Policy {
 };
 
 inline bool vram_reclaim_enabled() {
-    if (const char* v = std::getenv("EXTENSA_VRAM_RECLAIM"); v != nullptr && v[0] != '\0') {
+    if (const char* v = EXTENSA_ENV("EXTENSA_VRAM_RECLAIM"); v != nullptr && v[0] != '\0') {
         return std::atoi(v) != 0;
     }
     return true;
@@ -56,21 +57,21 @@ inline bool vram_reclaim_enabled() {
 // Opt-in dense weight compression (router_gate BF16->Q6_32, hc.up FP8->Q6_256).
 // Kept OFF by default to preserve zero-KLD exact routing and native FP8-TC 1-launch decode HC.
 inline bool vram_reclaim_weights_enabled() {
-    if (const char* v = std::getenv("EXTENSA_VRAM_RECLAIM_WEIGHTS"); v != nullptr && v[0] != '\0') {
+    if (const char* v = EXTENSA_ENV("EXTENSA_VRAM_RECLAIM_WEIGHTS"); v != nullptr && v[0] != '\0') {
         return std::atoi(v) != 0;
     }
     return false;
 }
 
 inline bool cache_policy_v2_enabled() {
-    if (const char* v = std::getenv("EXTENSA_CACHE_POLICY_V2"); v != nullptr && v[0] != '\0') {
+    if (const char* v = EXTENSA_ENV("EXTENSA_CACHE_POLICY_V2"); v != nullptr && v[0] != '\0') {
         return std::atoi(v) != 0;
     }
     return true;
 }
 
 inline bool df2_kv_int8_enabled() {
-    if (const char* v = std::getenv("EXTENSA_DF2_KV_INT8"); v != nullptr && v[0] != '\0') {
+    if (const char* v = EXTENSA_ENV("EXTENSA_DF2_KV_INT8"); v != nullptr && v[0] != '\0') {
         return std::atoi(v) != 0;
     }
     return vram_reclaim_enabled();
@@ -79,7 +80,7 @@ inline bool df2_kv_int8_enabled() {
 // Lossless 6-bit offset-packed UE4M3 scales for routed NVFP4 experts (EXTENSA_SC6_SCALES=1 default).
 // Saves 48 KiB/expert (-480 MiB host RAM, +92..95 VRAM cache slots on 8 GB GPUs) with 0.0000 KLD!
 inline bool sc6_scales_enabled() {
-    if (const char* v = std::getenv("EXTENSA_SC6_SCALES"); v != nullptr && v[0] != '\0') {
+    if (const char* v = EXTENSA_ENV("EXTENSA_SC6_SCALES"); v != nullptr && v[0] != '\0') {
         return std::atoi(v) != 0;
     }
     return true;

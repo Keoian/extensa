@@ -5174,8 +5174,24 @@ bool gemv_q6_batch_sm61(const Q6Matrix& w,
             int32_t* xsum16 = nullptr;
             float* xsc32 = nullptr;
             std::string scratch_err;
+            // A producer (EXTENSA_GDN_Q8_FUSE: the GDN norm-gate kernel) may already have written x's Q6-GEMV int8 form.
+            const bool preq = (off == 0u && b == batch) && take_prequant(xb, b, w.cols, 1u);
             if (w.cols <= kSm61Q8MaxCols && sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) {
-                quantize_x_q8_sm61_kernel<<<dim3(w.cols >> 5, b), 32u, 0, cs>>>(xb, xq8, xsum16, xsc32, w.cols);
+                if (!preq) {
+                    quantize_x_q8_sm61_kernel<<<dim3(w.cols >> 5, b), 32u, 0, cs>>>(xb, xq8, xsum16, xsc32, w.cols);
+                } else if (exact_check_on() && g_dbg_cnt != nullptr) {
+                    // EXTENSA_EXACT_CHECK=1: the skipped quantize into a shadow buffer, compared with the producer's bytes.
+                    static uint8_t* sh = nullptr;
+                    if (sh == nullptr) sh = static_cast<uint8_t*>(debug_pool_alloc(160u << 10));
+                    if (sh != nullptr) {
+                        int32_t* sh_s16 = reinterpret_cast<int32_t*>(sh + (96u << 10));
+                        float* sh_sc = reinterpret_cast<float*>(sh + (128u << 10));
+                        quantize_x_q8_sm61_kernel<<<dim3(w.cols >> 5, b), 32u, 0, cs>>>(xb, sh, sh_s16, sh_sc, w.cols);
+                        debug_cmp_words(sh, xq8, b * w.cols / 4u, cs);
+                        debug_cmp_words(sh_s16, xsum16, b * (w.cols >> 4), cs);
+                        debug_cmp_words(sh_sc, xsc32, b * (w.cols >> 5), cs);
+                    }
+                }
                 const cudaError_t qe = cudaGetLastError();
                 if (qe != cudaSuccess) {
                     err = std::string("quantize_x_q8_sm61 launch: ") + cudaGetErrorString(qe);

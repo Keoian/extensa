@@ -1,4 +1,5 @@
 #include "extensa/core/auto_config.hpp"
+#include "extensa/core/env_once.hpp"
 #include "extensa/core/expert_store.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/core/memory.hpp"
@@ -1693,6 +1694,15 @@ int cmd_serve_inkling2(const std::string& model_dir,
 }  // namespace
 
 int main(int argc, char** argv) {
+    {
+        // Per-layer / per-round switches (EXTENSA_ENV) are read once: this binary never changes its environment.
+        // EXTENSA_ENV_CACHE_ALL=0 (or EXTENSA_ENV_PER_ROUND=1) reads them on every call, as before.
+        const char* pr = std::getenv("EXTENSA_ENV_PER_ROUND");
+        const char* ca = std::getenv("EXTENSA_ENV_CACHE_ALL");
+        const bool off = (pr != nullptr && pr[0] != '\0' && std::atoi(pr) != 0) ||
+                         (ca != nullptr && ca[0] != '\0' && std::atoi(ca) == 0);
+        extensa::env_cache_flag().store(!off, std::memory_order_relaxed);
+    }
     if (argc < 3) {
         print_usage();
         return 2;

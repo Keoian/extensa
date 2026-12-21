@@ -794,6 +794,11 @@ private:
     // Start reading the next verify anchor's PLE rows into the RAM row cache on ple_worker_ while the drafter runs
     // (EXTENSA_PLE_ANCHOR_PREFETCH=0 disables). Every main-thread PLE user calls ple_anchor_prefetch_wait() first.
     void ple_anchor_prefetch_submit(int32_t anchor_tok);
+    // Verify prologue steps that do not depend on the drafted tokens, run while the draft graph executes
+    // (EXTENSA_PRE_VERIFY_HOOK=0 disables). forward_chunk() repeats them; they are no-ops when already done.
+    void pre_verify_during_draft();
+    bool sync_expert_map_for_verify(bool verify_mode, std::string& err, bool allow_block);
+    std::string pre_verify_err_;
     bool ple_anchor_prefetch_wait(std::string& err);
     bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready = false);
     bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready = false,

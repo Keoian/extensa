@@ -331,6 +331,10 @@ public:
     // Flush any deferred commit before non-draft paths (SAM-skip, checkpoint save, single-token decode).
     bool flush_pending_commit(void* stream, std::string& err);
     bool has_pending_commit() const { return pending_commit_.count > 0u; }
+    // Host work run by draft() after the draft graph is launched and before it waits for it (the GPU is busy then).
+    // Set by the caller around one draft() call; nullptr = none.
+    using WaitHookFn = void (*)(void* ctx);
+    void set_wait_hook(WaitHookFn fn, void* ctx) { wait_hook_fn_ = fn; wait_hook_ctx_ = ctx; }
     // Commit `count` (<= 32) tap rows from an external device buffer `[count, NT, H]` into KV ring.
     bool commit_from_taps(const float* taps_dev, uint32_t count, int32_t pos0, void* stream, std::string& err);
 
@@ -457,6 +461,8 @@ private:
     };
 
     DFlash2Config cfg_{};
+    WaitHookFn wait_hook_fn_{nullptr};
+    void* wait_hook_ctx_{nullptr};
     bool loaded_{false};
     bool nvfp4_all_active_{false};
     double load_sec_{0.0};

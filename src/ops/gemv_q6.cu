@@ -1,4 +1,5 @@
 #include "gemv_common.cuh"
+#include "extensa/core/env_once.hpp"
 #include "extensa/ops/gemm.hpp"
 #include "extensa/ops/l2.cuh"
 
@@ -7745,7 +7746,7 @@ q6_screen_r2_rescore_topk_kernel(const Q6Hi3ScreenBlock1024Pod* __restrict__ p0_
 }  // namespace
 
 bool screened_lmhead_enabled() {
-    const char* env = std::getenv("EXTENSA_SCREENED_LMHEAD");
+    const char* env = EXTENSA_ENV("EXTENSA_SCREENED_LMHEAD");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -7754,7 +7755,7 @@ bool screened_lmhead_enabled() {
 
 bool screened_lmhead_topk_enabled() {
     if (!screened_lmhead_enabled()) return false;
-    const char* env = std::getenv("EXTENSA_SCREENED_LMHEAD_TOPK");
+    const char* env = EXTENSA_ENV("EXTENSA_SCREENED_LMHEAD_TOPK");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -9153,7 +9154,7 @@ bool lm_head_screen_topk_logprobs_batch(const Screen2BitMatrix& screen,
 bool hc_1launch_enabled() {
     const int ov = g_hc_1launch_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_HC_1LAUNCH");
+    const char* env = EXTENSA_ENV("EXTENSA_HC_1LAUNCH");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -9167,7 +9168,7 @@ void hc_1launch_set_override(int mode) {
 bool lmhead_r2_enabled() {
     const int ov = g_lmhead_r2_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_LMHEAD_R2");
+    const char* env = EXTENSA_ENV("EXTENSA_LMHEAD_R2");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -9181,7 +9182,7 @@ void lmhead_r2_set_override(int mode) {
 bool lmhead_lo2_inc_enabled() {
     const int ov = g_lmhead_lo2_inc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_LMHEAD_LO2_INC");
+    const char* env = EXTENSA_ENV("EXTENSA_LMHEAD_LO2_INC");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
@@ -9195,7 +9196,7 @@ bool hc_up_fp8tc_enabled() {
     if (cc < 89) return false;
     const int ov = g_hc_up_fp8tc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_HC_UP_FP8TC");
+    const char* env = EXTENSA_ENV("EXTENSA_HC_UP_FP8TC");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
@@ -9207,7 +9208,7 @@ void hc_up_fp8tc_set_override(int mode) {
 bool stream_hints_enabled() {
     const int ov = g_stream_hints_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_STREAM_HINTS");
+    const char* env = EXTENSA_ENV("EXTENSA_STREAM_HINTS");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
@@ -9219,7 +9220,7 @@ void stream_hints_set_override(int mode) {
 bool q6_fuse_inputs_enabled() {
     const int ov = g_q6_fuse_inputs_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_Q6_FUSE_INPUTS");
+    const char* env = EXTENSA_ENV("EXTENSA_Q6_FUSE_INPUTS");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return true;
 }
@@ -9232,7 +9233,7 @@ bool pdl_v2_enabled() {
     if (!::extensa::pdl_enabled()) return false;
     const int ov = g_pdl_v2_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_PDL_V2");
+    const char* env = EXTENSA_ENV("EXTENSA_PDL_V2");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return current_device_cc() >= 120;
 }
@@ -9244,7 +9245,7 @@ void pdl_v2_set_override(int mode) {
 bool redux_f32_enabled() {
     const int ov = g_redux_f32_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_REDUX_F32");
+    const char* env = EXTENSA_ENV("EXTENSA_REDUX_F32");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
@@ -9256,7 +9257,7 @@ void redux_f32_set_override(int mode) {
 bool lmhead_cluster_enabled() {
     const int ov = g_lmhead_cluster_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_LMHEAD_CLUSTER");
+    const char* env = EXTENSA_ENV("EXTENSA_LMHEAD_CLUSTER");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
@@ -9268,7 +9269,7 @@ void lmhead_cluster_set_override(int mode) {
 bool hc_wave_align_enabled() {
     const int ov = g_hc_wave_align_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_HC_WAVE_ALIGN");
+    const char* env = EXTENSA_ENV("EXTENSA_HC_WAVE_ALIGN");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }

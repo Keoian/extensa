@@ -414,7 +414,11 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
                               bool write_state = true,
                               float* raw_out_scratch_dev = nullptr,
                               uint32_t branch_split = 0u,
-                              TreeSpecDesc tree = {});
+                              TreeSpecDesc tree = {},
+                              uint8_t* q8_out = nullptr,      // EXTENSA_GDN_Q8_FUSE: Q6-GEMV int8 form of out_dev
+                              int32_t* q8_sum16 = nullptr,
+                              float* q8_sc = nullptr,
+                              bool* q8_written = nullptr);   // set when the norm-gate kernel wrote q8_out
 
 // Single-launch 4-CTA/head ReplaySSM deferred commit across ALL `num_gdn_layers` contiguous FP32 GDN states!
 // Grid: (4 * h_v, num_gdn_layers) = 3,840 blocks of (32, 4) threads -> 100% coalesced 128B warp loads/stores,
