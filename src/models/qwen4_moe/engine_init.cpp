@@ -166,6 +166,10 @@ Qwen4Engine::~Qwen4Engine() {
 }
 
 void Qwen4Engine::release() {
+    {
+        std::string ignore_err;
+        (void) ple_anchor_prefetch_wait(ignore_err);  // the worker writes the PLE row cache
+    }
     if (commit_stream_) {
         std::string ignore_err;
         (void) cuda_stream_sync(commit_stream_, ignore_err);
@@ -211,6 +215,7 @@ void Qwen4Engine::release() {
     if (h_pinned_block_) {
         cuda_free_pinned_small(h_pinned_block_);
         h_pinned_block_ = nullptr;
+        d_pinned_map_ = nullptr;
     }
     if (h_mega_pinned_) {
         cuda_free_pinned_small(h_mega_pinned_);
@@ -827,6 +832,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     const uint64_t pinned_total = (1ull << 20) + kPromoRing * slot_bytes;
     if (!cuda_alloc_pinned_small(h_pinned_block_, pinned_total, err)) return false;
     auto* hb = static_cast<uint8_t*>(h_pinned_block_);
+    d_pinned_map_ = nullptr;
+    if (const char* zc = std::getenv("EXTENSA_ZC_SMALL"); !(zc != nullptr && zc[0] == '0' && zc[1] == '\0')) {
+        void* dp = nullptr;
+        if (cuda_host_device_pointer(h_pinned_block_, dp)) d_pinned_map_ = static_cast<uint8_t*>(dp);
+    }
     h_router_ids_ = reinterpret_cast<int32_t*>(hb);
     h_router_weights_ = reinterpret_cast<float*>(hb + 256);
     h_argmax_id_ = reinterpret_cast<int32_t*>(hb + 512);

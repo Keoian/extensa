@@ -134,6 +134,9 @@ struct SpecCostModel {
     float lin_s1{0.0f}, lin_sw{0.0f}, lin_sww{0.0f}, lin_st{0.0f}, lin_swt{0.0f};
     void lin_observe(uint32_t W, float step_ms);
     float step_ms_linear(uint32_t W) const;
+    // EXTENSA_SPEC_LIN_PRIOR_SCALE (default 1): scale the prior line to the observed step-time level (see step_ms_linear).
+    static bool lin_prior_scaled_enabled();
+    bool lin_prior_scaled{lin_prior_scaled_enabled()};
 
     // EXTENSA_SPEC_COST_LINEAR (default 0): 1 = choose_verify_window prices W with step_ms_linear, not predict_step_ms.
     static bool linear_cost_enabled();
@@ -288,7 +291,7 @@ bool causal_alpha_fix_enabled();       // EXTENSA_CAUSAL_ALPHA_FIX (default 1): 
 bool no_det_branch_b_stoch_enabled();  // EXTENSA_NO_DET_BRANCH_B_STOCH (default 1): disable 1-tok det Branch B at T>0
 bool dual_shaping_ema_enabled();       // EXTENSA_DUAL_SHAPING_EMA (default 1): 7-warp EMA alongside DRAFT_SHAPING=1
 bool suffix_stoch_guard_enabled();     // EXTENSA_SUFFIX_STOCH_GUARD (default 1): guard T>0 suffix hijack + isolate cost model
-bool ple_early_submit_enabled();       // EXTENSA_PLE_EARLY_SUBMIT (default 1): async PLE io_uring submit before Layer 0
+bool ple_early_submit_enabled();       // EXTENSA_PLE_EARLY_SUBMIT (default 1 on Windows, else 0): async PLE submit before Layer 0
 bool df2_specvocab_enabled();          // EXTENSA_DF2_SPECVOCAB (default 0): use Clustered CS SpecVocab for DFlash2 draft lm_head
 
 class DFlash2Drafter {
@@ -866,7 +869,8 @@ bool moe_router_top8_and_plan_batch(const float* logits_dev,
                                     uint32_t* out_num_unique_hits_dev,
                                     void* stream,
                                     std::string& err,
-                                    bool pack_weights_after_ids = false);
+                                    bool pack_weights_after_ids = false,
+                                    void* packed_mirror_dev = nullptr);
 
 // 3. Fused MoE Combine (GPU hits + optional CPU misses + gated shared expert) + HC Post-Residual + Optional Next RMSNorm.
 //    Replaces add_gated_shared_batch + gr_post_residual[_rmsnorm] across 40 layers (-40 launches, eliminates d_b_block_out_ R/W).
@@ -888,6 +892,11 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
                                        void* stream,
                                        std::string& err,
                                        bool cpu_out_f16 = false);
+
+// Small in-stream copy done by a kernel instead of the copy engine; either side may be mapped pinned host memory.
+// Byte-exact. Pointers and size must be 16-byte aligned. On sm_61/WDDM a 512 B D2H or 12 KB H2D costs ~15-17 us of
+// stream time through the copy engine and ~5-7 us this way.
+bool copy_bytes_kernel(void* dst, const void* src, uint64_t bytes, void* stream, std::string& err);
 
 // Convert per-row top-K raw logits into normalized top-K log-probabilities + optional log-sum-exp (for SpecVocab).
 bool topk_vals_to_logprobs(float* vals_inplace_dev,

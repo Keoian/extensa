@@ -8434,7 +8434,11 @@ void test_track_bc_stoch_tree_tvd_cpu() {
             EXTENSA_ASSERT(no_det_branch_b_stoch_enabled());
             EXTENSA_ASSERT(!dual_shaping_ema_enabled());
             EXTENSA_ASSERT(suffix_stoch_guard_enabled());
+#if defined(_WIN32)
+            EXTENSA_ASSERT(ple_early_submit_enabled());  // default on Windows (layer-0 PLE stall), off elsewhere
+#else
             EXTENSA_ASSERT(!ple_early_submit_enabled());
+#endif
 
             compat::set_env("EXTENSA_CAUSAL_ALPHA_FIX", "1");
             compat::set_env("EXTENSA_NO_DET_BRANCH_B_STOCH", "0");

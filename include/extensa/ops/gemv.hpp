@@ -372,7 +372,8 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                 std::string& err,
                                 const uint16_t* block_inject_bf16 = nullptr,
                                 float* inject_out_dev = nullptr,
-                                uint16_t* mixed_f16_dev = nullptr);
+                                uint16_t* mixed_f16_dev = nullptr,
+                                bool inject_std_order = false);
 
 // Fused Split-K Hyper-Connection Read (2 kernels total instead of 5: eliminates gr_down_silu, gr_pre_gated_mix,
 // and fixes hc.down's 16-block SM under-utilization -> 128 blocks!):

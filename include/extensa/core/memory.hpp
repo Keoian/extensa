@@ -217,6 +217,8 @@ bool cuda_stream_sync(void* stream, std::string& err);
 bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err);
 bool cuda_alloc_pinned_mapped(void*& out_host, void*& out_dev, uint64_t bytes, std::string& err);
 void cuda_free_pinned_small(void* host_ptr);
+// Device address of pinned host memory (UVA mapping); false (and out_dev = nullptr) when the device cannot map it.
+bool cuda_host_device_pointer(void* host_ptr, void*& out_dev);
 bool cuda_event_create(void*& out_event, std::string& err);
 bool cuda_event_create_disable_timing(void*& out_event, std::string& err);
 void cuda_event_destroy(void* event);

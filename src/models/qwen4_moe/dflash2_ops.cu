@@ -1556,7 +1556,8 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
                                       uint32_t* __restrict__ out_pair_tok,
                                       float* __restrict__ out_pair_w,
                                       uint32_t* __restrict__ out_num_unique_hits,
-                                      bool pack_weights_after_ids) {
+                                      bool pack_weights_after_ids,
+                                      uint32_t* __restrict__ packed_mirror) {
     __shared__ int32_t s_ids[128];
     __shared__ float s_w[128];
     __shared__ uint32_t s_num_u;
@@ -1629,6 +1630,12 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
         }
     }
     __syncthreads();
+
+    // Packed ids + weights (the bytes copy_bytes_kernel would copy from ids) straight to the mapped host buffer.
+    if (packed_mirror != nullptr && tid < batch * 16u) {
+        const uint32_t i = (tid < batch * 8u) ? tid : (tid - batch * 8u);
+        packed_mirror[tid] = (tid < batch * 8u) ? static_cast<uint32_t>(s_ids[i]) : __float_as_uint(s_w[i]);
+    }
 
     // Phase 2: Exact device route planner directly over s_ids/s_w in SMEM (zero global reload!)
     const uint32_t total_pairs = batch * 8u;
@@ -3505,9 +3512,14 @@ bool moe_router_top8_and_plan_batch(const float* logits_dev,
                                     uint32_t* out_num_unique_hits_dev,
                                     void* stream,
                                     std::string& err,
-                                    bool pack_weights_after_ids) {
+                                    bool pack_weights_after_ids,
+                                    void* packed_mirror_dev) {
     if (batch == 0u || batch > 16u) {
         err = "moe_router_top8_and_plan_batch requires 1 <= batch <= 16";
+        return false;
+    }
+    if (packed_mirror_dev != nullptr && !(pack_weights_after_ids && batch <= 8u)) {
+        err = "moe_router_top8_and_plan_batch: packed mirror needs packed weights and batch <= 8";
         return false;
     }
     return ::extensa::pdl_launch("moe_router_top8_and_plan_batch", err, moe_router_top8_and_plan_batch_kernel,
@@ -3516,7 +3528,7 @@ bool moe_router_top8_and_plan_batch(const float* logits_dev,
                                  cache_base, slot_bytes, batch,
                                  out_unique_slots_dev, out_unique_off_dev, out_unique_cnt_dev,
                                  out_pair_tok_dev, out_pair_w_dev, out_num_unique_hits_dev,
-                                 pack_weights_after_ids);
+                                 pack_weights_after_ids, static_cast<uint32_t*>(packed_mirror_dev));
 }
 
 bool moe_combine_post_residual_rmsnorm(float* R_dev,
@@ -3551,6 +3563,24 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
                                  R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev, cpu_out_dev,
                                  has_gpu_mask, has_cpu_mask, inject_dev, next_gamma_dev, xn_out_dev,
                                  hidden, hc, eps);
+}
+
+__global__ void __launch_bounds__(256)
+copy_bytes16_kernel(int4* __restrict__ dst, const int4* __restrict__ src, uint32_t n16) {
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i < n16) dst[i] = src[i];
+}
+
+bool copy_bytes_kernel(void* dst, const void* src, uint64_t bytes, void* stream, std::string& err) {
+    if (bytes == 0u) return true;
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src) | bytes) & 15u) != 0u) {
+        err = "copy_bytes_kernel: pointers and size must be 16-byte aligned";
+        return false;
+    }
+    const uint32_t n16 = static_cast<uint32_t>(bytes >> 4);
+    copy_bytes16_kernel<<<(n16 + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<int4*>(dst), static_cast<const int4*>(src), n16);
+    return check_launch("copy_bytes16", err);
 }
 
 __global__ void __launch_bounds__(64, 4)

@@ -1210,6 +1210,17 @@ bool cuda_alloc_pinned_mapped(void*& out_host, void*& out_dev, uint64_t bytes, s
     return true;
 }
 
+bool cuda_host_device_pointer(void* host_ptr, void*& out_dev) {
+    out_dev = nullptr;
+    void* dp = nullptr;
+    if (host_ptr == nullptr || cudaHostGetDevicePointer(&dp, host_ptr, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    out_dev = dp;
+    return true;
+}
+
 void cuda_free_pinned_small(void* host_ptr) {
     if (host_ptr != nullptr) {
         cudaFreeHost(host_ptr);

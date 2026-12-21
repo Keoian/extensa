@@ -1951,4 +1951,48 @@ bool Qwen4Engine::fetch_ple_with_cache(const uint64_t row_ids[Qwen4A3BShape::kPl
 }
 
 
+namespace {
+bool ple_anchor_prefetch_enabled() {
+    static const bool on = []() {
+        const char* env = std::getenv("EXTENSA_PLE_ANCHOR_PREFETCH");
+        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+    }();
+    return on;
+}
+}  // namespace
+
+// The rows are those forward_chunk computes for the verify anchor (token 0): same ids, same cache, same bytes.
+// Only the time of the read moves (into the draft), so the verify's own fetch finds them in the RAM cache.
+void Qwen4Engine::ple_anchor_prefetch_submit(int32_t anchor_tok) {
+    using S = Qwen4A3BShape;
+    if (ple_anchor_pf_pending_ || !ple_anchor_prefetch_enabled() || ple_cache_tags_.empty() || w_ == nullptr ||
+        anchor_tok < 0 || static_cast<uint32_t>(anchor_tok) >= S::kVocabSize) {
+        return;
+    }
+    compute_ple_row_ids(anchor_tok, prev_tok1_, prev_tok2_, w_->ple, ple_anchor_pf_.rows);
+    bool any_miss = false;
+    for (uint32_t h = 0; h < S::kPleNumHeads; ++h) {
+        const uint64_t gid = ple_anchor_pf_.rows[h];
+        if (ple_cache_tags_[ple_cache_layout_.index(gid)] != gid) {
+            any_miss = true;
+            break;
+        }
+    }
+    if (!any_miss) return;
+    ple_anchor_pf_.engine = this;
+    ple_anchor_pf_pending_ = true;
+    ple_worker_.submit(
+        [](void* raw, std::string& jerr) -> bool {
+            auto* c = static_cast<PleAnchorPrefetch*>(raw);
+            return c->engine->fetch_ple_batch_with_cache(c->rows, 1u, c->dst, jerr);
+        },
+        &ple_anchor_pf_);
+}
+
+bool Qwen4Engine::ple_anchor_prefetch_wait(std::string& err) {
+    if (!ple_anchor_pf_pending_) return true;
+    ple_anchor_pf_pending_ = false;
+    return ple_worker_.wait(err);
+}
+
 }  // namespace extensa::models::qwen4_moe
