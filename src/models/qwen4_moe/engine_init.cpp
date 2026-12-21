@@ -160,6 +160,7 @@ uint32_t default_ple_cache_mb_for_host_ram(uint64_t total_host_ram_bytes) {
 
 
 Qwen4Engine::~Qwen4Engine() {
+    ple_prefetch_join();
     if (cpu_check_mode_ != 0u) cpu_check_report("exit");
     release();
 }

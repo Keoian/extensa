@@ -1336,6 +1336,19 @@ private:
     std::vector<uint64_t> ple_cache_tags_;
     std::vector<uint8_t> ple_cache_data_;
     std::vector<uint8_t> ple_mega_buf_;
+    // Cross-chunk PLE prefetch (EXTENSA_PLE_PREFETCH_NEXT, default on): while chunk N runs layers 2..L, a thread
+    // fetches the PLE rows of chunk N+1 (tokens set by forward_batch) so chunk N+1 does not wait on SSD reads.
+    std::thread ple_pf_thread_;
+    std::vector<uint64_t> ple_pf_rows_;
+    std::vector<uint8_t> ple_pf_buf_;
+    bool ple_pf_ok_{false};
+    std::string ple_pf_err_;
+    uint32_t ple_pf_n_{0};
+    const int32_t* ple_next_tokens_{nullptr};
+    uint32_t ple_next_count_{0};
+    void ple_prefetch_join() {
+        if (ple_pf_thread_.joinable()) ple_pf_thread_.join();
+    }
 
     // Wave 2: Exact Clustered Cauchy-Schwarz lm_head index (~9 MiB VRAM, allocated before expert cache)
     ops::Q6LmHeadClusterIndex lmhead_cluster_idx_{};
