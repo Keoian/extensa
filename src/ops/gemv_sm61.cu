@@ -19,7 +19,51 @@ namespace {
 static constexpr uint32_t kSm61Q8MaxCols = 10240u;
 static uint8_t* g_sm61_q8_scratch_base = nullptr;
 
+// EXTENSA_EXACT_CHECK=1 (diagnostic, off by default): replaced kernels also run their old form into a shadow buffer
+// from a small device pool allocated at init (never inside graph capture), and a compare kernel counts differing
+// 32-bit words; debug_cmp_report() reads the totals (synchronous; call outside capture).
+static uint8_t* g_dbg_pool = nullptr;
+static size_t g_dbg_pool_used = 0u;
+static constexpr size_t kDbgPoolBytes = 4ull << 20;
+static unsigned long long* g_dbg_cnt = nullptr;  // [0] words compared, [1] differing words
+
+__global__ void dbg_cmp_words_kernel(const uint32_t* __restrict__ a, const uint32_t* __restrict__ b, uint32_t n,
+                                     unsigned long long* __restrict__ cnt) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool in = (i < n);
+    const bool d = in && (a[i] != b[i]);
+    const uint32_t n_in = __popc(__ballot_sync(0xffffffffu, in));
+    const uint32_t n_d = __popc(__ballot_sync(0xffffffffu, d));
+    if ((threadIdx.x & 31u) == 0u) {
+        if (n_in) atomicAdd(&cnt[0], static_cast<unsigned long long>(n_in));
+        if (n_d) atomicAdd(&cnt[1], static_cast<unsigned long long>(n_d));
+    }
+}
+
+static bool exact_check_on() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_EXACT_CHECK");
+        return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
+    }();
+    return on;
+}
+
+// Pre-quantized activations: a producer kernel already wrote x's per-32 int8 bytes + scales (natural order) into the
+// scratch (ops::q8_per32_warp_store, same arithmetic as quantize_mixed_q8_per32_sm61_kernel), and the next sm_61
+// NVFP4 GEMV of the same x (pointer, rows, cols) skips its quantize launch. Any other scratch user clears the note.
+static const float* g_preq_x = nullptr;
+static uint32_t g_preq_rows = 0u;
+static uint32_t g_preq_cols = 0u;
+static uint32_t g_preq_fmt = 0u;  // 0: natural order (NVFP4 GEMVs), 1: Q6 dp4a order + per-16 sums (Q6 GEMVs)
+
+static bool take_prequant(const float* x, uint32_t rows, uint32_t cols, uint32_t fmt = 0u) {
+    const bool hit = (x != nullptr && x == g_preq_x && rows == g_preq_rows && cols == g_preq_cols && fmt == g_preq_fmt);
+    g_preq_x = nullptr;
+    return hit;
+}
+
 static bool sm61_q8_scratch(uint8_t*& x_q8, int32_t*& x_sum16, float*& x_sc32, std::string& err) {
+    g_preq_x = nullptr;
     if (g_sm61_q8_scratch_base == nullptr && !ensure_sm61_q8_scratch(err)) return false;
     x_q8 = g_sm61_q8_scratch_base;
     x_sum16 = reinterpret_cast<int32_t*>(g_sm61_q8_scratch_base + (96ull << 10));
@@ -90,6 +134,24 @@ __global__ void quantize_mixed_q8_per32_sm61_kernel(const float* __restrict__ x,
     if (q < -127) q = -127;
     x_q8[static_cast<size_t>(b) * cols + e] = static_cast<uint8_t>(q);
     if (t == 0u) x_sc[static_cast<size_t>(b) * (cols >> 5) + g] = nz ? (am / 127.0f) : 1.0f;
+}
+
+// The GEMV's x quantize: skipped when pre-quantized; in EXTENSA_EXACT_CHECK mode the skipped quantize runs into a
+// shadow buffer and its bytes and scales are compared with the producer's.
+static void sm61_quantize_x(bool preq, const float* x, uint8_t* xq8, float* xsc32, uint32_t cols, uint32_t rows,
+                            cudaStream_t cs) {
+    if (!preq) {
+        quantize_mixed_q8_per32_sm61_kernel<<<dim3(cols >> 5, rows), 32u, 0, cs>>>(x, xq8, xsc32, cols);
+        return;
+    }
+    if (!exact_check_on() || g_dbg_cnt == nullptr) return;
+    static uint8_t* sh = nullptr;
+    if (sh == nullptr) sh = static_cast<uint8_t*>(debug_pool_alloc(96u << 10));
+    if (sh == nullptr) return;
+    float* sh_sc = reinterpret_cast<float*>(sh + (80u << 10));
+    quantize_mixed_q8_per32_sm61_kernel<<<dim3(cols >> 5, rows), 32u, 0, cs>>>(x, sh, sh_sc, cols);
+    debug_cmp_words(sh, xq8, rows * cols / 4u, cs);
+    debug_cmp_words(sh_sc, xsc32, rows * (cols >> 5), cs);
 }
 
 // quantize_mixed_q8_per32_sm61_kernel + zeroing of the grouped MoE output (same grid covers batch x cols).
@@ -292,6 +354,217 @@ __device__ __forceinline__ uint32_t halving_idx(uint32_t lane) {
         if (lane & (16u >> st)) idx += static_cast<uint32_t>(N >> (st + 1));
     }
     return idx;
+}
+
+template <int N> struct Pow2Ceil { static constexpr int v = (N <= 1) ? 1 : 2 * Pow2Ceil<(N + 1) / 2>::v; };
+template <> struct Pow2Ceil<1> { static constexpr int v = 1; };
+
+// EXTENSA_NVFP4_ROWS=0 restores one row per warp in the sm_61 batched NVFP4 GEMVs (A/B switch; outputs identical).
+static bool nvfp4_rows_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_NVFP4_ROWS");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    return on;
+}
+
+// R rows per warp version of gemv_nvfp4_sm61_batch_dp4a_kernel (4 warps per CTA): the x words and scales are
+// loaded once for R rows instead of once per row (DFlash2 B=8: the 1-row kernel re-reads 8 x cols bytes of x per
+// row and is bound by that L2 traffic, ~2-4x its weight-byte floor). Every row keeps the 1-row kernel's per-lane
+// fmaf chain (g = lane, lane + 32, ..; same operands, same order) and the R x B sums are reduced by recursive
+// halving (halving_sum: the same pairs as warp_sum), so each output is bit-identical to the 1-row kernel's.
+template <int B, int R>
+__device__ __forceinline__ void nvfp4_rows_dp4a_warp(const uint8_t* __restrict__ w_data,
+                                                     const uint8_t* __restrict__ w_gscales,
+                                                     const float* __restrict__ w_row_scales,
+                                                     const uint8_t* __restrict__ x_q8,
+                                                     const float* __restrict__ x_sc32,
+                                                     float* __restrict__ y,
+                                                     uint32_t rows,
+                                                     uint32_t cols,
+                                                     uint32_t row0,
+                                                     uint32_t lane) {
+    constexpr int N = Pow2Ceil<R * B>::v;
+    static_assert(N <= 32, "R * B must fit one warp");
+    const uint32_t ng = cols >> 4;
+    const uint32_t nsc = cols >> 5;
+    const uint2* w_row[R];
+    const uint8_t* s_row[R];
+    float rsc_h[R];
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) {
+        const uint32_t r = (row0 + rr < rows) ? (row0 + rr) : (rows - 1u);
+        w_row[rr] = reinterpret_cast<const uint2*>(w_data + static_cast<size_t>(r) * (cols >> 1));
+        s_row[rr] = w_gscales + static_cast<size_t>(r) * ng;
+        rsc_h[rr] = 0.5f * w_row_scales[r];  // 0.5 = the E2M1 code x2 fold
+    }
+    float acc[N];
+#pragma unroll
+    for (int i = 0; i < N; ++i) acc[i] = 0.f;
+
+    for (uint32_t g = lane; g < ng; g += 32u) {
+        int w4[R][4];
+        float wsc[R];
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr) {
+            fp4x16_to_i8x4(w_row[rr][g], w4[rr]);
+            wsc[rr] = rsc_h[rr] * ue4m3_to_f32_fast(s_row[rr][g] & 0x7Fu);
+        }
+        const uint32_t sc_idx = g >> 1;
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const uint4 xw = reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(b) * cols)[g];
+            const float xsc = x_sc32[static_cast<size_t>(b) * nsc + sc_idx];
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr) {
+                int32_t d = __dp4a(w4[rr][0], static_cast<int>(xw.x), 0);
+                d = __dp4a(w4[rr][1], static_cast<int>(xw.y), d);
+                d = __dp4a(w4[rr][2], static_cast<int>(xw.z), d);
+                d = __dp4a(w4[rr][3], static_cast<int>(xw.w), d);
+                acc[rr * B + b] = fmaf(static_cast<float>(d), wsc[rr] * xsc, acc[rr * B + b]);
+            }
+        }
+    }
+    const float sum = halving_sum<N>(acc, lane);
+    const uint32_t idx = halving_idx<N>(lane);
+    if ((lane & static_cast<uint32_t>(32 / N - 1)) == 0u && idx < static_cast<uint32_t>(R * B)) {
+        const uint32_t rr = idx / static_cast<uint32_t>(B);
+        const uint32_t b = idx - rr * static_cast<uint32_t>(B);
+        if (row0 + rr < rows) y[static_cast<size_t>(b) * rows + row0 + rr] = sum;
+    }
+}
+
+template <int B, int R>
+__global__ void __launch_bounds__(128)
+gemv_nvfp4_sm61_rows_batch_dp4a_kernel(const uint8_t* __restrict__ w_data,
+                                       const uint8_t* __restrict__ w_gscales,
+                                       const float* __restrict__ w_row_scales,
+                                       const uint8_t* __restrict__ x_q8,
+                                       const float* __restrict__ x_sc32,
+                                       float* __restrict__ y,
+                                       uint32_t rows,
+                                       uint32_t cols) {
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row0 = (blockIdx.x * 4u + warp) * static_cast<uint32_t>(R);
+    if (row0 >= rows) return;
+    nvfp4_rows_dp4a_warp<B, R>(w_data, w_gscales, w_row_scales, x_q8, x_sc32, y, rows, cols, row0, lane);
+}
+
+// Several NVFP4 matrices of the same x (same cols) in one launch: CTA ranges [start[m], start[m + 1]) belong to
+// matrix m; each warp runs the same per-row code as gemv_nvfp4_sm61_rows_batch_dp4a_kernel (bit-identical outputs).
+struct Nvfp4MultiArgs {
+    const uint8_t* data[6];
+    const uint8_t* gscales[6];
+    const float* rscales[6];
+    float* y[6];
+    uint32_t rows[6];
+    uint32_t start[7];
+    uint32_t n;
+};
+
+template <int B, int R>
+__global__ void __launch_bounds__(128)
+gemv_nvfp4_sm61_multi_rows_batch_dp4a_kernel(Nvfp4MultiArgs a,
+                                             const uint8_t* __restrict__ x_q8,
+                                             const float* __restrict__ x_sc32,
+                                             uint32_t cols) {
+    uint32_t m = 0u;
+#pragma unroll
+    for (uint32_t k = 1u; k < 6u; ++k) {
+        if (k < a.n && blockIdx.x >= a.start[k]) m = k;
+    }
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t rows = a.rows[m];
+    const uint32_t row0 = ((blockIdx.x - a.start[m]) * 4u + warp) * static_cast<uint32_t>(R);
+    if (row0 >= rows) return;
+    nvfp4_rows_dp4a_warp<B, R>(a.data[m], a.gscales[m], a.rscales[m], x_q8, x_sc32, a.y[m], rows, cols, row0, lane);
+}
+
+// R rows per warp version of gemv_nvfp4_sm61_gate_up_swiglu_dp4a_kernel; same per-row chains, halving sums and
+// SwiGLU expression, so outputs are bit-identical to it.
+template <int B, int R>
+__global__ void __launch_bounds__(128)
+gemv_nvfp4_sm61_rows_gate_up_swiglu_dp4a_kernel(const uint8_t* __restrict__ g_data,
+                                                const uint8_t* __restrict__ g_gscales,
+                                                const float* __restrict__ g_row_scales,
+                                                const uint8_t* __restrict__ u_data,
+                                                const uint8_t* __restrict__ u_gscales,
+                                                const float* __restrict__ u_row_scales,
+                                                const uint8_t* __restrict__ x_q8,
+                                                const float* __restrict__ x_sc32,
+                                                float* __restrict__ out,
+                                                uint32_t rows,
+                                                uint32_t cols) {
+    constexpr int N = Pow2Ceil<R * B>::v;
+    static_assert(N <= 32, "R * B must fit one warp");
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row0 = (blockIdx.x * 4u + warp) * static_cast<uint32_t>(R);
+    if (row0 >= rows) return;
+    const uint32_t ng = cols >> 4;
+    const uint32_t nsc = cols >> 5;
+    const uint2* g_row[R];
+    const uint2* u_row[R];
+    const uint8_t* gs_row[R];
+    const uint8_t* us_row[R];
+    float grsc_h[R], ursc_h[R];
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) {
+        const uint32_t r = (row0 + rr < rows) ? (row0 + rr) : (rows - 1u);
+        g_row[rr] = reinterpret_cast<const uint2*>(g_data + static_cast<size_t>(r) * (cols >> 1));
+        u_row[rr] = reinterpret_cast<const uint2*>(u_data + static_cast<size_t>(r) * (cols >> 1));
+        gs_row[rr] = g_gscales + static_cast<size_t>(r) * ng;
+        us_row[rr] = u_gscales + static_cast<size_t>(r) * ng;
+        grsc_h[rr] = 0.5f * g_row_scales[r];
+        ursc_h[rr] = 0.5f * u_row_scales[r];
+    }
+    float g_acc[N], u_acc[N];
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        g_acc[i] = 0.f;
+        u_acc[i] = 0.f;
+    }
+
+    for (uint32_t g = lane; g < ng; g += 32u) {
+        int gw4[R][4], uw4[R][4];
+        float gsc[R], usc[R];
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr) {
+            fp4x16_to_i8x4(g_row[rr][g], gw4[rr]);
+            fp4x16_to_i8x4(u_row[rr][g], uw4[rr]);
+            gsc[rr] = grsc_h[rr] * ue4m3_to_f32_fast(gs_row[rr][g] & 0x7Fu);
+            usc[rr] = ursc_h[rr] * ue4m3_to_f32_fast(us_row[rr][g] & 0x7Fu);
+        }
+        const uint32_t sc_idx = g >> 1;
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const uint4 xw = reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(b) * cols)[g];
+            const float xsc = x_sc32[static_cast<size_t>(b) * nsc + sc_idx];
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr) {
+                int32_t dg = __dp4a(gw4[rr][0], static_cast<int>(xw.x), 0);
+                dg = __dp4a(gw4[rr][1], static_cast<int>(xw.y), dg);
+                dg = __dp4a(gw4[rr][2], static_cast<int>(xw.z), dg);
+                dg = __dp4a(gw4[rr][3], static_cast<int>(xw.w), dg);
+                g_acc[rr * B + b] = fmaf(static_cast<float>(dg), gsc[rr] * xsc, g_acc[rr * B + b]);
+                int32_t du = __dp4a(uw4[rr][0], static_cast<int>(xw.x), 0);
+                du = __dp4a(uw4[rr][1], static_cast<int>(xw.y), du);
+                du = __dp4a(uw4[rr][2], static_cast<int>(xw.z), du);
+                du = __dp4a(uw4[rr][3], static_cast<int>(xw.w), du);
+                u_acc[rr * B + b] = fmaf(static_cast<float>(du), usc[rr] * xsc, u_acc[rr * B + b]);
+            }
+        }
+    }
+    const float gv = halving_sum<N>(g_acc, lane);
+    const float uv = halving_sum<N>(u_acc, lane);
+    const uint32_t idx = halving_idx<N>(lane);
+    if ((lane & static_cast<uint32_t>(32 / N - 1)) == 0u && idx < static_cast<uint32_t>(R * B)) {
+        const uint32_t rr = idx / static_cast<uint32_t>(B);
+        const uint32_t b = idx - rr * static_cast<uint32_t>(B);
+        if (row0 + rr < rows) out[static_cast<size_t>(b) * rows + row0 + rr] = (gv / (1.0f + expf(-gv))) * uv;
+    }
 }
 
 // sm_61 B2 grouped Gate+Up+SwiGLU: 16 inter rows/CTA (= one per-16 quantize group), 8 warps x 2 rows,
@@ -2714,7 +2987,7 @@ gemv_q6_sm61_warp_batch_dp4a_kernel(const uint8_t* __restrict__ blocks,
 // re-reads every token's activations per row; at B >= 5 that traffic, not the weights, sets its speed (GTX 1070:
 // 8192x2048 at B=4 -> 5 went 120 -> 159 us, the step-time jump between verify windows 4 and 5). Every (row, token)
 // accumulator sees the same dp4a/fmaf sequence in the same order, so the output is bit-identical.
-template <int B, int R>
+template <int B, int R, bool Halve = false>
 __device__ __forceinline__ void q6_rows_batch_dp4a_body(const uint8_t* __restrict__ blocks,
                                                         const float* __restrict__ r_scales,
                                                         const uint8_t* __restrict__ x_q8,
@@ -2754,6 +3027,22 @@ __device__ __forceinline__ void q6_rows_batch_dp4a_body(const uint8_t* __restric
         q6_block1024_dp4a_batch_rows<B, R>(bps, blk * 64u, lane, xq_base, x_sum16, x_sc32, n16, nsc,
                                            static_cast<uint32_t>(B), acc);
     }
+    if constexpr (Halve && R * B <= 32) {
+        // All R x B sums at once by recursive halving (the same pairs as warp_sum: bit-identical sums), then the
+        // same "* row scale" as below; lane l writes the sum it ends with (EXTENSA_Q6_HALVE=0: per-sum warp_sum).
+        constexpr int N = Pow2Ceil<R * B>::v;
+        float v[N];
+#pragma unroll
+        for (int i = 0; i < N; ++i) v[i] = (i < R * B) ? acc[i / B][i % B] : 0.f;
+        const float sum = halving_sum<N>(v, lane);
+        const uint32_t idx = halving_idx<N>(lane);
+        if ((lane & static_cast<uint32_t>(32 / N - 1)) == 0u && idx < static_cast<uint32_t>(R * B)) {
+            const uint32_t r = idx / static_cast<uint32_t>(B);
+            const uint32_t b = idx - r * static_cast<uint32_t>(B);
+            const uint32_t row = row0 + r;
+            if (row < rows) y[static_cast<size_t>(b) * rows + row] = sum * r_scales[row];
+        }
+    } else {
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const uint32_t row = row0 + static_cast<uint32_t>(r);
@@ -2765,9 +3054,10 @@ __device__ __forceinline__ void q6_rows_batch_dp4a_body(const uint8_t* __restric
             if (lane == 0u) y[static_cast<size_t>(b) * rows + row] = sum;
         }
     }
+    }
 }
 
-template <int B, int R>
+template <int B, int R, bool Halve = false>
 __global__ void __launch_bounds__(128)
 gemv_q6_sm61_rows_batch_dp4a_kernel(const uint8_t* __restrict__ blocks,
                                     const float* __restrict__ r_scales,
@@ -2777,7 +3067,172 @@ gemv_q6_sm61_rows_batch_dp4a_kernel(const uint8_t* __restrict__ blocks,
                                     float* __restrict__ y,
                                     uint32_t rows,
                                     uint32_t cols) {
-    q6_rows_batch_dp4a_body<B, R>(blocks, r_scales, x_q8, x_sum16, x_sc32, y, rows, cols, blockIdx.x);
+    q6_rows_batch_dp4a_body<B, R, Halve>(blocks, r_scales, x_q8, x_sum16, x_sc32, y, rows, cols, blockIdx.x);
+}
+
+// MoE router GEMV + top-8 + device route plan in one launch (EXTENSA_ROUTER_FUSE, sm_61, router 256 x cols Q6).
+// 32 CTAs x 8 warps run the router rows exactly as gemv_q6_sm61_rows_batch_dp4a_kernel<B, 1> (one row per warp,
+// same body); the last CTA to finish (threadfence + counter) then runs a copy of moe_router_top8_and_plan_batch_kernel
+// (dflash2_ops.cu, 1 CTA x 256 threads) on the logits, reading them from L2. One launch instead of two per layer.
+__device__ unsigned int g_router_fuse_done = 0u;
+
+__device__ __forceinline__ uint64_t rf_f32_id_order_key(float v, uint32_t id) {
+    if (v == 0.0f) v = 0.0f;
+    const uint32_t bits = __float_as_uint(v);
+    const uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    return (static_cast<uint64_t>(ordered) << 32) | static_cast<uint64_t>(0xFFFFFFFFu - id);
+}
+
+__device__ __forceinline__ float rf_order_key_to_f32(uint64_t key) {
+    const uint32_t ordered = static_cast<uint32_t>(key >> 32);
+    const uint32_t bits = (ordered & 0x80000000u) ? (ordered ^ 0x80000000u) : ~ordered;
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ int32_t rf_order_key_to_id(uint64_t key) {
+    return static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key & 0xFFFFFFFFull));
+}
+
+struct RouterPlanArgs {
+    int32_t* ids;
+    float* weights;
+    const int32_t* layer_expert_to_slot;
+    const uint8_t* cache_base;
+    uint64_t slot_bytes;
+    const uint8_t** out_unique_slots;
+    uint32_t* out_unique_off;
+    uint32_t* out_unique_cnt;
+    uint32_t* out_pair_tok;
+    float* out_pair_w;
+    uint32_t* out_num_unique_hits;
+    uint32_t* packed_mirror;
+    uint32_t batch;
+    bool pack_weights_after_ids;
+};
+
+template <int B, bool Halve>
+__global__ void __launch_bounds__(256)
+router_q6_top8_plan_sm61_kernel(const uint8_t* __restrict__ blocks,
+                                const float* __restrict__ r_scales,
+                                const uint8_t* __restrict__ x_q8,
+                                const int32_t* __restrict__ x_sum16,
+                                const float* __restrict__ x_sc32,
+                                float* __restrict__ logits,
+                                uint32_t cols,
+                                const RouterPlanArgs a) {
+    // 8 warps = rows 8 * blockIdx.x + warp: the 4-warp kernel's block index 2 * blockIdx.x (+1 for warps 4..7).
+    q6_rows_batch_dp4a_body<B, 1, Halve>(blocks, r_scales, x_q8, x_sum16, x_sc32, logits, 256u, cols, blockIdx.x * 2u);
+    __shared__ uint32_t s_last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0u) s_last = (atomicAdd(&g_router_fuse_done, 1u) == gridDim.x - 1u) ? 1u : 0u;
+    __syncthreads();
+    if (s_last == 0u) return;
+    if (threadIdx.x == 0u) g_router_fuse_done = 0u;  // next launch (same stream, after this one)
+    __threadfence();
+
+    // ---- copy of moe_router_top8_and_plan_batch_kernel (logits read through L2) ----
+    __shared__ int32_t s_ids[128];
+    __shared__ float s_w[128];
+    __shared__ uint32_t s_num_u;
+    __shared__ uint32_t s_tot_p;
+
+    const uint32_t batch = a.batch;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;   // 0..7
+    const uint32_t lane = tid & 31u;  // 0..31
+
+    if (tid == 0u) {
+        s_num_u = 0u;
+        s_tot_p = 0u;
+    }
+    const int32_t slot = a.layer_expert_to_slot[tid];
+
+    for (uint32_t b = warp; b < batch; b += 8u) {
+        const float* lr = logits + static_cast<size_t>(b) * 256u;
+        int32_t* id_out = a.ids + static_cast<size_t>(b) * 8u;
+        float* w_out = a.weights + static_cast<size_t>(b) * 8u;
+        uint64_t keys[8];
+        uint64_t lane_best = 0ull;
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            float v = __ldcg(lr + lane + i * 32u);
+            if (isnan(v)) v = -FLT_MAX;
+            keys[i] = rf_f32_id_order_key(v, lane + i * 32u);
+            if (keys[i] > lane_best) lane_best = keys[i];
+        }
+
+        float sel_logit = -FLT_MAX;
+        for (uint32_t rank = 0u; rank < 8u; ++rank) {
+            uint64_t best_k = lane_best;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const uint64_t ok = __shfl_xor_sync(0xffffffffu, best_k, off, 32);
+                if (ok > best_k) best_k = ok;
+            }
+            const int32_t best_id = rf_order_key_to_id(best_k);
+            const float best_v = rf_order_key_to_f32(best_k);
+            if ((best_id & 31) == static_cast<int32_t>(lane)) {
+                const uint32_t best_slot = static_cast<uint32_t>(best_id >> 5);
+                lane_best = 0ull;
+#pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    if (i == best_slot) keys[i] = 0ull;
+                    if (keys[i] > lane_best) lane_best = keys[i];
+                }
+                id_out[rank] = best_id;
+                s_ids[b * 8u + rank] = best_id;
+            }
+            if (rank == lane) sel_logit = best_v;
+        }
+        const float max_l = __shfl_sync(0xffffffffu, sel_logit, 0, 32);
+        float sel_w = (lane < 8u) ? expf(sel_logit - max_l) : 0.0f;
+        float sel_sum = sel_w;
+        sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 4, 32);
+        sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 2, 32);
+        sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 1, 32);
+        sel_sum = fmaxf(sel_sum, 6.103515625e-5f);
+        if (lane < 8u) {
+            const float wn = sel_w / sel_sum;
+            w_out[lane] = wn;
+            if (a.pack_weights_after_ids && batch <= 8u) {
+                reinterpret_cast<float*>(a.ids + static_cast<size_t>(batch) * 8u)[b * 8u + lane] = wn;
+            }
+            s_w[b * 8u + lane] = wn;
+        }
+    }
+    __syncthreads();
+
+    if (a.packed_mirror != nullptr && tid < batch * 16u) {
+        const uint32_t i = (tid < batch * 8u) ? tid : (tid - batch * 8u);
+        a.packed_mirror[tid] = (tid < batch * 8u) ? static_cast<uint32_t>(s_ids[i]) : __float_as_uint(s_w[i]);
+    }
+
+    const uint32_t total_pairs = batch * 8u;
+    if (slot >= 0) {
+        uint32_t cnt = 0u;
+        for (uint32_t i = 0u; i < total_pairs; ++i) {
+            if (s_ids[i] == static_cast<int32_t>(tid)) ++cnt;
+        }
+        if (cnt > 0u) {
+            const uint32_t u = atomicAdd(&s_num_u, 1u);
+            uint32_t base = atomicAdd(&s_tot_p, cnt);
+            a.out_unique_slots[u] = a.cache_base + static_cast<uint64_t>(slot) * a.slot_bytes;
+            a.out_unique_off[u] = base;
+            a.out_unique_cnt[u] = cnt;
+            for (uint32_t i = 0u; i < total_pairs; ++i) {
+                if (s_ids[i] == static_cast<int32_t>(tid)) {
+                    a.out_pair_tok[base] = i >> 3;
+                    a.out_pair_w[base] = s_w[i];
+                    ++base;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        *a.out_num_unique_hits = s_num_u;
+    }
 }
 
 // Up to 4 Q6 matrices that read the same activations (GDN qkv + z, QSA q + k + v + indexer) in one launch:
@@ -2791,7 +3246,7 @@ struct Q6MultiRowsArgs {
     uint32_t n;
 };
 
-template <int B>
+template <int B, bool Halve = false>
 __global__ void __launch_bounds__(128)
 gemv_q6_sm61_multi_rows_batch_dp4a_kernel(const Q6MultiRowsArgs a,
                                           const uint8_t* __restrict__ x_q8,
@@ -2802,7 +3257,7 @@ gemv_q6_sm61_multi_rows_batch_dp4a_kernel(const Q6MultiRowsArgs a,
     const uint32_t m = (a.n > 3u && bx >= a.start[3]) ? 3u
                      : (a.n > 2u && bx >= a.start[2]) ? 2u
                      : (a.n > 1u && bx >= a.start[1]) ? 1u : 0u;
-    q6_rows_batch_dp4a_body<B, 4>(a.blocks[m], a.scales[m], x_q8, x_sum16, x_sc32, a.y[m], a.rows[m], cols,
+    q6_rows_batch_dp4a_body<B, 4, Halve>(a.blocks[m], a.scales[m], x_q8, x_sum16, x_sc32, a.y[m], a.rows[m], cols,
                                   bx - a.start[m]);
 }
 
@@ -2810,6 +3265,15 @@ gemv_q6_sm61_multi_rows_batch_dp4a_kernel(const Q6MultiRowsArgs a,
 static bool hc_down_rpb2_enabled() {
     static const bool on = [] {
         const char* env = std::getenv("EXTENSA_HC_DOWN_RPB2");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    return on;
+}
+
+// EXTENSA_Q6_HALVE=0 restores per-sum warp_sum epilogues in the sm_61 Q6 rows kernels (A/B switch; outputs identical).
+static bool q6_halve_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_Q6_HALVE");
         return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
     }();
     return on;
@@ -3828,6 +4292,144 @@ hc_down_q6_sm61_kernel(const uint8_t* __restrict__ blocks,
 // Public sm_61 APIs (declared in include/extensa/ops/gemv.hpp)
 // ---------------------------------------------------------------------------
 
+bool sm61_q8_prequant_target(uint32_t rows, uint32_t cols, uint8_t*& x_q8, float*& x_sc, std::string& err) {
+    x_q8 = nullptr;
+    x_sc = nullptr;
+    if (!detail::sm61_device() || rows == 0u || rows > 8u || (cols & 63u) != 0u || cols > kSm61Q8MaxCols) return false;
+    int32_t* xsum16 = nullptr;
+    return sm61_q8_scratch(x_q8, xsum16, x_sc, err);
+}
+
+void sm61_q8_prequant_mark(const float* x, uint32_t rows, uint32_t cols, uint32_t fmt) {
+    g_preq_x = x;
+    g_preq_rows = rows;
+    g_preq_cols = cols;
+    g_preq_fmt = fmt;
+}
+
+bool sm61_q8q6_prequant_target(uint32_t rows, uint32_t cols, uint8_t*& x_q8, int32_t*& x_sum16, float*& x_sc,
+                               std::string& err) {
+    x_q8 = nullptr;
+    x_sum16 = nullptr;
+    x_sc = nullptr;
+    if (!detail::sm61_device() || rows == 0u || rows > 8u || (cols & 1023u) != 0u || cols > kSm61Q8MaxCols) return false;
+    return sm61_q8_scratch(x_q8, x_sum16, x_sc, err);
+}
+
+bool debug_exact_check_enabled() { return exact_check_on() && g_dbg_pool != nullptr; }
+
+void* debug_pool_alloc(size_t bytes) {
+    if (g_dbg_pool == nullptr) return nullptr;
+    const size_t b = (bytes + 255u) & ~static_cast<size_t>(255u);
+    if (g_dbg_pool_used + b > kDbgPoolBytes) return nullptr;
+    void* p = g_dbg_pool + g_dbg_pool_used;
+    g_dbg_pool_used += b;
+    return p;
+}
+
+void debug_cmp_words(const void* a, const void* b, uint32_t n_words, void* stream) {
+    if (g_dbg_cnt == nullptr || n_words == 0u) return;
+    dbg_cmp_words_kernel<<<(n_words + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint32_t*>(a), static_cast<const uint32_t*>(b), n_words, g_dbg_cnt);
+}
+
+bool debug_cmp_report(unsigned long long& words, unsigned long long& diffs) {
+    words = diffs = 0ull;
+    if (g_dbg_cnt == nullptr) return false;
+    unsigned long long h[2]{};
+    if (cudaMemcpy(h, g_dbg_cnt, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    words = h[0];
+    diffs = h[1];
+    return true;
+}
+
+namespace detail {
+static bool q6_small_rows1_enabled();
+}  // namespace detail
+
+bool router_q6_top8_plan_sm61(const Q6Matrix& w,
+                              const float* x_dev,
+                              float* logits_dev,
+                              uint32_t batch,
+                              int32_t* ids_dev,
+                              float* weights_dev,
+                              const int32_t* layer_expert_to_slot_dev,
+                              const uint8_t* cache_base,
+                              uint64_t slot_bytes,
+                              const uint8_t** out_unique_slots_dev,
+                              uint32_t* out_unique_off_dev,
+                              uint32_t* out_unique_cnt_dev,
+                              uint32_t* out_pair_tok_dev,
+                              float* out_pair_w_dev,
+                              uint32_t* out_num_unique_hits_dev,
+                              bool pack_weights_after_ids,
+                              void* packed_mirror_dev,
+                              void* stream,
+                              std::string& err,
+                              bool& handled) {
+    handled = false;
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_ROUTER_FUSE");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    // Same dispatch conditions as gemv_q6_batch_sm61's one-row-per-warp router path.
+    if (!on || !detail::sm61_device() || w.blocks == nullptr || w.rows != 256u || batch < 2u || batch > 8u ||
+        (w.cols & 1023u) != 0u || w.cols > kSm61Q8MaxCols || (w.cols >> 10) < 1u || !q6_rows4_enabled() ||
+        !q6_small_rows1_enabled()) {
+        return true;
+    }
+    if (packed_mirror_dev != nullptr && !pack_weights_after_ids) return true;
+    uint8_t* xq8 = nullptr;
+    int32_t* xsum16 = nullptr;
+    float* xsc32 = nullptr;
+    std::string scratch_err;
+    if (!sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) return true;
+    handled = true;
+    auto cs = static_cast<cudaStream_t>(stream);
+    quantize_x_q8_sm61_kernel<<<dim3(w.cols >> 5, batch), 32u, 0, cs>>>(x_dev, xq8, xsum16, xsc32, w.cols);
+    RouterPlanArgs a{};
+    a.ids = ids_dev;
+    a.weights = weights_dev;
+    a.layer_expert_to_slot = layer_expert_to_slot_dev;
+    a.cache_base = cache_base;
+    a.slot_bytes = slot_bytes;
+    a.out_unique_slots = out_unique_slots_dev;
+    a.out_unique_off = out_unique_off_dev;
+    a.out_unique_cnt = out_unique_cnt_dev;
+    a.out_pair_tok = out_pair_tok_dev;
+    a.out_pair_w = out_pair_w_dev;
+    a.out_num_unique_hits = out_num_unique_hits_dev;
+    a.packed_mirror = static_cast<uint32_t*>(packed_mirror_dev);
+    a.batch = batch;
+    a.pack_weights_after_ids = pack_weights_after_ids;
+    const bool halve = q6_halve_enabled();
+    auto run = [&](auto Bc) {
+        constexpr int BT = decltype(Bc)::value;
+        if (halve) {
+            router_q6_top8_plan_sm61_kernel<BT, true><<<32u, 256u, 0, cs>>>(w.blocks, w.row_scales, xq8, xsum16, xsc32,
+                                                                            logits_dev, w.cols, a);
+        } else {
+            router_q6_top8_plan_sm61_kernel<BT, false><<<32u, 256u, 0, cs>>>(w.blocks, w.row_scales, xq8, xsum16, xsc32,
+                                                                             logits_dev, w.cols, a);
+        }
+    };
+    switch (batch) {
+        case 2: run(std::integral_constant<int, 2>{}); break;
+        case 3: run(std::integral_constant<int, 3>{}); break;
+        case 4: run(std::integral_constant<int, 4>{}); break;
+        case 5: run(std::integral_constant<int, 5>{}); break;
+        case 6: run(std::integral_constant<int, 6>{}); break;
+        case 7: run(std::integral_constant<int, 7>{}); break;
+        default: run(std::integral_constant<int, 8>{}); break;
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("router_q6_top8_plan_sm61 launch: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
 bool ensure_sm61_q8_scratch(std::string& err) {
     if (!detail::sm61_device()) return true;
     if (g_sm61_q8_scratch_base != nullptr) return true;
@@ -3836,6 +4438,16 @@ bool ensure_sm61_q8_scratch(std::string& err) {
         g_sm61_q8_scratch_base = nullptr;
         err = std::string("sm61 q8 scratch alloc: ") + cudaGetErrorString(ce);
         return false;
+    }
+    if (exact_check_on() && g_dbg_pool == nullptr) {
+        if (cudaMalloc(&g_dbg_pool, kDbgPoolBytes) == cudaSuccess &&
+            cudaMalloc(&g_dbg_cnt, 2 * sizeof(unsigned long long)) == cudaSuccess) {
+            (void) cudaMemset(g_dbg_cnt, 0, 2 * sizeof(unsigned long long));
+            std::fprintf(stderr, "[extensa] EXTENSA_EXACT_CHECK=1: old-vs-new compare of replaced kernels is on\n");
+        } else {
+            g_dbg_pool = nullptr;
+            g_dbg_cnt = nullptr;
+        }
     }
     return true;
 }
@@ -4295,6 +4907,54 @@ bool nvfp4_experts_batch_grouped_f16_sm61(const uint8_t* const* unique_slots_dev
     return true;
 }
 
+// Rows per warp for the sm_61 batched NVFP4 GEMVs (1 = the 1-row kernels). EXTENSA_NVFP4_ROWS=0 forces 1;
+// EXTENSA_NVFP4_ROWS_R=1/2/4 forces a value (bench/A-B only).
+static uint32_t nvfp4_rows_pick(uint32_t rows, uint32_t batch, bool gate_up) {
+    if (!nvfp4_rows_enabled() || batch < 2u) return 1u;
+    static const int forced = [] {
+        const char* env = std::getenv("EXTENSA_NVFP4_ROWS_R");
+        return (env != nullptr && env[0] != '\0') ? std::atoi(env) : 0;
+    }();
+    if (forced == 1 || forced == 2 || forced == 4) return static_cast<uint32_t>(forced);
+    // GTX 1070 cold bench (DFlash2 shapes 256..6144 x 2048..10240): R = 4 fastest except at the batches below.
+    if (rows < 256u) return 1u;
+    if (gate_up) return (batch == 3u || batch == 5u || batch == 6u) ? 4u : 2u;
+    return (batch == 2u || batch == 6u) ? 2u : 4u;
+}
+
+template <int B>
+static void launch_nvfp4_rows_sm61(uint32_t R, const Nvfp4Matrix& w, const uint8_t* xq8, const float* xsc32, float* yb,
+                                   cudaStream_t cs) {
+    if (R == 4u) {
+        gemv_nvfp4_sm61_rows_batch_dp4a_kernel<B, 4><<<(w.rows + 15u) / 16u, 128u, 0, cs>>>(
+            w.data, w.group_scales, w.row_scales, xq8, xsc32, yb, w.rows, w.cols);
+    } else if (R == 2u) {
+        gemv_nvfp4_sm61_rows_batch_dp4a_kernel<B, 2><<<(w.rows + 7u) / 8u, 128u, 0, cs>>>(
+            w.data, w.group_scales, w.row_scales, xq8, xsc32, yb, w.rows, w.cols);
+    } else {
+        gemv_nvfp4_sm61_batch_dp4a_kernel<B><<<(w.rows + 3u) / 4u, 128u, 0, cs>>>(
+            w.data, w.group_scales, w.row_scales, xq8, xsc32, yb, w.rows, w.cols);
+    }
+}
+
+template <int B>
+static void launch_nvfp4_gate_up_rows_sm61(uint32_t R, const Nvfp4Matrix& gw, const Nvfp4Matrix& uw, const uint8_t* xq8,
+                                           const float* xsc32, float* ob, cudaStream_t cs) {
+    if (R == 4u) {
+        gemv_nvfp4_sm61_rows_gate_up_swiglu_dp4a_kernel<B, 4><<<(gw.rows + 15u) / 16u, 128u, 0, cs>>>(
+            gw.data, gw.group_scales, gw.row_scales, uw.data, uw.group_scales, uw.row_scales,
+            xq8, xsc32, ob, gw.rows, gw.cols);
+    } else if (R == 2u) {
+        gemv_nvfp4_sm61_rows_gate_up_swiglu_dp4a_kernel<B, 2><<<(gw.rows + 7u) / 8u, 128u, 0, cs>>>(
+            gw.data, gw.group_scales, gw.row_scales, uw.data, uw.group_scales, uw.row_scales,
+            xq8, xsc32, ob, gw.rows, gw.cols);
+    } else {
+        gemv_nvfp4_sm61_gate_up_swiglu_dp4a_kernel<B><<<(gw.rows + 3u) / 4u, 128u, 0, cs>>>(
+            gw.data, gw.group_scales, gw.row_scales, uw.data, uw.group_scales, uw.row_scales,
+            xq8, xsc32, ob, gw.rows, gw.cols);
+    }
+}
+
 bool gemv_nvfp4_batch_sm61(const Nvfp4Matrix& w,
                            const float* x_dev,
                            float* y_dev,
@@ -4311,28 +4971,22 @@ bool gemv_nvfp4_batch_sm61(const Nvfp4Matrix& w,
         int32_t* xsum16 = nullptr;
         float* xsc32 = nullptr;
         std::string scratch_err;
+        const bool preq = take_prequant(xb, b, w.cols);
         if ((w.cols & 31u) == 0u && w.cols <= kSm61Q8MaxCols &&
             sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) {
-            quantize_mixed_q8_per32_sm61_kernel<<<dim3(w.cols >> 5, b), 32u, 0, cs>>>(
-                xb, xq8, xsc32, w.cols);
+            sm61_quantize_x(preq, xb, xq8, xsc32, w.cols, b, cs);
             const uint32_t grid = (w.rows + 3u) / 4u;
+            const uint32_t R = nvfp4_rows_pick(w.rows, b, false);
             switch (b) {
                 case 1: gemv_nvfp4_sm61_batch_dp4a_kernel<1><<<grid, 128u, 0, cs>>>(
                     w.data, w.group_scales, w.row_scales, xq8, xsc32, yb, w.rows, w.cols); break;
-                case 2: gemv_nvfp4_sm61_batch_dp4a_kernel<2><<<grid, 128u, 0, cs>>>(
-                    w.data, w.group_scales, w.row_scales, xq8, xsc32, yb, w.rows, w.cols); break;
-                case 3: gemv_nvfp4_sm61_batch_dp4a_kernel<3><<<grid, 128u, 0, cs>>>(
-                    w.data, w.group_scales, w.row_scales, xq8, xsc32, yb, w.rows, w.cols); break;
-                case 4: gemv_nvfp4_sm61_batch_dp4a_kernel<4><<<grid, 128u, 0, cs>>>(
-                    w.data, w.group_scales, w.row_scales, xq8, xsc32, yb, w.rows, w.cols); break;
-                case 5: gemv_nvfp4_sm61_batch_dp4a_kernel<5><<<grid, 128u, 0, cs>>>(
-                    w.data, w.group_scales, w.row_scales, xq8, xsc32, yb, w.rows, w.cols); break;
-                case 6: gemv_nvfp4_sm61_batch_dp4a_kernel<6><<<grid, 128u, 0, cs>>>(
-                    w.data, w.group_scales, w.row_scales, xq8, xsc32, yb, w.rows, w.cols); break;
-                case 7: gemv_nvfp4_sm61_batch_dp4a_kernel<7><<<grid, 128u, 0, cs>>>(
-                    w.data, w.group_scales, w.row_scales, xq8, xsc32, yb, w.rows, w.cols); break;
-                default: gemv_nvfp4_sm61_batch_dp4a_kernel<8><<<grid, 128u, 0, cs>>>(
-                    w.data, w.group_scales, w.row_scales, xq8, xsc32, yb, w.rows, w.cols); break;
+                case 2: launch_nvfp4_rows_sm61<2>(R, w, xq8, xsc32, yb, cs); break;
+                case 3: launch_nvfp4_rows_sm61<3>(R, w, xq8, xsc32, yb, cs); break;
+                case 4: launch_nvfp4_rows_sm61<4>(R, w, xq8, xsc32, yb, cs); break;
+                case 5: launch_nvfp4_rows_sm61<5>(R, w, xq8, xsc32, yb, cs); break;
+                case 6: launch_nvfp4_rows_sm61<6>(R, w, xq8, xsc32, yb, cs); break;
+                case 7: launch_nvfp4_rows_sm61<7>(R, w, xq8, xsc32, yb, cs); break;
+                default: launch_nvfp4_rows_sm61<8>(R, w, xq8, xsc32, yb, cs); break;
             }
         } else if (b == 1u) {
             if (!gemv_nvfp4(w, xb, yb, stream, err)) return false;
@@ -4346,6 +5000,82 @@ bool gemv_nvfp4_batch_sm61(const Nvfp4Matrix& w,
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("gemv_nvfp4_batch_sm61 launch: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+// Up to 6 NVFP4 matrices of the same activations (2 <= batch <= 8, rows >= 256 each): x is quantized once and all
+// matrices run in one launch of the R-rows-per-warp kernel (bit-identical to gemv_nvfp4_batch_sm61 per matrix).
+// Sets handled = false (and does nothing) when the shapes, the batch or the switches do not allow it.
+// EXTENSA_NVFP4_MULTI=0 disables it.
+bool gemv_nvfp4_multi_batch_sm61(const Nvfp4Matrix* const* ws,
+                                 float* const* ys,
+                                 uint32_t n,
+                                 const float* x_dev,
+                                 uint32_t batch,
+                                 void* stream,
+                                 std::string& err,
+                                 bool& handled) {
+    handled = false;
+    static const bool multi_on = [] {
+        const char* env = std::getenv("EXTENSA_NVFP4_MULTI");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    if (!multi_on || n == 0u || n > 6u || batch < 2u || batch > 8u) return true;
+    const uint32_t cols = ws[0]->cols;
+    if ((cols & 63u) != 0u || cols > kSm61Q8MaxCols) return true;
+    uint32_t min_rows = ws[0]->rows;
+    for (uint32_t m = 0; m < n; ++m) {
+        if (ws[m]->cols != cols || ws[m]->data == nullptr) return true;
+        if (ws[m]->rows < min_rows) min_rows = ws[m]->rows;
+    }
+    const uint32_t R = nvfp4_rows_pick(min_rows, batch, false);
+    if (R == 1u) return true;
+    uint8_t* xq8 = nullptr;
+    int32_t* xsum16 = nullptr;
+    float* xsc32 = nullptr;
+    std::string scratch_err;
+    const bool preq_note = (x_dev == g_preq_x && batch == g_preq_rows && cols == g_preq_cols && g_preq_fmt == 0u);
+    if (!sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) return true;
+    const bool preq = preq_note;
+    auto cs = static_cast<cudaStream_t>(stream);
+    Nvfp4MultiArgs a{};
+    const uint32_t rows_per_cta = 4u * R;
+    uint32_t grid = 0u;
+    for (uint32_t m = 0; m < n; ++m) {
+        a.data[m] = ws[m]->data;
+        a.gscales[m] = ws[m]->group_scales;
+        a.rscales[m] = ws[m]->row_scales;
+        a.y[m] = ys[m];
+        a.rows[m] = ws[m]->rows;
+        a.start[m] = grid;
+        grid += (ws[m]->rows + rows_per_cta - 1u) / rows_per_cta;
+    }
+    a.start[n] = grid;
+    a.n = n;
+    handled = true;
+    sm61_quantize_x(preq, x_dev, xq8, xsc32, cols, batch, cs);
+    auto run = [&](auto Bc) {
+        constexpr int BT = decltype(Bc)::value;
+        if (R == 4u) {
+            gemv_nvfp4_sm61_multi_rows_batch_dp4a_kernel<BT, 4><<<grid, 128u, 0, cs>>>(a, xq8, xsc32, cols);
+        } else {
+            gemv_nvfp4_sm61_multi_rows_batch_dp4a_kernel<BT, 2><<<grid, 128u, 0, cs>>>(a, xq8, xsc32, cols);
+        }
+    };
+    switch (batch) {
+        case 2: run(std::integral_constant<int, 2>{}); break;
+        case 3: run(std::integral_constant<int, 3>{}); break;
+        case 4: run(std::integral_constant<int, 4>{}); break;
+        case 5: run(std::integral_constant<int, 5>{}); break;
+        case 6: run(std::integral_constant<int, 6>{}); break;
+        case 7: run(std::integral_constant<int, 7>{}); break;
+        default: run(std::integral_constant<int, 8>{}); break;
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("gemv_nvfp4_multi_batch_sm61 launch: ") + cudaGetErrorString(e);
         return false;
     }
     return true;
@@ -4368,17 +5098,14 @@ bool gemv_nvfp4_gate_up_swiglu_batch_sm61(const Nvfp4Matrix& gate_w,
         int32_t* xsum16 = nullptr;
         float* xsc32 = nullptr;
         std::string scratch_err;
+        const bool preq = take_prequant(xb, b, gate_w.cols);
         if ((gate_w.cols & 31u) == 0u && gate_w.cols <= kSm61Q8MaxCols &&
             sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) {
-            quantize_mixed_q8_per32_sm61_kernel<<<dim3(gate_w.cols >> 5, b), 32u, 0, cs>>>(
-                xb, xq8, xsc32, gate_w.cols);
-            const uint32_t grid_dp4a = (gate_w.rows + 3u) / 4u;
+            sm61_quantize_x(preq, xb, xq8, xsc32, gate_w.cols, b, cs);
+            const uint32_t R = nvfp4_rows_pick(gate_w.rows, b, true);
             auto run_b = [&](auto Bc) {
                 constexpr int BT = decltype(Bc)::value;
-                gemv_nvfp4_sm61_gate_up_swiglu_dp4a_kernel<BT><<<grid_dp4a, 128u, 0, cs>>>(
-                    gate_w.data, gate_w.group_scales, gate_w.row_scales,
-                    up_w.data, up_w.group_scales, up_w.row_scales,
-                    xq8, xsc32, ob, gate_w.rows, gate_w.cols);
+                launch_nvfp4_gate_up_rows_sm61<BT>(BT >= 2 ? R : 1u, gate_w, up_w, xq8, xsc32, ob, cs);
             };
             switch (b) {
                 case 1: run_b(std::integral_constant<int, 1>{}); break;
@@ -4468,12 +5195,22 @@ bool gemv_q6_batch_sm61(const Q6Matrix& w,
                         // on 15 SMs (GTX 1070 bench: router 11-21 -> 8-14 us at B=2..8; 2 rows per warp was
                         // in between). Same per-row arithmetic as the 4-row kernel.
                         const uint32_t grid = (w.rows + 3u) / 4u;
-                        gemv_q6_sm61_rows_batch_dp4a_kernel<BT, 1><<<grid, 128u, 0, cs>>>(
-                            w.blocks, w.row_scales, xq8, xsum16, xsc32, yb, w.rows, w.cols);
+                        if (q6_halve_enabled()) {
+                            gemv_q6_sm61_rows_batch_dp4a_kernel<BT, 1, true><<<grid, 128u, 0, cs>>>(
+                                w.blocks, w.row_scales, xq8, xsum16, xsc32, yb, w.rows, w.cols);
+                        } else {
+                            gemv_q6_sm61_rows_batch_dp4a_kernel<BT, 1><<<grid, 128u, 0, cs>>>(
+                                w.blocks, w.row_scales, xq8, xsum16, xsc32, yb, w.rows, w.cols);
+                        }
                     } else if (q6_rows4_enabled()) {
                         const uint32_t grid = (w.rows + 15u) / 16u;
-                        gemv_q6_sm61_rows_batch_dp4a_kernel<BT, 4><<<grid, 128u, 0, cs>>>(
-                            w.blocks, w.row_scales, xq8, xsum16, xsc32, yb, w.rows, w.cols);
+                        if (q6_halve_enabled()) {
+                            gemv_q6_sm61_rows_batch_dp4a_kernel<BT, 4, true><<<grid, 128u, 0, cs>>>(
+                                w.blocks, w.row_scales, xq8, xsum16, xsc32, yb, w.rows, w.cols);
+                        } else {
+                            gemv_q6_sm61_rows_batch_dp4a_kernel<BT, 4><<<grid, 128u, 0, cs>>>(
+                                w.blocks, w.row_scales, xq8, xsum16, xsc32, yb, w.rows, w.cols);
+                        }
                     } else {
                         const uint32_t grid = (w.rows + 3u) / 4u;
                         gemv_q6_sm61_warp_batch_dp4a_kernel<BT><<<grid, 128u, 0, cs>>>(
@@ -4564,13 +5301,27 @@ bool gemv_q6_multi_batch_sm61(const Q6Matrix* const* ws,
     handled = true;
     quantize_x_q8_sm61_kernel<<<dim3(cols >> 5, batch), 32u, 0, cs>>>(x_dev, xq8, xsum16, xsc32, cols);
     switch (batch) {
-        case 2: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<2><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
-        case 3: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<3><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
-        case 4: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<4><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
-        case 5: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<5><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
-        case 6: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<6><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
-        case 7: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<7><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
-        default: gemv_q6_sm61_multi_rows_batch_dp4a_kernel<8><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols); break;
+        case 2: if (q6_halve_enabled()) gemv_q6_sm61_multi_rows_batch_dp4a_kernel<2, true><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 else gemv_q6_sm61_multi_rows_batch_dp4a_kernel<2><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 break;
+        case 3: if (q6_halve_enabled()) gemv_q6_sm61_multi_rows_batch_dp4a_kernel<3, true><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 else gemv_q6_sm61_multi_rows_batch_dp4a_kernel<3><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 break;
+        case 4: if (q6_halve_enabled()) gemv_q6_sm61_multi_rows_batch_dp4a_kernel<4, true><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 else gemv_q6_sm61_multi_rows_batch_dp4a_kernel<4><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 break;
+        case 5: if (q6_halve_enabled()) gemv_q6_sm61_multi_rows_batch_dp4a_kernel<5, true><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 else gemv_q6_sm61_multi_rows_batch_dp4a_kernel<5><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 break;
+        case 6: if (q6_halve_enabled()) gemv_q6_sm61_multi_rows_batch_dp4a_kernel<6, true><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 else gemv_q6_sm61_multi_rows_batch_dp4a_kernel<6><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 break;
+        case 7: if (q6_halve_enabled()) gemv_q6_sm61_multi_rows_batch_dp4a_kernel<7, true><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 else gemv_q6_sm61_multi_rows_batch_dp4a_kernel<7><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 break;
+        default: if (q6_halve_enabled()) gemv_q6_sm61_multi_rows_batch_dp4a_kernel<8, true><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 else gemv_q6_sm61_multi_rows_batch_dp4a_kernel<8><<<grid, 128u, 0, cs>>>(a, xq8, xsum16, xsc32, cols);
+                 break;
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -4742,9 +5493,25 @@ bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
     int32_t* xsum16 = nullptr;
     float* xsc32 = nullptr;
     std::string scratch_err;
+    const bool preq = take_prequant(xn_dev, batch, down.cols, 1u);
     if (sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) {
-        quantize_x_q8_sm61_kernel<<<dim3(down.cols >> 5, batch), 32u, 0, cs>>>(
-            xn_dev, xq8, xsum16, xsc32, down.cols);
+        if (!preq) {
+            quantize_x_q8_sm61_kernel<<<dim3(down.cols >> 5, batch), 32u, 0, cs>>>(
+                xn_dev, xq8, xsum16, xsc32, down.cols);
+        } else if (exact_check_on() && g_dbg_cnt != nullptr) {
+            // EXTENSA_EXACT_CHECK=1: the skipped quantize into a shadow buffer, compared with the producer's bytes.
+            static uint8_t* sh = nullptr;
+            if (sh == nullptr) sh = static_cast<uint8_t*>(debug_pool_alloc(160u << 10));
+            if (sh != nullptr) {
+                int32_t* sh_s16 = reinterpret_cast<int32_t*>(sh + (96u << 10));
+                float* sh_sc = reinterpret_cast<float*>(sh + (128u << 10));
+                quantize_x_q8_sm61_kernel<<<dim3(down.cols >> 5, batch), 32u, 0, cs>>>(xn_dev, sh, sh_s16, sh_sc,
+                                                                                       down.cols);
+                debug_cmp_words(sh, xq8, batch * down.cols / 4u, cs);
+                debug_cmp_words(sh_s16, xsum16, batch * (down.cols >> 4), cs);
+                debug_cmp_words(sh_sc, xsc32, batch * (down.cols >> 5), cs);
+            }
+        }
         const cudaError_t qe = cudaGetLastError();
         if (qe != cudaSuccess) {
             err = std::string("quantize_x_q8_sm61 launch: ") + cudaGetErrorString(qe);

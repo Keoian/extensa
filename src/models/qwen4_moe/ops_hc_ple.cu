@@ -1,5 +1,6 @@
 #include "ops_common.cuh"
 #include "../../ops/gemv_common.cuh"
+#include "extensa/ops/q8_per32.cuh"
 
 #include <cooperative_groups.h>
 #include <atomic>
@@ -539,6 +540,7 @@ __global__ void gr_post_residual_kernel(float* __restrict__ R,
 
 // Fused residual write + next per-stream RMSNorm: Grid (hc, batch), Block 256.
 // Fast register-cached float4 path for hidden==2048 reads R ONCE and optionally emits BF16 in-register!
+template <bool Q8>
 __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                                 const float* __restrict__ block_out,
                                                 const float* __restrict__ inject,
@@ -547,7 +549,10 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                                 uint16_t* __restrict__ xn_bf16_out,
                                                 uint32_t hidden,
                                                 uint32_t hc,
-                                                float eps) {
+                                                float eps,
+                                                uint8_t* __restrict__ q8_out,
+                                                int32_t* __restrict__ q8_sum16,
+                                                float* __restrict__ q8_sc) {
     const uint32_t c = blockIdx.x;
     const uint32_t b = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -586,6 +591,11 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
         const float4 y1 = make_float4(rv1.x * sc * g1.x, rv1.y * sc * g1.y, rv1.z * sc * g1.z, rv1.w * sc * g1.w);
         *reinterpret_cast<float4*>(xn_out + r_base + d0) = y0;
         *reinterpret_cast<float4*>(xn_out + r_base + d1) = y1;
+        if constexpr (Q8) {
+            // Row b of the HC down input is [hc][2048]: column c * 2048 + d.
+            ::extensa::ops::q8q6_x4_warp_store(y0, q8_out, q8_sum16, q8_sc, b, c * 2048u + d0, hc * 2048u);
+            ::extensa::ops::q8q6_x4_warp_store(y1, q8_out, q8_sum16, q8_sc, b, c * 2048u + d1, hc * 2048u);
+        }
         if (xn_bf16_out != nullptr) {
             const __nv_bfloat162 b00 = __floats2bfloat162_rn(y0.x, y0.y);
             const __nv_bfloat162 b01 = __floats2bfloat162_rn(y0.z, y0.w);
@@ -3205,10 +3215,13 @@ bool gr_post_residual(float* R_dev, const float* block_out_dev, const float* inj
 bool gr_post_residual_rmsnorm(float* R_dev, const float* block_out_dev, const float* inject_dev,
                               const float* next_gamma_dev, float* xn_out_dev,
                               uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err, uint32_t batch,
-                              uint16_t* xn_bf16_out_dev) {
-    return pdl_launch("gr_post_residual_rmsnorm", err, gr_post_residual_rmsnorm_kernel,
+                              uint16_t* xn_bf16_out_dev, uint8_t* q8_out_dev, int32_t* q8_sum16_dev, float* q8_sc_dev) {
+    const bool q8 = (q8_out_dev != nullptr && q8_sum16_dev != nullptr && q8_sc_dev != nullptr && hidden == 2048u);
+    return pdl_launch("gr_post_residual_rmsnorm", err,
+                      q8 ? gr_post_residual_rmsnorm_kernel<true> : gr_post_residual_rmsnorm_kernel<false>,
                       dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
-                      R_dev, block_out_dev, inject_dev, next_gamma_dev, xn_out_dev, xn_bf16_out_dev, hidden, hc, eps);
+                      R_dev, block_out_dev, inject_dev, next_gamma_dev, xn_out_dev, xn_bf16_out_dev, hidden, hc, eps,
+                      q8_out_dev, q8_sum16_dev, q8_sc_dev);
 }
 
 bool ple_dequant_fp8(const uint8_t* raw_fp8_dev, float weight_scale, float* out_f32_dev,

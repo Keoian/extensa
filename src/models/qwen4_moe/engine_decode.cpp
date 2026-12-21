@@ -1,6 +1,7 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 
 #include "extensa/core/assert.hpp"
+#include "extensa/core/env_once.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/spec_iso.hpp"
@@ -19,8 +20,11 @@
 #include <cstring>
 #include <fstream>
 #include <numeric>
+#include <thread>
 
 namespace extensa::models::qwen4_moe {
+
+void dflash2_draft_ktrace_dump(FILE* f, void* base_ev);  // dflash2.cpp (EXTENSA_ROUND_TRACE_K & 2)
 
 namespace {
 
@@ -138,7 +142,8 @@ struct RoundTrace {
     void* evQ[64]{};
     uint8_t recf[kNumFixed]{};
     uint8_t rec[64]{};
-    // EXTENSA_ROUND_TRACE_K=1 adds one "K" line per round: per layer, GPU marks after each pre-MoE kernel group.
+    // EXTENSA_ROUND_TRACE_K=1 (bit 0) adds one "K" line per round: per layer, GPU marks after each pre-MoE kernel
+    // group. Bit 1 (K=2/3) adds one "J" line with the drafter graph's marks (dflash2.cpp).
     static constexpr int kNumK = 20;
     bool kon{false};
     void* evK[64][kNumK]{};
@@ -147,6 +152,8 @@ struct RoundTrace {
     double h[kNumHost]{};
     double rw_us{0.0}, cpu_us{0.0}, ple_us{0.0}, l0_rw_us{0.0}, q8w_us{0.0};
     uint64_t ple_reads0{0}, ple_hits0{0}, promos0{0};
+    uint64_t ev0{0}, tp0{0}, pf0{0};
+    uint32_t utail{0};  // CPU-computed experts read from the pageable arena tail this round
     double ple_io0{0.0};
     uint32_t umiss{0}, lmiss{0};
     std::string pend;
@@ -167,7 +174,7 @@ struct RoundTrace {
                     cuda_event_create(evR[i], e);
                     cuda_event_create(evQ[i], e);
                 }
-                if (const char* k = std::getenv("EXTENSA_ROUND_TRACE_K"); k && std::atoi(k) != 0) {
+                if (const char* k = std::getenv("EXTENSA_ROUND_TRACE_K"); k && (std::atoi(k) & 1) != 0) {
                     kon = true;
                     for (int i = 0; i < 64; ++i)
                         for (int j = 0; j < kNumK; ++j) cuda_event_create(evK[i][j], e);
@@ -237,6 +244,7 @@ struct RoundTrace {
                     if (first) std::fputc('-', f);
                 }
             }
+            dflash2_draft_ktrace_dump(f, evf[kD0]);
         }
         for (auto& r : recK) r = 0u;
         std::fputc('\n', f);
@@ -247,6 +255,74 @@ struct RoundTrace {
     }
 };
 RoundTrace g_round_trace{};
+
+// EXTENSA_TAIL_TRACE=<file> (diagnostic, off by default): a background thread writes, every 2 s, the time (us since the
+// round trace base), resident 4 KiB pages of the pageable expert-arena tail (QueryWorkingSetEx), tail pages, process
+// page faults, locked tail bytes (EXTENSA_LOCK_TAIL=1) and the query time (us).
+void start_tail_sampler(const PinnedArena& arena, std::chrono::steady_clock::time_point tbase) {
+    static bool started = false;
+    if (started) return;
+    started = true;
+    const char* p = std::getenv("EXTENSA_TAIL_TRACE");
+    if (p == nullptr || p[0] == '\0') return;
+    FILE* f = std::fopen(p, "w");
+    if (f == nullptr) return;
+    // EXTENSA_WS_WATCH=1 additionally classifies every working-set fault (GetWsChangesEx, polled every 10 ms) by
+    // address: pinned arena prefix / pageable tail / anything else, written as "W" lines every 2 s.
+    const char* ww = std::getenv("EXTENSA_WS_WATCH");
+    if (ww != nullptr && ww[0] == '1') {
+#ifdef _WIN32
+        if (::K32InitializeProcessForWsWatch(::GetCurrentProcess())) {
+            std::thread([f, &arena, tbase]() {
+                std::vector<PSAPI_WS_WATCH_INFORMATION_EX> buf(65536);
+                uint64_t c_pre = 0, c_tail = 0, c_oth = 0, overflows = 0;
+                auto last = std::chrono::steady_clock::now();
+                for (;;) {
+                    DWORD cb = static_cast<DWORD>(buf.size() * sizeof(buf[0]));
+                    if (::K32GetWsChangesEx(::GetCurrentProcess(), buf.data(), &cb)) {
+                        const uintptr_t b = reinterpret_cast<uintptr_t>(arena.host_base());
+                        const uintptr_t pe = b + arena.pinned_bytes(), ce = b + arena.capacity();
+                        for (const auto& w : buf) {
+                            if (w.BasicInfo.FaultingPc == nullptr && w.BasicInfo.FaultingVa == nullptr) break;
+                            const uintptr_t va = reinterpret_cast<uintptr_t>(w.BasicInfo.FaultingVa) & ~uintptr_t(1);
+                            if (va >= b && va < pe) ++c_pre;
+                            else if (va >= pe && va < ce) ++c_tail;
+                            else ++c_oth;
+                        }
+                    } else if (::GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+                        ++overflows;
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - last >= std::chrono::seconds(2)) {
+                        std::fprintf(f, "W %.0f %llu %llu %llu %llu\n",
+                                     std::chrono::duration<double, std::micro>(now - tbase).count(),
+                                     static_cast<unsigned long long>(c_pre), static_cast<unsigned long long>(c_tail),
+                                     static_cast<unsigned long long>(c_oth), static_cast<unsigned long long>(overflows));
+                        std::fflush(f);
+                        last = now;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }).detach();
+        }
+#endif
+    }
+    std::thread([f, &arena, tbase]() {
+        for (;;) {
+            uint64_t tot = 0;
+            const auto t = std::chrono::steady_clock::now();
+            const int64_t res = arena.tail_resident_pages(&tot);
+            const double q_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count();
+            std::fprintf(f, "T %.0f %lld %llu %llu %llu %.0f\n",
+                         std::chrono::duration<double, std::micro>(t - tbase).count(), static_cast<long long>(res),
+                         static_cast<unsigned long long>(tot),
+                         static_cast<unsigned long long>(compat::process_page_fault_count()),
+                         static_cast<unsigned long long>(arena.locked_bytes()), q_us);
+            std::fflush(f);
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+    }).detach();
+}
 
 struct ScopedPendingMoeCombineClear {
     ~ScopedPendingMoeCombineClear() { tl_pending_moe_combine = {}; }
@@ -1027,14 +1103,57 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         }
         // 1. Batched Router + top-8 (+ fused device route plan under EXTENSA_DECODE_FUSE_V2=1!) + ONE packed 512 B D2H!
         const uint16_t* router_x_f16 = (mlp_x_f16_ready && !use_sm61_q8) ? d_x_bf16_scratch_ : nullptr;
-        if (lw.router_gate_q6.blocks != nullptr) {
+        // sm_61: router GEMV + top-8 + route plan in one launch (EXTENSA_ROUTER_FUSE=0 restores the two launches).
+        bool router_fused = false;
+        if (lw.router_gate_q6.blocks != nullptr && use_sm61_q8 && router_x_f16 == nullptr && fused_router_plan &&
+            !fuse_router_q8) {
+            if (!ops::router_q6_top8_plan_sm61(
+                    lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, d_b_router_ids_, d_b_router_weights_,
+                    d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts, cache_base, el.slot_bytes,
+                    d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_, d_g_pair_tok_, d_g_pair_w_,
+                    d_num_unique_hits_, pack_router_d2h, router_mirror ? pinned_dev(h_b_ids_) : nullptr, stream_, err,
+                    router_fused)) {
+                return false;
+            }
+        }
+        if (router_fused && ops::debug_exact_check_enabled()) {
+            // EXTENSA_EXACT_CHECK=1: the two-launch path into shadow buffers; logits, ids (+ packed weights), weights
+            // and the unique-hit count compared word by word (the plan lists' order is atomic-order dependent).
+            static uint8_t* sh = nullptr;
+            if (sh == nullptr) sh = static_cast<uint8_t*>(ops::debug_pool_alloc(64u << 10));
+            if (sh != nullptr && batch <= 8u) {
+                float* sh_logits = reinterpret_cast<float*>(sh);                  // 8 x 256 f32
+                int32_t* sh_ids = reinterpret_cast<int32_t*>(sh + (8u << 10));    // 8 x 16 words
+                float* sh_w = reinterpret_cast<float*>(sh + (9u << 10));          // 8 x 8 f32
+                auto** sh_us = reinterpret_cast<const uint8_t**>(sh + (10u << 10));  // 256 ptrs
+                uint32_t* sh_uo = reinterpret_cast<uint32_t*>(sh + (12u << 10));
+                uint32_t* sh_uc = reinterpret_cast<uint32_t*>(sh + (13u << 10));
+                uint32_t* sh_pt = reinterpret_cast<uint32_t*>(sh + (14u << 10));
+                float* sh_pw = reinterpret_cast<float*>(sh + (15u << 10));
+                uint32_t* sh_nu = reinterpret_cast<uint32_t*>(sh + (16u << 10));
+                if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, sh_logits, batch, stream_, err)) return false;
+                if (!dflash2_kernels::moe_router_top8_and_plan_batch(
+                        sh_logits, sh_ids, sh_w, d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
+                        cache_base, el.slot_bytes, batch, sh_us, sh_uo, sh_uc, sh_pt, sh_pw, sh_nu, stream_, err,
+                        pack_router_d2h, nullptr)) {
+                    return false;
+                }
+                ops::debug_cmp_words(sh_logits, d_b_small_a_, batch * S::kNumExperts, stream_);
+                ops::debug_cmp_words(sh_ids, d_b_router_ids_, batch * S::kTopK * (pack_router_d2h ? 2u : 1u), stream_);
+                ops::debug_cmp_words(sh_w, d_b_router_weights_, batch * S::kTopK, stream_);
+                ops::debug_cmp_words(sh_nu, d_num_unique_hits_, 1u, stream_);
+            }
+        }
+        if (router_fused) {
+        } else if (lw.router_gate_q6.blocks != nullptr) {
             if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, err, router_x_f16)) return false;
         } else {
             if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, err))
                 return false;
         }
         if (verify_mode) g_round_trace.kmark(layer_idx, 15, stream_);
-        if (fuse_router_q8) {
+        if (router_fused) {
+        } else if (fuse_router_q8) {
             if (!kernels::moe_router_top8_gate_q8_plan_batch(
                     d_b_small_a_, d_b_mixed_, /*shared_expert_gate_bf16_dev=*/nullptr,
                     d_b_router_ids_, d_b_router_weights_, /*shared_gate_scalar_dev=*/nullptr,
@@ -1451,6 +1570,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 ++u_pcie;
                 ++stats_.decode_pcie_split_experts;
             } else {
+                if (verify_mode && g_round_trace.on() && exp_off >= w_->pinned_experts.pinned_bytes()) {
+                    ++g_round_trace.utail;
+                }
                 m_slots[u_cpu_total] = src_host;
                 m_off[u_cpu_total] = total_cpu_pairs;
                 m_cnt[u_cpu_total] = cnt;
@@ -2891,9 +3013,27 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                           S::kHiddenSize, S::kHcCount, eps, stream_, err, batch))
                 return false;
         } else {
+            // sm_61 (EXTENSA_HC_Q8_FUSE, default on): the norm also writes xn's int8 form for the HC down read next.
+            static ::extensa::EnvOnce kEnv_hc_q8_fuse{"EXTENSA_HC_Q8_FUSE"};
+            const char* hq = kEnv_hc_q8_fuse.get();
+            const bool hc_q8 = blas_.is_sm61() && mlp_inj_down && batch >= 2u && batch <= 8u &&
+                               !(hq != nullptr && hq[0] != '\0' && std::atoi(hq) == 0);
+            uint8_t* hq8 = nullptr;
+            int32_t* hs16 = nullptr;
+            float* hsc = nullptr;
+            if (hc_q8) {
+                std::string q8_err;
+                if (!ops::sm61_q8q6_prequant_target(batch, S::kHcCount * S::kHiddenSize, hq8, hs16, hsc, q8_err)) {
+                    hq8 = nullptr;
+                    hs16 = nullptr;
+                    hsc = nullptr;
+                }
+            }
             if (!kernels::gr_post_residual_rmsnorm(d_b_R_, d_b_block_out_, d_b_hc_inject_, lw.mlp_hc.hc_norm,
-                                                   d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err, batch))
+                                                   d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err, batch,
+                                                   nullptr, hq8, hs16, hsc))
                 return false;
+            if (hq8 != nullptr) ops::sm61_q8_prequant_mark(d_b_xn_, batch, S::kHcCount * S::kHiddenSize, 1u);
         }
         if (verify_mode) g_round_trace.kmark(l, 13, stream_);
         if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, err, /*xn_ready=*/true, mlp_mixed_f16,
@@ -3156,6 +3296,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         g_round_trace.ple_hits0 = stats_.ple_ram_hits;
         g_round_trace.ple_io0 = stats_.ple_io_ms;
         g_round_trace.promos0 = stats_.round_promos_launched;
+        g_round_trace.ev0 = stats_.expert_evictions;
+        g_round_trace.tp0 = stats_.tail_promos;
+        g_round_trace.pf0 = compat::process_page_fault_count();
+        g_round_trace.utail = 0u;
+        start_tail_sampler(w_->pinned_experts, g_round_trace.tbase);
         g_round_trace.gpu(RoundTrace::kD0, stream_);
     }
 
@@ -3180,7 +3325,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const bool has_rep_pen = (params.repetition_penalty != 1.0f);
     bool tree_spec_enabled = !constrained_active;
     if (!constrained_active) {
-        if (const char* env_ts = std::getenv("EXTENSA_TREE_SPEC")) {
+        static ::extensa::EnvOnce kEnv_tree_spec{"EXTENSA_TREE_SPEC"};
+        if (const char* env_ts = kEnv_tree_spec.get()) {
             tree_spec_enabled = (std::atoi(env_ts) != 0);
         }
     }
@@ -3416,7 +3562,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // When temperature > 0, uses exact GPU stochastic draft sampling q(·; T, top_p, top_k, rep_penalty)
         // for lossless Leviathan-Chen / Block Verification rejection sampling!
         bool use_stoch = (params.temperature > 0.0f);
-        if (const char* env_s = std::getenv("EXTENSA_STOCH_DRAFT")) {
+        static ::extensa::EnvOnce kEnv_stoch_draft{"EXTENSA_STOCH_DRAFT"};
+        if (const char* env_s = kEnv_stoch_draft.get()) {
             use_stoch = (std::atoi(env_s) != 0) && (params.temperature > 0.0f);
         }
         // Dual-Stratum Counterfactual Draft Shaping EMA (EXTENSA_DUAL_SHAPING_EMA=1 default):
@@ -3428,13 +3575,15 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         const bool dual_ema_on = use_stoch && dual_shaping_ema_enabled() && stoch_ema_enabled();
         float fixed_mult = 0.0f;
         bool fixed_mult_explicit = false;
-        if (const char* env_m = std::getenv("EXTENSA_DRAFT_T_MULT")) {
+        static ::extensa::EnvOnce kEnv_draft_t_mult{"EXTENSA_DRAFT_T_MULT"};
+        if (const char* env_m = kEnv_draft_t_mult.get()) {
             if (env_m[0] != '\0') {
                 fixed_mult = static_cast<float>(std::atof(env_m));
                 fixed_mult_explicit = true;
             }
         }
-        const char* env_sc = std::getenv("EXTENSA_DRAFT_SCALE");
+        static ::extensa::EnvOnce kEnv_draft_scale{"EXTENSA_DRAFT_SCALE"};
+        const char* env_sc = kEnv_draft_scale.get();
         const bool draft_scale_explicit = (env_sc != nullptr && env_sc[0] != '\0');
         if (!fixed_mult_explicit && shaping_on) {
             if (draft_scale_explicit || !dual_ema_on) {
@@ -3542,7 +3691,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // With EXTENSA_CAUSAL_ALPHA_FIX=1 (default) and EXTENSA_CAUSAL_TRIM=0, pin V = max_V (<= 8) on
         // stochastic DFlash2 rounds unless EXTENSA_SPEC_COST_MODEL or EXTENSA_SPEC_CONF is explicitly set,
         // preventing silent window collapse on creative prose (DEAD_ENDS.md #7) and ensuring 0% TVD bias.
-        const char* env_cm = std::getenv("EXTENSA_SPEC_COST_MODEL");
+        static ::extensa::EnvOnce kEnv_spec_cost_model{"EXTENSA_SPEC_COST_MODEL"};
+        const char* env_cm = kEnv_spec_cost_model.get();
         const bool explicit_cost_model_on = (env_cm != nullptr && env_cm[0] != '\0' && std::atoi(env_cm) != 0);
         if (SpecTrace::get().on()) {
             const auto& cm_t = drafter_->cost_model(has_stochastic_draft);
@@ -3576,7 +3726,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                                                     iso_mode);
         if (use_spec_iso) {
             static const uint32_t iso_min_v = [] {
-                const char* e = std::getenv("EXTENSA_SPEC_ISO_MINV");
+                static ::extensa::EnvOnce kEnv_spec_iso_minv{"EXTENSA_SPEC_ISO_MINV"};
+                const char* e = kEnv_spec_iso_minv.get();
                 return (e != nullptr && e[0] != '\0') ? static_cast<uint32_t>(std::clamp(std::atoi(e), 2, 8)) : 2u;
             }();
             const bool greedy_iso = (iso_mode == SpecIsoMode::kGreedy);
@@ -4197,7 +4348,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 }
             }
             bool use_block_verify = true;
-            if (const char* env_bv = std::getenv("EXTENSA_BLOCK_VERIFY")) {
+            static ::extensa::EnvOnce kEnv_block_verify{"EXTENSA_BLOCK_VERIFY"};
+            if (const char* env_bv = kEnv_block_verify.get()) {
                 use_block_verify = (std::atoi(env_bv) != 0);
             }
             // Track C1+C2: Exact lossless Block Verification (linear) OR Sequoia + SpecTr-GBV Traversal Verification
@@ -4836,7 +4988,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // Feed newly emitted tokens into dynamic draft supplement + online vocab widening hysteresis
     if (drafter_) {
         const uint32_t cur_lim = drafter_->draft_vocab_limit();
-        if (cur_lim > 0u && !std::getenv("EXTENSA_DRAFT_VOCAB")) {
+        static ::extensa::EnvOnce kEnv_draft_vocab{"EXTENSA_DRAFT_VOCAB"};
+        if (cur_lim > 0u && !kEnv_draft_vocab.get()) {
             ++draft_oov_rounds_;
             if (!stopped_on_draft_eos && matched_drafts < n_draft_verify &&
                 bonus_tok >= static_cast<int32_t>(cur_lim) &&
@@ -4871,6 +5024,15 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                               static_cast<unsigned long long>(stats_.ple_ram_hits - rt.ple_hits0),
                               (stats_.ple_io_ms - rt.ple_io0) * 1000.0,
                               static_cast<unsigned long long>(stats_.round_promos_launched - rt.promos0), rt.q8w_us);
+        if (n > 0 && n < static_cast<int>(sizeof(buf)) - 96) {
+            // Appended after q8w: evictions, tail promotions, tail CPU experts, process page faults, active slots.
+            n -= 2;  // drop " |"
+            n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " %llu %llu %u %llu %u |",
+                               static_cast<unsigned long long>(stats_.expert_evictions - rt.ev0),
+                               static_cast<unsigned long long>(stats_.tail_promos - rt.tp0), rt.utail,
+                               static_cast<unsigned long long>(compat::process_page_fault_count() - rt.pf0),
+                               active_expert_slots_);
+        }
         for (int i = 0; i < RoundTrace::kNumHost && n > 0 && n < static_cast<int>(sizeof(buf)) - 16; ++i) {
             n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " %.0f", rt.h[i]);
         }

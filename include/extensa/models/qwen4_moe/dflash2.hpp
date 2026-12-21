@@ -282,6 +282,7 @@ struct SamSkipController {
 
 // Phase 14B runtime toggles (read dynamically so tests and A/B harnesses can flip env vars cleanly).
 bool df2_fast_enabled();
+bool df2_zc_enabled();
 bool df2_nvfp4_all_enabled();
 bool df2_hi4_lmhead_enabled();
 bool decode_fuse_v2_enabled();
@@ -497,6 +498,7 @@ private:
     float* d_ctx_raw_{nullptr};   // [kMaxTapBatch, hidden]
     float* d_ctx_{nullptr};       // [kMaxTapBatch, hidden]
     float* d_kvb_{nullptr};       // [kMaxTapBatch, 2 * kv_dim] (fused K+V output)
+    float* d_kvb_commit_{nullptr};  // [num_layers, 8, 2 * kv_dim]: fused-commit K+V of all layers (one launch)
 
     uint16_t* d_emb_bf16_{nullptr};  // [block, hidden]
     float* d_x_{nullptr};            // [block, hidden]
@@ -533,6 +535,9 @@ private:
     DraftTreeConfig* h_tree_cfg_{nullptr};
     TreeSpecDesc* h_out_tree_{nullptr};
     DFlashCommitMeta* h_commit_meta_{nullptr};
+    // Device address of h_pinned_ (mapped; nullptr when unmapped or EXTENSA_DF2_ZC=0): the draft graph reads its
+    // per-round inputs from and writes its outputs to the pinned block with copy kernels instead of copy-engine copies.
+    uint8_t* d_hpin_{nullptr};
     DFlashCommitMeta pending_commit_{};
     int32_t* h_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
     int32_t* d_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
@@ -634,6 +639,8 @@ bool add_inplace(float* dst_dev, const float* src_dev, uint32_t count, void* str
 // DFlash2 two-tap grouped dynamic convolution along a block's rows:
 //   out[t, c] = (base[0, c] + dyn[t, c / group]) * x[t, c]
 //             + (t > 0 ? (base[1, c] + dyn[t, groups + c / group]) * x[t - 1, c] : 0)
+// Optional q8_out / q8_sc (here and in sliding_window_gqa): also write the output's per-32 int8 quantization
+// (ops::q8_per32_warp_store) for the next sm_61 NVFP4 GEMV (ops::sm61_q8_prequant_target / _mark); needs H % 256 == 0.
 bool dyn_conv2(const float* x_dev,
                const float* dyn_dev,
                uint32_t ld_dyn,
@@ -643,7 +650,9 @@ bool dyn_conv2(const float* x_dev,
                uint32_t H,
                uint32_t group,
                void* stream,
-               std::string& err);
+               std::string& err,
+               uint8_t* q8_out = nullptr,
+               float* q8_sc = nullptr);
 
 // Fused DFlash2 post-block dyn_conv2 + in-place residual add + next RMSNorm in ONE launch!
 // Updates resid_inout_dev[t, :] += conv_out[t, :] for t in [out_row_start..T) and writes
@@ -723,7 +732,9 @@ bool sliding_window_gqa(const float* q_dev,
                         float* split_scratch_dev = nullptr,
                         uint32_t split_scratch_floats = 0u,
                         const uint16_t* ring_k_sc = nullptr,
-                        const uint16_t* ring_v_sc = nullptr);
+                        const uint16_t* ring_v_sc = nullptr,
+                        uint8_t* q8_out = nullptr,
+                        float* q8_sc = nullptr);
 
 // Exact 2-stage shared-memory log-softmax + top-K (id, log_prob) selection across vocab logits.
 // Scratch size required: topk_logprobs_scratch_floats(rows, vocab, top_k) floats.
@@ -897,6 +908,14 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
 // Byte-exact. Pointers and size must be 16-byte aligned. On sm_61/WDDM a 512 B D2H or 12 KB H2D costs ~15-17 us of
 // stream time through the copy engine and ~5-7 us this way.
 bool copy_bytes_kernel(void* dst, const void* src, uint64_t bytes, void* stream, std::string& err);
+// Up to 6 independent copies of n16 x 16 bytes (16-byte-aligned pointers) in one launch.
+struct CopySegs16 {
+    const void* src[6]{};
+    void* dst[6]{};
+    uint32_t n16[6]{};
+    uint32_t n{0};
+};
+bool copy_segs16_kernel(const CopySegs16& segs, void* stream, std::string& err);
 
 // Convert per-row top-K raw logits into normalized top-K log-probabilities + optional log-sum-exp (for SpecVocab).
 bool topk_vals_to_logprobs(float* vals_inplace_dev,

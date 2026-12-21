@@ -37,6 +37,7 @@
 #include <ws2tcpip.h>
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <malloc.h>
 #include <algorithm>
 #include <climits>
@@ -137,6 +138,18 @@ inline void advise_hugepage(void* p, size_t size) {
 
 // ---------------------------------------------------------------------------
 // Host RAM & disk space queries
+// ---------------------------------------------------------------------------
+
+// Diagnostic: cumulative page faults (soft + hard) of this process; 0 where unsupported.
+inline uint64_t process_page_fault_count() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS pmc{};
+    pmc.cb = sizeof(pmc);
+    if (::K32GetProcessMemoryInfo(::GetCurrentProcess(), &pmc, sizeof(pmc))) return pmc.PageFaultCount;
+#endif
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 
 inline void query_host_mem_bytes(uint64_t& total_bytes, uint64_t& available_bytes, uint64_t& swap_free_bytes) {

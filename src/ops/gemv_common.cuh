@@ -575,6 +575,15 @@ bool gemv_nvfp4_batch_sm61(const Nvfp4Matrix& w,
                            void* stream,
                            std::string& err);
 
+bool gemv_nvfp4_multi_batch_sm61(const Nvfp4Matrix* const* ws,
+                                 float* const* ys,
+                                 uint32_t n,
+                                 const float* x_dev,
+                                 uint32_t batch,
+                                 void* stream,
+                                 std::string& err,
+                                 bool& handled);
+
 bool gemv_nvfp4_gate_up_swiglu_batch_sm61(const Nvfp4Matrix& gate_w,
                                           const Nvfp4Matrix& up_w,
                                           const float* x_dev,

@@ -46,6 +46,15 @@ bool PleTableStore::fetch_rows(const uint64_t* global_row_ids, size_t count, uin
 
 namespace {
 
+// Opt-in (EXTENSA_LOCK_TAIL=1): keep the pageable expert-arena tail in the working set, see
+// PinnedArena::lock_pageable_tail.
+void lock_expert_tail(PinnedArena& arena) {
+    if (!arena.is_partially_pinned()) return;  // fully pinned (no tail) or not pinned at all (not a tail)
+    std::string msg;
+    (void) arena.lock_pageable_tail(msg);
+    if (!msg.empty()) std::fprintf(stderr, "[extensa] expert arena tail lock: %s\n", msg.c_str());
+}
+
 inline float bf16_bits_to_f32(uint16_t b) {
     uint32_t u = static_cast<uint32_t>(b) << 16;
     float f = 0.0f;
@@ -2090,6 +2099,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
                              static_cast<double>(pinned_experts.capacity()) / (1024.0 * 1024.0 * 1024.0),
                              pinned_experts.pinned_slab_count());
             }
+            lock_expert_tail(pinned_experts);
         }
         const double pin_sec = std::chrono::duration<double>(Clock::now() - t_pin0).count();
         if (load_profile_enabled()) {
@@ -2132,6 +2142,7 @@ bool Qwen4Weights::pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_by
                      static_cast<double>(pinned_experts.capacity()) / (1024.0 * 1024.0 * 1024.0),
                      pinned_experts.pinned_slab_count());
     }
+    lock_expert_tail(pinned_experts);
 
     std::vector<std::vector<ExpertCopyOp>> ops_by_shard(ar.shards().size());
     std::vector<std::vector<Sc6ScaleCopyOp>> sc6_scale_ops(ar.shards().size());

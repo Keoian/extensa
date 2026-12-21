@@ -5239,6 +5239,25 @@ bool gemv_nvfp4_batch(const Nvfp4Matrix& w,
     return true;
 }
 
+bool gemv_nvfp4_multi_batch(const Nvfp4Matrix* const* ws,
+                            float* const* ys,
+                            uint32_t n,
+                            const float* x_dev,
+                            uint32_t batch,
+                            void* stream,
+                            std::string& err) {
+    if (batch == 0u || n == 0u) return true;
+    if (detail::sm61_device()) {
+        bool handled = false;
+        if (!detail::gemv_nvfp4_multi_batch_sm61(ws, ys, n, x_dev, batch, stream, err, handled)) return false;
+        if (handled) return true;
+    }
+    for (uint32_t m = 0; m < n; ++m) {
+        if (!gemv_nvfp4_batch(*ws[m], x_dev, ys[m], batch, stream, err)) return false;
+    }
+    return true;
+}
+
 bool gemv_nvfp4_gate_up_swiglu_batch(const Nvfp4Matrix& gate_w,
                                      const Nvfp4Matrix& up_w,
                                      const float* x_dev,
