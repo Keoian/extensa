@@ -2806,6 +2806,15 @@ gemv_q6_sm61_multi_rows_batch_dp4a_kernel(const Q6MultiRowsArgs a,
                                   bx - a.start[m]);
 }
 
+// EXTENSA_HC_DOWN_RPB2=0 restores 4 HC rows per block in the sm_61 HC down kernel.
+static bool hc_down_rpb2_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_HC_DOWN_RPB2");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    return on;
+}
+
 // EXTENSA_Q6_ROWS4=0 restores the one-row-per-warp sm_61 batch kernel (A/B switch; outputs are identical).
 static bool q6_rows4_enabled() {
     static const bool on = [] {
@@ -4688,7 +4697,13 @@ bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
         }
         auto run_b = [&](auto Bc) {
             constexpr int BT = decltype(Bc)::value;
-            if (BT >= 2 && q6_rows4_enabled()) {
+            if (BT >= 2 && q6_rows4_enabled() && hc_down_rpb2_enabled()) {
+                // 2 rows per block: 128 + inject CTAs instead of 64 on 15 SMs (cold bench B=2..8: 17-33 -> 13-27 us);
+                // per-row arithmetic is identical for every RPB (see the kernel comment).
+                hc_down_q6_dp4a_sm61_kernel<BT, 2><<<128u + (grid_down - 256u), 128u, 0, cs>>>(
+                    down.blocks, down.row_scales, xn_dev, xq8, xsum16, xsc32,
+                    partial_dev, block_inject_bf16, inject_out_dev);
+            } else if (BT >= 2 && q6_rows4_enabled()) {
                 hc_down_q6_dp4a_sm61_kernel<BT, 4><<<64u + (grid_down - 256u), 128u, 0, cs>>>(
                     down.blocks, down.row_scales, xn_dev, xq8, xsum16, xsc32,
                     partial_dev, block_inject_bf16, inject_out_dev);
