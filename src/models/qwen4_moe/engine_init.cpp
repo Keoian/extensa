@@ -160,6 +160,7 @@ uint32_t default_ple_cache_mb_for_host_ram(uint64_t total_host_ram_bytes) {
 
 
 Qwen4Engine::~Qwen4Engine() {
+    ple_prefetch_join();
     if (cpu_check_mode_ != 0u) cpu_check_report("exit");
     release();
 }
@@ -2123,6 +2124,35 @@ bool Qwen4Engine::sam_query_longest_suffix(int32_t anchor_tok, int32_t& out_matc
         q = sam_nodes_[static_cast<size_t>(q)].link;
     }
     return false;
+}
+
+void Qwen4Engine::sam_match_lengths(int32_t anchor_tok, const int32_t* toks, uint32_t n, uint32_t& out_ml_anchor,
+                                    uint32_t* out_ml) const {
+    out_ml_anchor = 0u;
+    for (uint32_t j = 0u; j < n; ++j) out_ml[j] = 0u;
+    if (sam_nodes_.size() <= 1u) return;
+    int32_t q = sam_last_;
+    int32_t len = sam_nodes_[static_cast<size_t>(q)].len;
+    auto step = [&](int32_t tok) {
+        while (q > 0 && sam_find_edge(q, tok) < 0) {
+            q = sam_nodes_[static_cast<size_t>(q)].link;
+            len = (q >= 0) ? sam_nodes_[static_cast<size_t>(q)].len : 0;
+        }
+        if (q < 0) {
+            q = 0;
+            len = 0;
+        }
+        const int32_t nxt = sam_find_edge(q, tok);
+        if (nxt >= 0) {
+            q = nxt;
+            ++len;
+        } else {
+            len = 0;
+        }
+        return static_cast<uint32_t>(len);
+    };
+    out_ml_anchor = step(anchor_tok);
+    for (uint32_t j = 0u; j < n; ++j) out_ml[j] = step(toks[j]);
 }
 
 bool Qwen4Engine::sam_query_suffix_after(int32_t anchor_tok, int32_t next_tok,

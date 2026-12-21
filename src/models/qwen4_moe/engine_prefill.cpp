@@ -525,6 +525,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     int32_t next_prev_tok1 = prev_tok1_;
     int32_t next_prev_tok2 = prev_tok2_;
     bool ple_fetch_ok = false;
+    double ple_fetch_ms = 0.0;
     std::string ple_fetch_err;
     std::thread ple_fetch_thread;
     std::thread bounce_pref_thread;
@@ -558,8 +559,27 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         if (ple_mega_buf_.size() < ple_mega_bytes) ple_mega_buf_.resize(ple_mega_bytes);
         ple_fetch_ok = false;
         ple_fetch_err.clear();
-        ple_fetch_thread = std::thread([&]() {
-            ple_fetch_ok = fetch_ple_batch_with_cache(ple_rows.data(), batch, ple_mega_buf_.data(), ple_fetch_err);
+        // Reuse the rows chunk N-1 prefetched for us when their row ids match the head of this chunk.
+        uint32_t pf_use = 0;
+        ple_prefetch_join();
+        if (ple_pf_n_ > 0u && ple_pf_ok_) {
+            const uint32_t n = std::min(ple_pf_n_, batch);
+            if (std::memcmp(ple_pf_rows_.data(), ple_rows.data(), static_cast<size_t>(n) * S::kPleNumHeads * sizeof(uint64_t)) == 0) {
+                pf_use = n;
+            }
+        }
+        ple_pf_n_ = 0u;
+        if (pf_use > 0u) {
+            std::memcpy(ple_mega_buf_.data(), ple_pf_buf_.data(), static_cast<size_t>(pf_use) * S::kPleEmbedDim);
+        }
+        ple_fetch_thread = std::thread([&, pf_use]() {
+            const auto tf0 = std::chrono::steady_clock::now();
+            ple_fetch_ok = (pf_use >= batch) ||
+                           fetch_ple_batch_with_cache(ple_rows.data() + static_cast<size_t>(pf_use) * S::kPleNumHeads,
+                                                      batch - pf_use,
+                                                      ple_mega_buf_.data() + static_cast<size_t>(pf_use) * S::kPleEmbedDim,
+                                                      ple_fetch_err);
+            ple_fetch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
         });
         return true;
     };
@@ -1705,6 +1725,40 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             if (!ple_fetch_ok) {
                 err = ple_fetch_err.empty() ? "async PLE fetch failed" : ple_fetch_err;
                 return fail();
+            }
+            // Prefetch the next chunk's rows while this chunk runs layers 2..L (no other PLE fetch runs until the
+            // next forward_prefill_gpu joins this thread).
+            static const bool ple_prefetch_next = []() {
+                const char* env = std::getenv("EXTENSA_PLE_PREFETCH_NEXT");
+                return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+            }();
+            if (ple_prefetch_next && ple_next_tokens_ != nullptr && ple_next_count_ > 0u) {
+                const int32_t* nt = ple_next_tokens_;
+                const uint32_t nn = ple_next_count_;
+                ple_next_tokens_ = nullptr;
+                ple_next_count_ = 0u;
+                bool valid = true;
+                for (uint32_t t = 0; t < nn; ++t) {
+                    if (nt[t] < 0 || static_cast<uint32_t>(nt[t]) >= S::kVocabSize) { valid = false; break; }
+                }
+                if (valid) {
+                    ple_pf_rows_.resize(static_cast<size_t>(nn) * S::kPleNumHeads);
+                    int32_t p1 = next_prev_tok1, p2 = next_prev_tok2;
+                    for (uint32_t t = 0; t < nn; ++t) {
+                        compute_ple_row_ids(nt[t], p1, p2, w_->ple, ple_pf_rows_.data() + static_cast<size_t>(t) * S::kPleNumHeads);
+                        p2 = p1;
+                        p1 = nt[t];
+                    }
+                    if (ple_pf_buf_.size() < static_cast<size_t>(nn) * S::kPleEmbedDim) {
+                        ple_pf_buf_.resize(static_cast<size_t>(nn) * S::kPleEmbedDim);
+                    }
+                    ple_pf_ok_ = false;
+                    ple_pf_err_.clear();
+                    ple_pf_n_ = nn;
+                    ple_pf_thread_ = std::thread([this, nn]() {
+                        ple_pf_ok_ = fetch_ple_batch_with_cache(ple_pf_rows_.data(), nn, ple_pf_buf_.data(), ple_pf_err_);
+                    });
+                }
             }
 
             const auto t_ple_gpu0 = moe_subprofile ? pf_t0() : std::chrono::steady_clock::time_point{};
@@ -3689,9 +3743,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         if (moe_subprofile) {
             std::fprintf(stderr,
                          "[prefill-sub] ple_wait=%.1fms ple_gpu=%.1fms moe_group=%.1fms moe_waves=%.1fms "
-                         "cross_layer_bufs=%u unpinned_bounce_layers=%u\n",
+                         "cross_layer_bufs=%u unpinned_bounce_layers=%u ple_fetch=%.1fms\n",
                          sub_ple_wait_ms, sub_ple_gpu_ms, sub_moe_group_ms, sub_moe_waves_ms,
-                         sub_cross_layer_bufs, sub_unpinned_bounce_layers);
+                         sub_cross_layer_bufs, sub_unpinned_bounce_layers, ple_fetch_ms);
         }
     }
     if (qsa_subprofile) {
@@ -3766,6 +3820,15 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         const bool pinned_fp4_tc = !blas_.is_sm61() && w_->pinned_experts.is_pinned() && ops::prefill_fp4_tc_enabled();
         const uint32_t nt = drafter_ ? static_cast<uint32_t>(drafter_->config().target_layer_ids.size()) : 0u;
         const uint32_t dwin = drafter_ ? drafter_->config().sliding_window : 0u;
+        struct PlePrefetchGuard {
+            Qwen4Engine* e;
+            ~PlePrefetchGuard() {
+                e->ple_prefetch_join();
+                e->ple_pf_n_ = 0u;
+                e->ple_next_tokens_ = nullptr;
+                e->ple_next_count_ = 0u;
+            }
+        } ple_pf_guard{this};
         uint32_t off = 0;
         while (off < count) {
             if (check_cancelled()) {
@@ -3783,6 +3846,8 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
             const bool is_last = (off + chunk == count);
             const bool next_uses_gpu_pf = (!is_last && (rem - chunk) >= gpu_prefill_min);
             if (plan.mega_batch >= gpu_prefill_min && chunk >= gpu_prefill_min) {
+                ple_next_tokens_ = next_uses_gpu_pf ? token_ids + off + chunk : nullptr;
+                ple_next_count_ = next_uses_gpu_pf ? std::min(rem - chunk, chunk) : 0u;
                 if (!forward_prefill_gpu(token_ids + off, chunk, is_last && compute_last_logits, err,
                                          cancel, out_cancelled, nullptr, nullptr, 0u, nullptr,
                                          /*defer_restore=*/next_uses_gpu_pf)) {

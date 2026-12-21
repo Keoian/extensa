@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 namespace extensa {
 
@@ -24,7 +25,48 @@ struct OverlappedSlot {
 };
 static_assert(offsetof(OverlappedSlot, ov) == 0, "OVERLAPPED must be the first member of OverlappedSlot");
 
+// EXTENSA_IO_LANES: reader threads for large batches (0 = legacy single-thread 128-read barrier batches).
+uint32_t win_io_lanes() {
+    static const uint32_t v = []() -> uint32_t {
+        if (const char* e = std::getenv("EXTENSA_IO_LANES"); e && e[0] != '\0') {
+            const int n = std::atoi(e);
+            return static_cast<uint32_t>(std::clamp(n, 0, 16));
+        }
+        return 4u;
+    }();
+    return v;
+}
+
+// EXTENSA_IO_LANE_QD: reads kept in flight per lane.
+uint32_t win_lane_qd() {
+    static const uint32_t v = []() -> uint32_t {
+        if (const char* e = std::getenv("EXTENSA_IO_LANE_QD"); e && e[0] != '\0') {
+            const int n = std::atoi(e);
+            return static_cast<uint32_t>(std::clamp(n, 4, 1024));
+        }
+        return 64u;
+    }();
+    return v;
+}
+
 }  // namespace
+
+struct IoUringStore::WinLane {
+    HANDLE iocp{nullptr};
+    std::vector<HANDLE> handles;
+    uint8_t* bounce{nullptr};
+    uint32_t qd{0};
+    std::vector<OverlappedSlot> slots;
+    std::vector<OVERLAPPED_ENTRY> entries;
+    std::vector<uint32_t> free_slots;
+    ~WinLane() {
+        for (HANDLE h : handles) {
+            if (h != nullptr && h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+        }
+        if (iocp != nullptr) ::CloseHandle(iocp);
+        if (bounce != nullptr) compat::aligned_free_bytes(bounce);
+    }
+};
 
 IoUringStore::IoUringStore() = default;
 
@@ -33,6 +75,9 @@ IoUringStore::~IoUringStore() {
 }
 
 void IoUringStore::close() {
+    lanes_.clear();
+    lanes_broken_ = false;
+    paths_.clear();
     for (void* h : handles_) {
         if (h != nullptr && h != INVALID_HANDLE_VALUE) {
             ::CloseHandle(static_cast<HANDLE>(h));
@@ -131,6 +176,7 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
     queue_depth_ = queue_depth;
     direct_io_ = actual_direct;
     completed_.assign(queue_depth_, 0u);
+    paths_ = paths;
 
     if (direct_io_) {
         bounce_pool_bytes_ = static_cast<size_t>(queue_depth_) * kMaxBounceBytes;
@@ -227,6 +273,172 @@ bool IoUringStore::read_batch_pread(const IoReadReq* reqs, size_t count, std::st
     return true;
 }
 
+bool IoUringStore::ensure_lanes(uint32_t n, uint32_t qd, std::string& err) {
+    while (lanes_.size() < n) {
+        auto lane = std::make_unique<WinLane>();
+        lane->iocp = ::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
+        if (lane->iocp == nullptr) {
+            err = "lane CreateIoCompletionPort failed: " + compat::win32_error_string(::GetLastError());
+            return false;
+        }
+        const DWORD flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS | (direct_io_ ? FILE_FLAG_NO_BUFFERING : 0u);
+        for (size_t i = 0; i < paths_.size(); ++i) {
+            HANDLE h = ::CreateFileA(paths_[i].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags,
+                                     nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                err = "lane CreateFileA(" + paths_[i] + ") failed: " + compat::win32_error_string(::GetLastError());
+                return false;
+            }
+            lane->handles.push_back(h);
+            if (::CreateIoCompletionPort(h, lane->iocp, static_cast<ULONG_PTR>(i), 0) == nullptr) {
+                err = "lane CreateIoCompletionPort(associate) failed: " + compat::win32_error_string(::GetLastError());
+                return false;
+            }
+        }
+        lane->qd = qd;
+        if (direct_io_) {
+            lane->bounce = static_cast<uint8_t*>(compat::aligned_alloc_bytes(kBlockAlign, static_cast<size_t>(qd) * kMaxBounceBytes));
+            if (lane->bounce == nullptr) {
+                err = "lane bounce alloc failed";
+                return false;
+            }
+        }
+        lane->slots.resize(qd);
+        lane->entries.resize(qd);
+        lane->free_slots.reserve(qd);
+        lanes_.push_back(std::move(lane));
+    }
+    return true;
+}
+
+// Returns 0 on success, 1 on a read error, 2 on a completion timeout (caller falls back to synchronous reads).
+int IoUringStore::lane_read(WinLane& L, const IoReadReq* reqs, size_t count, std::string& err) const {
+    L.free_slots.clear();
+    for (uint32_t i = 0; i < L.qd; ++i) L.free_slots.push_back(L.qd - 1u - i);
+    size_t next = 0, inflight = 0;
+    bool ok = true;
+    while (true) {
+        while (ok && inflight < L.qd && next < count) {
+            const IoReadReq& r = reqs[next];
+            EXTENSA_ASSERT(r.file_index < L.handles.size());
+            const uint32_t si = L.free_slots.back();
+            L.free_slots.pop_back();
+            OverlappedSlot& s = L.slots[si];
+            s.ov = OVERLAPPED{};
+            s.req_idx = next;
+            void* buf = r.dst;
+            uint64_t off = r.file_offset;
+            uint32_t len = r.nbytes;
+            if (direct_io_) {
+                const uint64_t aligned_off = r.file_offset & ~(static_cast<uint64_t>(kBlockAlign) - 1);
+                const uint64_t aligned_end =
+                    (r.file_offset + r.nbytes + kBlockAlign - 1) & ~(static_cast<uint64_t>(kBlockAlign) - 1);
+                len = static_cast<uint32_t>(aligned_end - aligned_off);
+                EXTENSA_ASSERT_MSG(len <= kMaxBounceBytes, "direct I/O lane read exceeds bounce slot size");
+                s.head_skip = static_cast<size_t>(r.file_offset - aligned_off);
+                s.bounce_ptr = L.bounce + static_cast<size_t>(si) * kMaxBounceBytes;
+                buf = s.bounce_ptr;
+                off = aligned_off;
+            } else {
+                s.head_skip = 0;
+                s.bounce_ptr = nullptr;
+            }
+            s.expected_read = len;
+            s.ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFull);
+            s.ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+            if (!::ReadFile(L.handles[r.file_index], buf, static_cast<DWORD>(len), nullptr, &s.ov)) {
+                const DWORD gle = ::GetLastError();
+                if (gle != ERROR_IO_PENDING) {
+                    err = "lane ReadFile failed: " + compat::win32_error_string(gle);
+                    ok = false;
+                    L.free_slots.push_back(si);
+                    break;
+                }
+            }
+            ++inflight;
+            ++next;
+        }
+        if (inflight == 0) break;
+        ULONG removed = 0;
+        if (!::GetQueuedCompletionStatusEx(L.iocp, L.entries.data(), static_cast<ULONG>(inflight), &removed,
+                                           static_cast<DWORD>(timeout_ms_), FALSE) ||
+            removed == 0) {
+            const DWORD gle = ::GetLastError();
+            for (HANDLE h : L.handles) (void) ::CancelIoEx(h, nullptr);
+            while (inflight > 0) {
+                ULONG rm = 0;
+                if (!::GetQueuedCompletionStatusEx(L.iocp, L.entries.data(), static_cast<ULONG>(inflight), &rm,
+                                                   kDefaultTimeoutMs, FALSE) || rm == 0) {
+                    break;
+                }
+                inflight -= rm;
+            }
+            if (gle == WAIT_TIMEOUT && ok) return 2;
+            if (ok) err = "lane GetQueuedCompletionStatusEx failed: " + compat::win32_error_string(gle);
+            return 1;
+        }
+        for (ULONG e = 0; e < removed; ++e) {
+            OVERLAPPED* lpov = L.entries[e].lpOverlapped;
+            --inflight;
+            if (lpov == nullptr) {
+                if (ok) err = "lane IOCP returned null OVERLAPPED pointer";
+                ok = false;
+                continue;
+            }
+            auto* s = reinterpret_cast<OverlappedSlot*>(lpov);
+            const IoReadReq& r = reqs[s->req_idx];
+            DWORD xfer = 0;
+            if (!::GetOverlappedResult(L.handles[r.file_index], lpov, &xfer, FALSE)) {
+                if (ok) err = "lane overlapped read failed: " + compat::win32_error_string(::GetLastError());
+                ok = false;
+            } else if (static_cast<uint64_t>(xfer) < s->head_skip + r.nbytes) {
+                if (ok) err = "short lane read";
+                ok = false;
+            } else if (direct_io_) {
+                std::memcpy(r.dst, s->bounce_ptr + s->head_skip, r.nbytes);
+            }
+            L.free_slots.push_back(static_cast<uint32_t>(s - L.slots.data()));
+        }
+    }
+    return ok ? 0 : 1;
+}
+
+bool IoUringStore::read_batch_lanes(const IoReadReq* reqs, size_t count, uint32_t n_lanes, std::string& err) {
+    if (!ensure_lanes(n_lanes, win_lane_qd(), err)) {
+        lanes_.clear();
+        lanes_broken_ = true;
+        err.clear();
+        return false;
+    }
+    std::vector<int> rc(n_lanes, 0);
+    std::vector<std::string> errs(n_lanes);
+    std::vector<std::thread> th;
+    th.reserve(n_lanes);
+    const size_t per = (count + n_lanes - 1u) / n_lanes;
+    for (uint32_t i = 1; i < n_lanes; ++i) {
+        const size_t b = std::min(count, static_cast<size_t>(i) * per);
+        const size_t n = std::min(count - b, per);
+        th.emplace_back([&, i, b, n]() { rc[i] = lane_read(*lanes_[i], reqs + b, n, errs[i]); });
+    }
+    rc[0] = lane_read(*lanes_[0], reqs, std::min(count, per), errs[0]);
+    for (auto& t : th) t.join();
+    bool timed_out = false;
+    for (uint32_t i = 0; i < n_lanes; ++i) {
+        if (rc[i] == 1) {
+            err = errs[i];
+            return false;
+        }
+        if (rc[i] == 2) timed_out = true;
+    }
+    if (timed_out) {
+        // Reads are idempotent: redo the whole batch synchronously and stay on the safe path from now on.
+        fallback_to_pread_ = true;
+        ++pread_fallback_events_;
+        return read_batch_pread(reqs, count, err);
+    }
+    return true;
+}
+
 bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& err) {
     EXTENSA_ASSERT(iocp_ != nullptr || fallback_to_pread_);
     if (count == 0) return true;
@@ -237,6 +449,11 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
         fallback_to_pread_ = true;
         ++pread_fallback_events_;
         return read_batch_pread(reqs, count, err);
+    }
+    if (const uint32_t n_lanes = win_io_lanes(); n_lanes >= 1u && count >= kLaneMinReqs && !lanes_broken_) {
+        const uint32_t use = static_cast<uint32_t>(std::min<size_t>(n_lanes, count / (kLaneMinReqs / 2u)));
+        if (read_batch_lanes(reqs, count, std::max(use, 1u), err)) return true;
+        if (!err.empty()) return false;  // real read error; lane setup failure falls through to the legacy path
     }
 
     HANDLE iocp = static_cast<HANDLE>(iocp_);

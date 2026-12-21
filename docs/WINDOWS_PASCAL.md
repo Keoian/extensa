@@ -105,6 +105,9 @@ still needs the NVIDIA driver, Python 3 and the model.
 | sm_61 MoE prefill kernels: shift/mask loads instead of runtime division; 32 tokens per block in the down projection for prefill | `src/ops/gemv_sm61.cu` | Prompt reading +5-6% (16K: 401 -> 425 tok/s), bit-identical output |
 | sm_61 MoE decode: down projection templated for 2 tokens per block (was 8) | `src/ops/gemv_sm61.cu` | Kernel 4-17% faster at real decode shapes, bit-identical; end-to-end gain is within decode noise |
 | `EXTENSA_CPU_CHECK=1` / `=2`: compare every CPU-computed expert with the GPU kernel (diagnostic, off by default) | `engine_decode.cpp`, `engine.hpp`, `engine_init.cpp` | CPU and GPU expert results differ by ~0.8% relative L2 |
+| PLE row reads: batches of >= 512 reads go over 4 reader threads, each keeping 64 reads in flight (`EXTENSA_IO_LANES=0` restores one thread with 128-read barriers) | `src/core/io_uring_store.cpp/.hpp` | 16K chunk PLE fetch 2.0-2.6 s -> 1.45-1.7 s (8-9 s -> under 3 s when the SSD is slow) |
+| Chunked prefill fetches the next chunk's PLE rows while the current chunk runs (`EXTENSA_PLE_PREFETCH_NEXT=0` turns it off) | `engine_prefill.cpp`, `engine.hpp`, `engine_init.cpp` | Prompt reading, with the row above: 16K 516 -> 538, 64K 458 -> 537, 128K 503 -> 534 tok/s; output unchanged |
+| Model load reads the shards with unbuffered 4 MiB reads instead of copying from a file mapping (`EXTENSA_LOAD_DIRECT=0` or `--buffered-ple` restores the mapping) | `weights.cpp` | Expert load median 44 -> 24 s; no 17 GiB of file cache that pushes other programs to the page file |
 
 ## Build (Windows)
 

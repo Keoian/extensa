@@ -2921,6 +2921,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     uint32_t trace_v_rule = 0u;  // EXTENSA_SPEC_TRACE: window the active rule chose
     float trace_calq[kSpecTraceSlots]{};
     float trace_cm[3]{};
+    SpecTraceRound trace_x{};  // EXTENSA_SPEC_TRACE: draft-time extras (tok, ml, top1, ent)
     bool ngram_hit = false;
     bool sam_skip_used = false;
     bool suffix_cache_used = false;
@@ -3297,6 +3298,21 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             trace_cm[0] = cm_t.draft_overhead_ms;
             trace_cm[1] = cm_t.verify_fixed_ms;
             trace_cm[2] = cm_t.verify_var_unit_ms;
+            const uint32_t nt = std::min<uint32_t>(kSpecTraceSlots, max_V > 0u ? max_V - 1u : 0u);
+            for (uint32_t j = 0u; j < kSpecTraceSlots; ++j) {
+                trace_x.tok[j] = (j < nt) ? draft_ids[j] : -1;
+                trace_x.top1[j] = -1.0f;
+                trace_x.ent[j] = -1.0f;
+                if (has_stochastic_draft && j < nt && draft_dists[j].count > 0u) {
+                    float mx = 0.0f;
+                    for (uint32_t i = 0u; i < draft_dists[j].count && i < DraftPosDist::kMaxK; ++i) {
+                        mx = std::max(mx, draft_dists[j].probs[i]);
+                    }
+                    trace_x.top1[j] = mx;
+                    trace_x.ent[j] = draft_dists[j].entropy;
+                }
+            }
+            sam_match_lengths(anchor_tok, draft_ids, nt, trace_x.ml_anchor, trace_x.ml);
         }
         // EXTENSA_SPEC_ISO (opt-in): isotonic acceptance tables fitted on traced rounds + the cost model's step
         // time. Sampled rounds use a causal stopping rule (never reads slot k's drawn token to decide slot k).
@@ -4517,6 +4533,13 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 tr.calq[j] = trace_calq[j];
                 tr.ratio[j] = (use_gpu_accept_ran && j < 8u) ? h_verify_res_->slot_ratio[j] : -1.0f;
             }
+            for (uint32_t j = 0u; j < kSpecTraceSlots; ++j) {
+                tr.tok[j] = trace_x.tok[j];
+                tr.ml[j] = trace_x.ml[j];
+                tr.top1[j] = trace_x.top1[j];
+                tr.ent[j] = trace_x.ent[j];
+            }
+            tr.ml_anchor = trace_x.ml_anchor;
             SpecTrace::get().write(tr);
         }
         const bool is_stoch_req = (params.temperature > 0.0f);

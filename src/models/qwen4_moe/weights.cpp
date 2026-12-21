@@ -799,7 +799,108 @@ bool read_spans_parallel(SafeTensorsArchive& ar,
     });
 
 #ifdef _WIN32
-    (void) allow_direct;
+    // Unbuffered (FILE_FLAG_NO_BUFFERING) 4 MiB reads into per-thread bounce buffers, then copy into the spans.
+    // Unlike the mapped-file copy below, this leaves no ~17 GiB trail in the standby list, so a loaded box does
+    // not page out other memory (or the engine's own arena) to make room for file cache during load.
+    // EXTENSA_LOAD_DIRECT=0 (or --buffered-ple) restores the mapped copy.
+    static const bool load_direct = []() {
+        const char* e = std::getenv("EXTENSA_LOAD_DIRECT");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    if (allow_direct && load_direct) {
+        const auto& shard = ar.shards()[shard_index];
+        const uint64_t file_size = shard.file_size;
+        constexpr uint64_t kAlign = 4096ull;
+        constexpr uint64_t kChunk = 4ull << 20;
+        constexpr uint64_t kMergeGap = 4ull << 20;
+        std::vector<std::pair<uint64_t, uint64_t>> segs;
+        {
+            uint64_t cs = spans[0].file_off;
+            uint64_t ce = spans[0].file_off + spans[0].nbytes;
+            for (size_t i = 1; i < spans.size(); ++i) {
+                const uint64_t ns = spans[i].file_off;
+                const uint64_t ne = ns + spans[i].nbytes;
+                if (ns <= ce + kMergeGap) {
+                    if (ne > ce) ce = ne;
+                } else {
+                    segs.emplace_back(cs, ce);
+                    cs = ns;
+                    ce = ne;
+                }
+            }
+            segs.emplace_back(cs, ce);
+        }
+        struct ChunkJob {
+            uint64_t off;
+            uint64_t len;
+            size_t first_span;
+        };
+        std::vector<ChunkJob> jobs;
+        size_t si = 0;
+        for (const auto& [ss, se] : segs) {
+            const uint64_t as = ss & ~(kAlign - 1ull);
+            const uint64_t ae = std::min(file_size, align_up(se, kAlign));
+            for (uint64_t off = as; off < ae; off += kChunk) {
+                const uint64_t len = std::min(kChunk, ae - off);
+                while (si < spans.size() && spans[si].file_off + spans[si].nbytes <= off) ++si;
+                jobs.push_back(ChunkJob{off, len, si});
+            }
+        }
+        const uint32_t nt = std::min<uint32_t>(std::min<uint32_t>(std::max(num_threads, 1u), 6u),
+                                               std::max<uint32_t>(1u, static_cast<uint32_t>(jobs.size())));
+        std::atomic<size_t> next_job{0};
+        std::atomic<bool> failed{false};
+        auto worker = [&]() {
+            HANDLE h = ::CreateFileA(shard.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                     FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OVERLAPPED,
+                                     nullptr);
+            HANDLE ev = ::CreateEventA(nullptr, TRUE, FALSE, nullptr);
+            auto* buf = static_cast<uint8_t*>(compat::aligned_alloc_bytes(kAlign, kChunk));
+            if (h == INVALID_HANDLE_VALUE || ev == nullptr || buf == nullptr) failed.store(true);
+            while (!failed.load(std::memory_order_relaxed)) {
+                const size_t ji = next_job.fetch_add(1, std::memory_order_relaxed);
+                if (ji >= jobs.size()) break;
+                const auto& job = jobs[ji];
+                const uint64_t expect = std::min(job.len, file_size - job.off);
+                OVERLAPPED ov{};
+                ov.Offset = static_cast<DWORD>(job.off & 0xFFFFFFFFull);
+                ov.OffsetHigh = static_cast<DWORD>(job.off >> 32);
+                ov.hEvent = ev;
+                DWORD got = 0;
+                const DWORD req = static_cast<DWORD>(align_up(expect, kAlign));
+                BOOL ok = ::ReadFile(h, buf, req, nullptr, &ov);
+                if (!ok && ::GetLastError() == ERROR_IO_PENDING) ok = TRUE;
+                if (!ok || !::GetOverlappedResult(h, &ov, &got, TRUE) || static_cast<uint64_t>(got) < expect) {
+                    failed.store(true);
+                    break;
+                }
+                const uint64_t got_end = job.off + expect;
+                for (size_t i = job.first_span; i < spans.size(); ++i) {
+                    const auto& sp = spans[i];
+                    if (sp.file_off >= got_end) break;
+                    const uint64_t sp_end = sp.file_off + sp.nbytes;
+                    if (sp_end <= job.off) continue;
+                    const uint64_t ov_s = std::max(job.off, sp.file_off);
+                    const uint64_t ov_e = std::min(got_end, sp_end);
+                    std::memcpy(sp.dst + (ov_s - sp.file_off), buf + (ov_s - job.off),
+                                static_cast<size_t>(ov_e - ov_s));
+                }
+            }
+            if (buf != nullptr) compat::aligned_free_bytes(buf);
+            if (ev != nullptr) ::CloseHandle(ev);
+            if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+        };
+        if (nt <= 1u) {
+            worker();
+        } else {
+            std::vector<std::thread> ws;
+            ws.reserve(nt);
+            for (uint32_t ti = 0; ti < nt; ++ti) ws.emplace_back(worker);
+            for (auto& w : ws) w.join();
+        }
+        if (!failed.load()) return true;
+        // Any failure (e.g. a filesystem that refuses unbuffered reads): redo the whole shard via the mapping.
+    }
     if (!ar.map_shard(shard_index, err, /*willneed=*/true)) return false;
     const uint8_t* const sbase = ar.shards()[shard_index].mapped;
     constexpr size_t kChunkOps = 64;
