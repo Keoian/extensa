@@ -79,6 +79,19 @@ inline void test_spec_iso_tables_and_rule() {
     EXTENSA_ASSERT(std::fabs(cm.step_ms_linear(2u) - 42.0f) < 1.5f && std::fabs(cm.step_ms_linear(8u) - 78.0f) < 1.5f);
     SpecCostModel cm_prior;
     EXTENSA_ASSERT(std::fabs(cm_prior.step_ms_linear(4u) - (SpecCostModel::kLinPriorA + 4.0f * SpecCostModel::kLinPriorB)) < 0.01f);
+    {
+        // only W = 2 observed, on a build 30% faster than the prior line: the slope must follow the observed level
+        // (EXTENSA_SPEC_LIN_PRIOR_SCALE), not the absolute prior (which made W = 3 look +9 ms and pinned W = 2)
+        SpecCostModel w2;
+        w2.lin_prior_scaled = true;
+        const float t2 = 0.7f * (SpecCostModel::kLinPriorA + 2.0f * SpecCostModel::kLinPriorB);
+        for (uint32_t i = 0u; i < 300u; ++i) w2.lin_observe(2u, t2);
+        const float slope = w2.step_ms_linear(3u) - w2.step_ms_linear(2u);
+        EXTENSA_ASSERT(std::fabs(w2.step_ms_linear(2u) - t2) < 0.5f);
+        EXTENSA_ASSERT(std::fabs(slope - 0.7f * SpecCostModel::kLinPriorB) < 0.6f);
+        w2.lin_prior_scaled = false;
+        EXTENSA_ASSERT(w2.step_ms_linear(3u) - w2.step_ms_linear(2u) > slope + 2.0f);
+    }
     uint32_t hist[9]{};
     for (uint32_t trial = 0u; trial < 4000u; ++trial) {
         if (trial % 50u == 0u) set_linear_cost(cm, 20.0f + 40.0f * U(rng), 12.0f * U(rng));

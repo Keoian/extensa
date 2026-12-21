@@ -789,6 +789,10 @@ private:
                                     uint32_t n_tok,
                                     uint8_t* dst_fp8,
                                     std::string& err);
+    // Start reading the next verify anchor's PLE rows into the RAM row cache on ple_worker_ while the drafter runs
+    // (EXTENSA_PLE_ANCHOR_PREFETCH=0 disables). Every main-thread PLE user calls ple_anchor_prefetch_wait() first.
+    void ple_anchor_prefetch_submit(int32_t anchor_tok);
+    bool ple_anchor_prefetch_wait(std::string& err);
     bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready = false);
     bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready = false,
                                    uint16_t* mixed_f16_out = nullptr, bool inject_ready = false);
@@ -974,6 +978,13 @@ private:
     float stoch_beta_low_p1_{0.75f};
     float stoch_beta_high_p1_{0.85f};
     AsyncPleWorker ple_worker_;
+    struct PleAnchorPrefetch {
+        Qwen4Engine* engine{nullptr};
+        uint64_t rows[Qwen4A3BShape::kPleNumHeads]{};
+        uint8_t dst[Qwen4A3BShape::kPleEmbedDim]{};
+    };
+    PleAnchorPrefetch ple_anchor_pf_{};
+    bool ple_anchor_pf_pending_{false};
     std::mt19937_64 rng_{42};
     EngineStats stats_{};
     ops::CpuNvfp4Pool cpu_pool_;
@@ -1242,6 +1253,12 @@ private:
 
     // Small pinned host buffers for fast async transfers
     void* h_pinned_block_{nullptr};
+    // Device address of h_pinned_block_ (nullptr when unmapped or EXTENSA_ZC_SMALL=0): the per-layer verify router
+    // result and CPU-expert return go through a copy kernel instead of the copy engine.
+    uint8_t* d_pinned_map_{nullptr};
+    void* pinned_dev(const void* host) const {
+        return d_pinned_map_ + (static_cast<const uint8_t*>(host) - static_cast<const uint8_t*>(h_pinned_block_));
+    }
     void* h_mega_pinned_{nullptr};  // Lazy pinned host block for layerwise GPU prefill (grows up to 16K mega-batch)
     uint64_t h_mega_pinned_bytes_{0};
     uint16_t* h_prefill_cpu_mixed_{nullptr};  // Lazy pinned [cap_toks, 2048] BF16 activations for hybrid CPU prefill MoE

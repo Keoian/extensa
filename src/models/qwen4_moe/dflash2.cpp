@@ -346,10 +346,26 @@ void SpecCostModel::lin_observe(uint32_t W, float step_ms) {
     lin_swt = k * lin_swt + w * step_ms;
 }
 
+bool SpecCostModel::lin_prior_scaled_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_SPEC_LIN_PRIOR_SCALE");
+        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+    }();
+    return on;
+}
+
 float SpecCostModel::step_ms_linear(uint32_t W) const {
-    // prior: kLinPriorW pseudo-rounds on the prior line at W = 3 and at W = 8
+    // prior: kLinPriorW pseudo-rounds on the prior line at W = 3 and at W = 8. With EXTENSA_SPEC_LIN_PRIOR_SCALE (default
+    // on) the prior keeps its shape but takes its level from the observed rounds: scaled so that it passes through the
+    // observed mean step time at the observed mean W. Otherwise a run that only verifies W = 2 (no W spread: the slope
+    // comes from the prior alone) on a build faster than the prior line sees a steep slope, keeps W = 2, and stays there.
     const float pw = kLinPriorW;
-    const float p3 = kLinPriorA + 3.0f * kLinPriorB, p8 = kLinPriorA + 8.0f * kLinPriorB;
+    float scale = 1.0f;
+    if (lin_prior_scaled && lin_s1 >= 1.0f) {
+        const float lvl = kLinPriorA + kLinPriorB * (lin_sw / lin_s1);
+        scale = std::clamp((lin_st / lin_s1) / lvl, 0.25f, 4.0f);
+    }
+    const float p3 = scale * (kLinPriorA + 3.0f * kLinPriorB), p8 = scale * (kLinPriorA + 8.0f * kLinPriorB);
     const float s1 = lin_s1 + 2.0f * pw;
     const float sw = lin_sw + pw * 11.0f;
     const float sww = lin_sww + pw * 73.0f;
@@ -770,7 +786,12 @@ bool ple_early_submit_enabled() {
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
+#if defined(_WIN32)
+    // Windows: a decode-size PLE read costs ~0.5 ms + 11 us/row on the reference NVMe; synchronous it stalls layer 0.
+    return true;
+#else
     return false;
+#endif
 }
 
 DFlash2Drafter::~DFlash2Drafter() { release(); }

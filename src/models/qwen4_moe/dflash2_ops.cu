@@ -3553,6 +3553,24 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
                                  hidden, hc, eps);
 }
 
+__global__ void __launch_bounds__(256)
+copy_bytes16_kernel(int4* __restrict__ dst, const int4* __restrict__ src, uint32_t n16) {
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i < n16) dst[i] = src[i];
+}
+
+bool copy_bytes_kernel(void* dst, const void* src, uint64_t bytes, void* stream, std::string& err) {
+    if (bytes == 0u) return true;
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src) | bytes) & 15u) != 0u) {
+        err = "copy_bytes_kernel: pointers and size must be 16-byte aligned";
+        return false;
+    }
+    const uint32_t n16 = static_cast<uint32_t>(bytes >> 4);
+    copy_bytes16_kernel<<<(n16 + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<int4*>(dst), static_cast<const int4*>(src), n16);
+    return check_launch("copy_bytes16", err);
+}
+
 __global__ void __launch_bounds__(64, 4)
 topk_vals_to_logprobs_kernel(float* __restrict__ vals,
                              float* __restrict__ out_lse,

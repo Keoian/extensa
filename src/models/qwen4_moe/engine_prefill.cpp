@@ -467,6 +467,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                       const int32_t* d_mrope_pos3d_all,
                                       bool defer_restore) {
     using S = Qwen4A3BShape;
+    if (!ple_anchor_prefetch_wait(err)) return false;
     constexpr uint32_t kMaxMegaBatch = PrefillMegaBatchPlan::kHardMaxBatch;
     constexpr uint32_t kStageHalf = PrefillMegaBatchPlan::kStageHalf;
     constexpr uint32_t kMaxStageBufs = PrefillMegaBatchPlan::kMaxStageBufs;
@@ -3771,6 +3772,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
                                 CancelCheck cancel,
                                 bool* out_cancelled) {
     if (out_cancelled) *out_cancelled = false;
+    if (!ple_anchor_prefetch_wait(err)) return false;
     auto check_cancelled = [&]() -> bool {
         if (cancel.is_cancelled()) {
             if (out_cancelled) *out_cancelled = true;
@@ -4232,6 +4234,7 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
                                            CancelCheck cancel,
                                            bool* out_cancelled) {
     if (out_cancelled) *out_cancelled = false;
+    if (!ple_anchor_prefetch_wait(err)) return false;
     auto check_cancelled = [&]() -> bool {
         if (cancel.is_cancelled()) {
             if (out_cancelled) *out_cancelled = true;

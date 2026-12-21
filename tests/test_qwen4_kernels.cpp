@@ -561,6 +561,29 @@ void test_phase4_dflash2_kernels() {
         std::printf("[PASS] dflash2_dyn_conv2 (max_diff=%.2e)\n", max_diff);
     }
 
+    // 2b. copy_bytes_kernel: byte-exact device<->mapped-pinned copies (verify-path small transfers, EXTENSA_ZC_SMALL)
+    {
+        constexpr uint32_t N = 12288u;
+        void* h_pin = nullptr;
+        EXTENSA_ASSERT_MSG(cuda_alloc_pinned_small(h_pin, 2u * N, err), err.c_str());
+        void* d_map = nullptr;
+        if (!cuda_host_device_pointer(h_pin, d_map)) {
+            std::printf("[SKIP] copy_bytes_kernel (pinned memory not mapped)\n");
+        } else {
+            auto* h = static_cast<uint8_t*>(h_pin);
+            for (uint32_t i = 0; i < N; ++i) h[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xFFu);
+            std::memset(h + N, 0, N);
+            auto* d_buf = static_cast<uint8_t*>(vram.alloc(N, 256));
+            EXTENSA_ASSERT_MSG(dflash2_kernels::copy_bytes_kernel(d_buf, d_map, N, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(dflash2_kernels::copy_bytes_kernel(static_cast<uint8_t*>(d_map) + N, d_buf, N, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+            EXTENSA_ASSERT(std::memcmp(h, h + N, N) == 0);
+            EXTENSA_ASSERT(!dflash2_kernels::copy_bytes_kernel(d_buf, d_map, 20u, nullptr, err));
+            std::printf("[PASS] dflash2_copy_bytes_kernel (mapped pinned round trip, %u B)\n", N);
+        }
+        cuda_free_pinned_small(h_pin);
+    }
+
     // 3. Test DFlash2 topk_logprobs + CPU bilinear candidate path selector
     {
         constexpr uint32_t ROWS = 2, V = 4096, K = 16, RANK = 32;
