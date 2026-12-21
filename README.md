@@ -133,14 +133,17 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 | Second image added later in the chat | - | ~15 s (only the new image is encoded) | 45 | 2,994 (29%) / 71% | measured, previous build (write is faster now) |
 | Same 16K prompt sent again (retry) | - | **~0.5 s** (cached) | 40 | 2,896 (28%) / 72% | measured, previous build (write is faster now) |
 | 1K | 444 | 2.3 s | 68 (65 at T 0.7) | 2,997 (29%) / 71% | measured, 4+4 runs |
-| 16K | 565 | 29 s | 61 (60 at T 0.7) | 2,892 (28%) / 72% | measured, 4+4 runs |
-| 64K | 490 | 2.2 min | 55 (57 at T 0.7) | 2,570 (25%) / 75% | measured, 4+4 runs |
-| 128K | 433 | 4.9 min | 45 (48 at T 0.7) | 2,129 (21%) / 79% | measured, 2+2 runs |
+| 16K | 520-565 | 29-31 s | 61 (60 at T 0.7) | 2,892 (28%) / 72% | measured, 4+4 runs |
+| 64K | 490-525 | 2-2.2 min | 55 (57 at T 0.7) | 2,570 (25%) / 75% | measured, 4+4 runs |
+| 128K | 510 | 4.2 min | 45 (48 at T 0.7) | 2,129 (21%) / 79% | measured, 6 runs (read) and 2+2 runs (write) |
 | 250K | 445 | 9.4 min | 40 (40 at T 0.7) | 1,296 (13%) / 87% | measured, 2+2 runs |
 | **264K (max, picked automatically)** | 462 | 9.5 min | 39 (39 at T 0.7) | 1,212 (12%) / 88% | measured, 2+2 runs |
 
 Medians of cold requests (no cached prefix) with 400-token answers; needle recall was 3/3 in every long-context
-request. Read speed at 250K and up varies more between runs (413-486 tok/s). Write speeds are for chat-style
+request. Read speed at 250K and up varies more between runs (413-486 tok/s).
+**Keep RAM free:** the engine uses about 27 GB of a 32 GB PC. With other programs open (about 3.5 GB free), Windows
+pages part of the model to disk and read speed drops 10-25% (128K: 433-456 instead of 510 tok/s); a model load
+that takes much longer than usual (over a minute instead of 45-50 s) is the sign. Write speeds are for chat-style
 text. Code is more predictable and writes faster: 82 tok/s at 1K, 81 at 16K and 65 at 64K (greedy, 4 runs each).
 
 The GTX 1080 and 1080 Ti tables below were scaled from the previous 1070 numbers and have not been updated for
