@@ -42,6 +42,15 @@ bool gemv_nvfp4_batch(const Nvfp4Matrix& w,
                       uint32_t batch,
                       void* stream,
                       std::string& err);
+// ys[m] = ws[m] @ x for n <= 6 matrices of the same cols. Same outputs as n gemv_nvfp4_batch calls; on sm_61 one
+// shared quantization of x and one launch when the shapes allow it (EXTENSA_NVFP4_MULTI=0: one call per matrix).
+bool gemv_nvfp4_multi_batch(const Nvfp4Matrix* const* ws,
+                            float* const* ys,
+                            uint32_t n,
+                            const float* x_dev,
+                            uint32_t batch,
+                            void* stream,
+                            std::string& err);
 
 // Fused NVFP4 (4/6) Gate + Up + SwiGLU for 1 <= batch (DFlash2 MLP: eliminates 10 launches + 3.84 MB traffic/round):
 //   out[b, r] = silu(W_gate[r] @ x[b]) * (W_up[r] @ x[b])
