@@ -19,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <numeric>
+#include <thread>
 
 namespace extensa::models::qwen4_moe {
 
@@ -150,6 +151,8 @@ struct RoundTrace {
     double h[kNumHost]{};
     double rw_us{0.0}, cpu_us{0.0}, ple_us{0.0}, l0_rw_us{0.0}, q8w_us{0.0};
     uint64_t ple_reads0{0}, ple_hits0{0}, promos0{0};
+    uint64_t ev0{0}, tp0{0}, pf0{0};
+    uint32_t utail{0};  // CPU-computed experts read from the pageable arena tail this round
     double ple_io0{0.0};
     uint32_t umiss{0}, lmiss{0};
     std::string pend;
@@ -251,6 +254,74 @@ struct RoundTrace {
     }
 };
 RoundTrace g_round_trace{};
+
+// EXTENSA_TAIL_TRACE=<file> (diagnostic, off by default): a background thread writes, every 2 s, the time (us since the
+// round trace base), resident 4 KiB pages of the pageable expert-arena tail (QueryWorkingSetEx), tail pages, process
+// page faults, locked tail bytes (EXTENSA_LOCK_TAIL=1) and the query time (us).
+void start_tail_sampler(const PinnedArena& arena, std::chrono::steady_clock::time_point tbase) {
+    static bool started = false;
+    if (started) return;
+    started = true;
+    const char* p = std::getenv("EXTENSA_TAIL_TRACE");
+    if (p == nullptr || p[0] == '\0') return;
+    FILE* f = std::fopen(p, "w");
+    if (f == nullptr) return;
+    // EXTENSA_WS_WATCH=1 additionally classifies every working-set fault (GetWsChangesEx, polled every 10 ms) by
+    // address: pinned arena prefix / pageable tail / anything else, written as "W" lines every 2 s.
+    const char* ww = std::getenv("EXTENSA_WS_WATCH");
+    if (ww != nullptr && ww[0] == '1') {
+#ifdef _WIN32
+        if (::K32InitializeProcessForWsWatch(::GetCurrentProcess())) {
+            std::thread([f, &arena, tbase]() {
+                std::vector<PSAPI_WS_WATCH_INFORMATION_EX> buf(65536);
+                uint64_t c_pre = 0, c_tail = 0, c_oth = 0, overflows = 0;
+                auto last = std::chrono::steady_clock::now();
+                for (;;) {
+                    DWORD cb = static_cast<DWORD>(buf.size() * sizeof(buf[0]));
+                    if (::K32GetWsChangesEx(::GetCurrentProcess(), buf.data(), &cb)) {
+                        const uintptr_t b = reinterpret_cast<uintptr_t>(arena.host_base());
+                        const uintptr_t pe = b + arena.pinned_bytes(), ce = b + arena.capacity();
+                        for (const auto& w : buf) {
+                            if (w.BasicInfo.FaultingPc == nullptr && w.BasicInfo.FaultingVa == nullptr) break;
+                            const uintptr_t va = reinterpret_cast<uintptr_t>(w.BasicInfo.FaultingVa) & ~uintptr_t(1);
+                            if (va >= b && va < pe) ++c_pre;
+                            else if (va >= pe && va < ce) ++c_tail;
+                            else ++c_oth;
+                        }
+                    } else if (::GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+                        ++overflows;
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - last >= std::chrono::seconds(2)) {
+                        std::fprintf(f, "W %.0f %llu %llu %llu %llu\n",
+                                     std::chrono::duration<double, std::micro>(now - tbase).count(),
+                                     static_cast<unsigned long long>(c_pre), static_cast<unsigned long long>(c_tail),
+                                     static_cast<unsigned long long>(c_oth), static_cast<unsigned long long>(overflows));
+                        std::fflush(f);
+                        last = now;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }).detach();
+        }
+#endif
+    }
+    std::thread([f, &arena, tbase]() {
+        for (;;) {
+            uint64_t tot = 0;
+            const auto t = std::chrono::steady_clock::now();
+            const int64_t res = arena.tail_resident_pages(&tot);
+            const double q_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count();
+            std::fprintf(f, "T %.0f %lld %llu %llu %llu %.0f\n",
+                         std::chrono::duration<double, std::micro>(t - tbase).count(), static_cast<long long>(res),
+                         static_cast<unsigned long long>(tot),
+                         static_cast<unsigned long long>(compat::process_page_fault_count()),
+                         static_cast<unsigned long long>(arena.locked_bytes()), q_us);
+            std::fflush(f);
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+    }).detach();
+}
 
 struct ScopedPendingMoeCombineClear {
     ~ScopedPendingMoeCombineClear() { tl_pending_moe_combine = {}; }
@@ -1455,6 +1526,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 ++u_pcie;
                 ++stats_.decode_pcie_split_experts;
             } else {
+                if (verify_mode && g_round_trace.on() && exp_off >= w_->pinned_experts.pinned_bytes()) {
+                    ++g_round_trace.utail;
+                }
                 m_slots[u_cpu_total] = src_host;
                 m_off[u_cpu_total] = total_cpu_pairs;
                 m_cnt[u_cpu_total] = cnt;
@@ -3160,6 +3234,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         g_round_trace.ple_hits0 = stats_.ple_ram_hits;
         g_round_trace.ple_io0 = stats_.ple_io_ms;
         g_round_trace.promos0 = stats_.round_promos_launched;
+        g_round_trace.ev0 = stats_.expert_evictions;
+        g_round_trace.tp0 = stats_.tail_promos;
+        g_round_trace.pf0 = compat::process_page_fault_count();
+        g_round_trace.utail = 0u;
+        start_tail_sampler(w_->pinned_experts, g_round_trace.tbase);
         g_round_trace.gpu(RoundTrace::kD0, stream_);
     }
 
@@ -4875,6 +4954,15 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                               static_cast<unsigned long long>(stats_.ple_ram_hits - rt.ple_hits0),
                               (stats_.ple_io_ms - rt.ple_io0) * 1000.0,
                               static_cast<unsigned long long>(stats_.round_promos_launched - rt.promos0), rt.q8w_us);
+        if (n > 0 && n < static_cast<int>(sizeof(buf)) - 96) {
+            // Appended after q8w: evictions, tail promotions, tail CPU experts, process page faults, active slots.
+            n -= 2;  // drop " |"
+            n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " %llu %llu %u %llu %u |",
+                               static_cast<unsigned long long>(stats_.expert_evictions - rt.ev0),
+                               static_cast<unsigned long long>(stats_.tail_promos - rt.tp0), rt.utail,
+                               static_cast<unsigned long long>(compat::process_page_fault_count() - rt.pf0),
+                               active_expert_slots_);
+        }
         for (int i = 0; i < RoundTrace::kNumHost && n > 0 && n < static_cast<int>(sizeof(buf)) - 16; ++i) {
             n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " %.0f", rt.h[i]);
         }

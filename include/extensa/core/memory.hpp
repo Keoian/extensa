@@ -135,6 +135,19 @@ public:
     bool unpin_last_slab();
     uint32_t repin_released_slabs();
     uint32_t released_slab_count() const { return static_cast<uint32_t>(released_slabs_.size()); }
+    // Opt-in (Windows, EXTENSA_LOCK_TAIL=1): keep the pageable tail [pinned_bytes_, capacity_) in the working set.
+    // Raises the process minimum working set by the tail size (SetProcessWorkingSetSizeEx, soft limits, maximum kept
+    // above the current working set: a lower maximum makes Windows trim the whole process at once) and VirtualLocks
+    // it, so the memory manager cannot trim CPU-expert / bounce-promotion pages under RAM pressure. Skipped when the
+    // tail is larger than EXTENSA_LOCK_TAIL_MAX_MIB (default 4096). Returns the locked bytes (0 when off, skipped or
+    // refused: the tail then stays pageable as before); `msg` describes the outcome for the startup log.
+    // unpin_last_slab() extends the lock to a released slab and repin_released_slabs() unlocks a slab before
+    // re-registering it. (VirtualLock of the cudaHostRegister'd prefix is refused on WDDM: error 1450.)
+    uint64_t lock_pageable_tail(std::string& msg);
+    uint64_t locked_bytes() const { return locked_bytes_; }
+    // Diagnostic (Windows, EXTENSA_TAIL_TRACE): resident 4 KiB pages of the pageable tail [pinned_bytes_, capacity_)
+    // via QueryWorkingSetEx. Returns -1 when unsupported or fully pinned; *total_pages gets the tail size in pages.
+    int64_t tail_resident_pages(uint64_t* total_pages) const;
 
     uint8_t* host_base() const { return host_base_; }
     uint8_t* dev_base() const { return dev_base_; }
@@ -180,6 +193,11 @@ private:
     uint64_t pinned_bytes_{0};
     uint64_t slab_bytes_{0};
     uint64_t pre_fault_mem_avail_{0};
+    uint64_t locked_off_{0};  // VirtualLock'd tail [locked_off_, capacity_) (Windows, EXTENSA_LOCK_TAIL=1)
+    uint64_t locked_bytes_{0};
+    int lock_fail_stage_{0};  // 1 = working-set quota refused, 2 = VirtualLock refused
+    bool lock_range(uint64_t offset, uint64_t bytes);
+    void unlock_range(uint64_t offset, uint64_t bytes);
     std::vector<RegisteredSlab> registered_slabs_;
     std::vector<RegisteredSlab> released_slabs_;  // LIFO: back() is the lowest-offset released slab
     bool slab_mapped_{false};                     // single-registration path used cudaHostRegisterMapped

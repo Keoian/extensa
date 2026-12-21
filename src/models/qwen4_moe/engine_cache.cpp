@@ -1201,6 +1201,7 @@ int32_t Qwen4Engine::try_claim_inplace_victim(uint32_t layer_idx, float proj_sco
     }
     if (victim >= 0) {
         const int32_t old_gid = slot_to_expert_[victim];
+        if (old_gid >= 0) ++stats_.expert_evictions;
         if (old_gid >= 0) expert_to_slot_[old_gid] = -1;
         slot_to_expert_[victim] = -1;
         device_expert_map_dirty_ = true;
@@ -1620,6 +1621,7 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
             }
             if (victim >= 0) {
                 const int32_t old_exp = slot_to_expert_[victim];
+                if (old_exp >= 0) ++stats_.expert_evictions;
                 if (old_exp >= 0) expert_to_slot_[old_exp] = -1;
                 slot_to_expert_[victim] = -1;
                 device_expert_map_dirty_ = true;
@@ -1638,6 +1640,7 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         if (exp_pinned) {
             pinned_batch.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, slot_bytes});
         } else {
+            ++stats_.tail_promos;
             auto& ps = promo_ring_[ring_idx];
             if (bounce_seq >= kPromoRing) {
                 if (!cuda_event_sync(ps.ev_done, err)) { finalize_queue(true); return false; }

@@ -1013,6 +1013,7 @@ bool PinnedArena::apply_cpu_thp(bool enable) const {
 }
 
 void PinnedArena::release() {
+    if (host_base_ != nullptr && locked_bytes_ > 0) unlock_range(locked_off_, locked_bytes_);
     if (host_base_ != nullptr) {
         if (file_backed_) {
 #ifndef _WIN32
@@ -1043,6 +1044,8 @@ void PinnedArena::release() {
     pinned_bytes_ = 0;
     slab_bytes_ = 0;
     pre_fault_mem_avail_ = 0;
+    locked_off_ = 0;
+    locked_bytes_ = 0;
     registered_slabs_.clear();
     released_slabs_.clear();
     slab_mapped_ = false;
@@ -1061,6 +1064,11 @@ bool PinnedArena::unpin_last_slab() {
     registered_slabs_.pop_back();
     released_slabs_.push_back(s);
     pinned_bytes_ = s.offset;  // slabs are contiguous from 0, so the pinned range stays a prefix
+    // A locked tail starts right at the old pinned end: keep the released slab resident too (best effort).
+    if (locked_bytes_ > 0 && locked_off_ == s.offset + s.bytes && lock_range(s.offset, s.bytes)) {
+        locked_off_ = s.offset;
+        locked_bytes_ += s.bytes;
+    }
     pinned_ = false;
     if (registered_slabs_.empty()) {
         registered_ = false;
@@ -1073,10 +1081,21 @@ uint32_t PinnedArena::repin_released_slabs() {
     uint32_t n = 0;
     while (!released_slabs_.empty() && host_base_ != nullptr) {
         const RegisteredSlab s = released_slabs_.back();
+        // Hand the slab from VirtualLock back to cudaHostRegister (the locked tail is a suffix starting at s.offset).
+        const bool was_locked = (locked_bytes_ > 0 && locked_off_ == s.offset && locked_bytes_ >= s.bytes);
+        if (was_locked) {
+            unlock_range(s.offset, s.bytes);
+            locked_off_ += s.bytes;
+            locked_bytes_ -= s.bytes;
+        }
         const bool single = (registered_slabs_.empty() && released_slabs_.size() >= 1u && s.offset == 0 && s.bytes == capacity_);
         const unsigned int rflags = (single && slab_mapped_) ? cudaHostRegisterMapped : cudaHostRegisterDefault;
         if (cudaHostRegister(host_base_ + s.offset, s.bytes, rflags) != cudaSuccess) {
             (void) cudaGetLastError();
+            if (was_locked && lock_range(s.offset, s.bytes)) {
+                locked_off_ = s.offset;
+                locked_bytes_ += s.bytes;
+            }
             break;
         }
         registered_slabs_.push_back(s);
@@ -1091,6 +1110,118 @@ uint32_t PinnedArena::repin_released_slabs() {
     }
     pinned_ = released_slabs_.empty() && !registered_slabs_.empty() && pinned_bytes_ >= capacity_;
     return n;
+}
+
+bool PinnedArena::lock_range(uint64_t offset, uint64_t bytes) {
+#ifdef _WIN32
+    if (host_base_ == nullptr || bytes == 0 || offset + bytes > capacity_) return false;
+    HANDLE proc = ::GetCurrentProcess();
+    SIZE_T mn = 0, mx = 0;
+    DWORD fl = 0;
+    if (!::GetProcessWorkingSetSizeEx(proc, &mn, &mx, &fl)) return false;
+    // VirtualLock may lock at most (minimum working set - small overhead) pages: raise the minimum by the range.
+    // Soft (non-hard) limits. The maximum must stay above the current working set: a maximum below it makes Windows
+    // trim the process at once (the trimmed pages, pinned arena included, then soft-fault back in decode).
+    PROCESS_MEMORY_COUNTERS pmc{};
+    pmc.cb = sizeof(pmc);
+    const SIZE_T cur_ws = ::K32GetProcessMemoryInfo(proc, &pmc, sizeof(pmc)) ? pmc.WorkingSetSize : 0;
+    const SIZE_T new_min = mn + static_cast<SIZE_T>(bytes);
+    const SIZE_T new_max = std::max<SIZE_T>({mx, new_min + (SIZE_T(256) << 20), cur_ws + static_cast<SIZE_T>(bytes) + (SIZE_T(1) << 30)});
+    if (!::SetProcessWorkingSetSizeEx(proc, new_min, new_max,
+                                      QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
+        lock_fail_stage_ = 1;
+        return false;
+    }
+    if (!::VirtualLock(host_base_ + offset, static_cast<SIZE_T>(bytes))) {
+        const DWORD e = ::GetLastError();
+        (void) ::SetProcessWorkingSetSizeEx(proc, mn, mx, fl);
+        ::SetLastError(e);
+        lock_fail_stage_ = 2;
+        return false;
+    }
+    return true;
+#else
+    (void) offset;
+    (void) bytes;
+    return false;
+#endif
+}
+
+void PinnedArena::unlock_range(uint64_t offset, uint64_t bytes) {
+#ifdef _WIN32
+    if (host_base_ == nullptr || bytes == 0) return;
+    (void) ::VirtualUnlock(host_base_ + offset, static_cast<SIZE_T>(bytes));
+    HANDLE proc = ::GetCurrentProcess();
+    SIZE_T mn = 0, mx = 0;
+    DWORD fl = 0;
+    if (::GetProcessWorkingSetSizeEx(proc, &mn, &mx, &fl) && mn > bytes) {
+        (void) ::SetProcessWorkingSetSizeEx(proc, mn - static_cast<SIZE_T>(bytes), mx, fl);
+    }
+#else
+    (void) offset;
+    (void) bytes;
+#endif
+}
+
+uint64_t PinnedArena::lock_pageable_tail(std::string& msg) {
+    msg.clear();
+#ifdef _WIN32
+    const char* e = std::getenv("EXTENSA_LOCK_TAIL");
+    if (e == nullptr || e[0] != '1') return 0;
+    if (host_base_ == nullptr || file_backed_ || locked_bytes_ > 0 || pinned_bytes_ == 0 || pinned_bytes_ >= capacity_) {
+        return 0;
+    }
+    const uint64_t off = pinned_bytes_;
+    const uint64_t bytes = capacity_ - off;
+    uint64_t max_bytes = 4096ull << 20;  // a tail, not a mostly unpinned arena
+    if (const char* m = std::getenv("EXTENSA_LOCK_TAIL_MAX_MIB")) max_bytes = static_cast<uint64_t>(std::atoll(m)) << 20;
+    if (bytes > max_bytes) {
+        msg = "skipped: tail " + std::to_string(bytes >> 20) + " MiB > EXTENSA_LOCK_TAIL_MAX_MIB " +
+              std::to_string(max_bytes >> 20);
+        return 0;
+    }
+    if (!lock_range(off, bytes)) {
+        msg = std::string("refused by ") + (lock_fail_stage_ == 1 ? "SetProcessWorkingSetSizeEx" : "VirtualLock") +
+              " (Windows error " + std::to_string(static_cast<unsigned long>(::GetLastError())) +
+              "), tail stays pageable";
+        return 0;
+    }
+    locked_off_ = off;
+    locked_bytes_ = bytes;
+    PROCESS_MEMORY_COUNTERS pmc{};
+    pmc.cb = sizeof(pmc);
+    const double ws_gib = ::K32GetProcessMemoryInfo(::GetCurrentProcess(), &pmc, sizeof(pmc))
+                              ? static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0 * 1024.0) : -1.0;
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "%.2f GiB pageable tail locked in the working set (arena offset %.2f GiB, working set %.2f GiB)",
+                  static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0),
+                  static_cast<double>(off) / (1024.0 * 1024.0 * 1024.0), ws_gib);
+    msg = buf;
+    return bytes;
+#else
+    return 0;
+#endif
+}
+
+int64_t PinnedArena::tail_resident_pages(uint64_t* total_pages) const {
+    if (total_pages) *total_pages = 0;
+#ifdef _WIN32
+    if (host_base_ == nullptr || file_backed_ || pinned_bytes_ >= capacity_) return -1;
+    const uint64_t off = pinned_bytes_ & ~4095ull;
+    const uint64_t n = (capacity_ - off) >> 12;
+    if (total_pages) *total_pages = n;
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> v(static_cast<size_t>(n));
+    for (uint64_t i = 0; i < n; ++i) v[i].VirtualAddress = host_base_ + off + (i << 12);
+    if (!::K32QueryWorkingSetEx(::GetCurrentProcess(), v.data(),
+                                static_cast<DWORD>(v.size() * sizeof(PSAPI_WORKING_SET_EX_INFORMATION)))) {
+        return -1;
+    }
+    int64_t r = 0;
+    for (const auto& x : v) r += x.VirtualAttributes.Valid ? 1 : 0;
+    return r;
+#else
+    return -1;
+#endif
 }
 
 bool cuda_copy_h2d(void* dst_dev, const void* src_host, uint64_t bytes, std::string& err) {
