@@ -795,7 +795,8 @@ private:
     bool ple_anchor_prefetch_wait(std::string& err);
     bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready = false);
     bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready = false,
-                                   uint16_t* mixed_f16_out = nullptr, bool inject_ready = false);
+                                   uint16_t* mixed_f16_out = nullptr, bool inject_ready = false,
+                                   bool inject_std_order = false);
     bool resolve_and_run_moe(uint32_t layer_idx, std::string& err);
     bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode = false,
                                    bool pre_moe_graphed = false, bool mlp_x_f16_ready = false);

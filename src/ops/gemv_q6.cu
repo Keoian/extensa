@@ -9336,7 +9336,8 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                 std::string& err,
                                 const uint16_t* block_inject_bf16,
                                 float* inject_out_dev,
-                                uint16_t* mixed_f16_dev) {
+                                uint16_t* mixed_f16_dev,
+                                bool inject_std_order) {
     if (batch == 0 || batch > 8u || down.rows != 256u || down.cols != 8192u || up.rows != 8192u || up.cols != 256u) {
         err = "hc_read_fused_q6_fp8_batch: invalid dimensions or batch";
         return false;
@@ -9344,7 +9345,8 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     auto cs = static_cast<cudaStream_t>(stream);
     if (detail::sm61_device() && !down.is_nvfp4() && !up.is_nvfp4() && !up.is_q6_256()) {
         if (!detail::hc_read_fused_q6_fp8_batch_sm61(
-                down, up, xn_dev, partial_dev, mixed_dev, batch, cs, err, block_inject_bf16, inject_out_dev)) {
+                down, up, xn_dev, partial_dev, mixed_dev, batch, cs, err, block_inject_bf16, inject_out_dev,
+                inject_std_order)) {
             return false;
         }
         if (mixed_f16_dev != nullptr) {

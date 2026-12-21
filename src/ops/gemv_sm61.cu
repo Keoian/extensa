@@ -3016,6 +3016,49 @@ gemv_q6_lmhead_argmax_tile16_dp4a_sm61_kernel(const uint8_t* __restrict__ blocks
     }
 }
 
+// HC down extra CTA for block_inject row r in the order of qwen4_moe's hc_block_inject_bf16_batch_kernel (thread t:
+// one fmaf chain over d = t, t + 128, ...; warp_sum; warp 0 then sums the 4 warp sums as warp_sum(lane < 4 ? s : 0)),
+// so the MLP-path inject can run here instead of as its own launch with the same bits.
+template <int B>
+__device__ __forceinline__ void hc_inject_std_order_sm61(const uint16_t* __restrict__ wr,
+                                                         const float* __restrict__ xn,
+                                                         float* __restrict__ inject_out,
+                                                         uint32_t r,
+                                                         uint32_t batch,
+                                                         uint32_t tid) {
+    constexpr uint32_t kCols = 8192u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    float acc[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) acc[b] = 0.0f;
+    for (uint32_t d = tid; d < kCols; d += 128u) {
+        const float w = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(wr + d));
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            if (static_cast<uint32_t>(b) < batch) acc[b] = fmaf(w, xn[static_cast<size_t>(b) * kCols + d], acc[b]);
+        }
+    }
+    __shared__ float s_std[B][4];
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        if (static_cast<uint32_t>(b) < batch) {
+            const float ws = warp_sum(acc[b]);
+            if (lane == 0u) s_std[b][warp] = ws;
+        }
+    }
+    __syncthreads();
+    if (warp == 0u) {
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            if (static_cast<uint32_t>(b) < batch) {
+                const float tot = warp_sum((lane < 4u) ? s_std[b][lane] : 0.0f);
+                if (lane == 0u) inject_out[static_cast<size_t>(b) * 4u + r] = tot;
+            }
+        }
+    }
+}
+
 // RPB = HC rows per block. RPB > 1 loads each activation word once for RPB rows; every row keeps the same warp
 // split (warp w: Q6 blocks w and w + 4), the same per-warp dp4a/fmaf order and the same 4-warp reduction (bit-identical).
 template <int B, int RPB = 1>
@@ -3028,7 +3071,8 @@ hc_down_q6_dp4a_sm61_kernel(const uint8_t* __restrict__ blocks,
                             const float* __restrict__ x_sc32,
                             float* __restrict__ partial,
                             const uint16_t* __restrict__ block_inject_bf16,
-                            float* __restrict__ inject_out) {
+                            float* __restrict__ inject_out,
+                            uint32_t inject_std = 0u) {
     constexpr uint32_t kRows = 256u;
     constexpr uint32_t kCols = 8192u;
     constexpr uint32_t kNblk = 8u;
@@ -3043,6 +3087,10 @@ hc_down_q6_dp4a_sm61_kernel(const uint8_t* __restrict__ blocks,
     if (blockIdx.x >= kRowBlocks) {
         const uint32_t r = blockIdx.x - kRowBlocks;
         const uint16_t* wr = block_inject_bf16 + static_cast<size_t>(r) * kCols;
+        if (inject_std != 0u) {
+            hc_inject_std_order_sm61<B>(wr, xn, inject_out, r, static_cast<uint32_t>(B), tid);
+            return;
+        }
         float acc[B];
 #pragma unroll
         for (int i = 0; i < B; ++i) acc[i] = 0.f;
@@ -3708,7 +3756,8 @@ hc_down_q6_sm61_kernel(const uint8_t* __restrict__ blocks,
                        float* __restrict__ partial,
                        uint32_t batch,
                        const uint16_t* __restrict__ block_inject_bf16,
-                       float* __restrict__ inject_out) {
+                       float* __restrict__ inject_out,
+                       uint32_t inject_std = 0u) {
     constexpr uint32_t kRows = 256u;
     constexpr uint32_t kCols = 8192u;
     constexpr uint32_t kNblk = 8u;
@@ -3720,6 +3769,10 @@ hc_down_q6_sm61_kernel(const uint8_t* __restrict__ blocks,
     if (blockIdx.x >= kRows) {
         const uint32_t r = blockIdx.x - kRows;
         const uint16_t* wr = block_inject_bf16 + static_cast<size_t>(r) * kCols;
+        if (inject_std != 0u) {
+            hc_inject_std_order_sm61<8>(wr, xn, inject_out, r, batch, tid);
+            return;
+        }
         float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         for (uint32_t k = tid * 4u; k < kCols; k += 128u * 4u) {
             const uint2 wb = *reinterpret_cast<const uint2*>(wr + k);
@@ -4681,8 +4734,10 @@ bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
                                      cudaStream_t cs,
                                      std::string& err,
                                      const uint16_t* block_inject_bf16,
-                                     float* inject_out_dev) {
+                                     float* inject_out_dev,
+                                     bool inject_std_order) {
     const uint32_t grid_down = (block_inject_bf16 != nullptr && inject_out_dev != nullptr) ? 260u : 256u;
+    const uint32_t inj_std = inject_std_order ? 1u : 0u;
     uint8_t* xq8 = nullptr;
     int32_t* xsum16 = nullptr;
     float* xsc32 = nullptr;
@@ -4702,15 +4757,15 @@ bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
                 // per-row arithmetic is identical for every RPB (see the kernel comment).
                 hc_down_q6_dp4a_sm61_kernel<BT, 2><<<128u + (grid_down - 256u), 128u, 0, cs>>>(
                     down.blocks, down.row_scales, xn_dev, xq8, xsum16, xsc32,
-                    partial_dev, block_inject_bf16, inject_out_dev);
+                    partial_dev, block_inject_bf16, inject_out_dev, inj_std);
             } else if (BT >= 2 && q6_rows4_enabled()) {
                 hc_down_q6_dp4a_sm61_kernel<BT, 4><<<64u + (grid_down - 256u), 128u, 0, cs>>>(
                     down.blocks, down.row_scales, xn_dev, xq8, xsum16, xsc32,
-                    partial_dev, block_inject_bf16, inject_out_dev);
+                    partial_dev, block_inject_bf16, inject_out_dev, inj_std);
             } else {
                 hc_down_q6_dp4a_sm61_kernel<BT><<<grid_down, 128u, 0, cs>>>(
                     down.blocks, down.row_scales, xn_dev, xq8, xsum16, xsc32,
-                    partial_dev, block_inject_bf16, inject_out_dev);
+                    partial_dev, block_inject_bf16, inject_out_dev, inj_std);
             }
         };
         switch (batch) {
@@ -4725,7 +4780,7 @@ bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
         }
     } else {
         hc_down_q6_sm61_kernel<<<grid_down, 128u, 0, cs>>>(
-            down.blocks, down.row_scales, xn_dev, partial_dev, batch, block_inject_bf16, inject_out_dev);
+            down.blocks, down.row_scales, xn_dev, partial_dev, batch, block_inject_bf16, inject_out_dev, inj_std);
     }
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

@@ -816,7 +816,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
 }
 
 bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready,
-                                            uint16_t* mixed_f16_out, bool inject_ready) {
+                                            uint16_t* mixed_f16_out, bool inject_ready, bool inject_std_order) {
     using S = Qwen4A3BShape;
     const float eps = w_->config.rms_norm_eps;
     if (!xn_ready) {
@@ -836,7 +836,8 @@ bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t
                                              b, stream_, err,
                                              do_inject ? hc.block_inject : nullptr,
                                              do_inject ? (d_b_hc_inject_ + static_cast<size_t>(off) * S::kHcCount) : nullptr,
-                                             (mixed_f16_out != nullptr) ? (mixed_f16_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr)) {
+                                             (mixed_f16_out != nullptr) ? (mixed_f16_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
+                                             do_inject && inject_std_order)) {
             return false;
         }
     }
@@ -2868,7 +2869,15 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         uint16_t* mlp_mixed_f16 = (!blas_.is_sm61() && batch <= 8u) ? d_x_bf16_scratch_ : nullptr;
         prof_start();
         const bool fuse_mlp_inj = kernels::fuse_router_hc_enabled() && batch <= 8u && lw.mlp_hc.block_inject != nullptr;
-        if (fuse_mlp_inj) {
+        // sm_61 has no clusters, so the fused form is 2 launches (norm, then inject); run the inject in the HC down
+        // kernel's extra CTAs instead, in the same order (EXTENSA_HC_MLP_INJ_DOWN=0 restores the 2 launches).
+        static const bool mlp_inj_down_on = []() {
+            const char* e = std::getenv("EXTENSA_HC_MLP_INJ_DOWN");
+            return !(e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
+        }();
+        const bool mlp_inj_down = fuse_mlp_inj && blas_.is_sm61() && mlp_inj_down_on && !lw.mlp_hc.down.is_nvfp4() &&
+                                  !lw.mlp_hc.up.is_nvfp4() && !lw.mlp_hc.up.is_q6_256();
+        if (fuse_mlp_inj && !mlp_inj_down) {
             if (!kernels::gr_post_residual_rmsnorm_inject(d_b_R_, d_b_block_out_, d_b_hc_inject_, lw.mlp_hc.hc_norm,
                                                           d_b_xn_, lw.mlp_hc.block_inject, d_b_hc_inject_,
                                                           S::kHiddenSize, S::kHcCount, eps, stream_, err, batch))
@@ -2880,7 +2889,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
         if (verify_mode) g_round_trace.kmark(l, 13, stream_);
         if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, err, /*xn_ready=*/true, mlp_mixed_f16,
-                                       /*inject_ready=*/fuse_mlp_inj))
+                                       /*inject_ready=*/fuse_mlp_inj && !mlp_inj_down, /*inject_std_order=*/mlp_inj_down))
             return false;
         prof_end(stats_.prof_hc_ms);
         if (verify_mode) g_round_trace.kmark(l, 14, stream_);
