@@ -129,6 +129,7 @@ bool gr_post_residual(float* R_dev,
 //   R[b, c, d] += block_out[b, d] * (2 * sigmoid(inject[b, c] / hc))
 //   xn[b, c, d] = RMSNorm(R[b, c], eps) * next_gamma[c, d]
 // If xn_bf16_out_dev != nullptr, simultaneously emits BF16 copy in-register!
+// q8_* (hidden 2048): also writes xn's sm_61 Q6-GEMV int8 form (ops::sm61_q8q6_prequant_target) for the HC down read.
 bool gr_post_residual_rmsnorm(float* R_dev,
                               const float* block_out_dev,
                               const float* inject_dev,
@@ -140,7 +141,10 @@ bool gr_post_residual_rmsnorm(float* R_dev,
                               void* stream,
                               std::string& err,
                               uint32_t batch = 1,
-                              uint16_t* xn_bf16_out_dev = nullptr);
+                              uint16_t* xn_bf16_out_dev = nullptr,
+                              uint8_t* q8_out_dev = nullptr,
+                              int32_t* q8_sum16_dev = nullptr,
+                              float* q8_sc_dev = nullptr);
 
 // Dequantize 2048 FP8-E4M3 bytes * weight_scale -> FP32 [2048].
 bool ple_dequant_fp8(const uint8_t* raw_fp8_dev,

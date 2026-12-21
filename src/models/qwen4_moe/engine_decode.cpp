@@ -1,6 +1,7 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 
 #include "extensa/core/assert.hpp"
+#include "extensa/core/env_once.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/spec_iso.hpp"
@@ -1102,14 +1103,57 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         }
         // 1. Batched Router + top-8 (+ fused device route plan under EXTENSA_DECODE_FUSE_V2=1!) + ONE packed 512 B D2H!
         const uint16_t* router_x_f16 = (mlp_x_f16_ready && !use_sm61_q8) ? d_x_bf16_scratch_ : nullptr;
-        if (lw.router_gate_q6.blocks != nullptr) {
+        // sm_61: router GEMV + top-8 + route plan in one launch (EXTENSA_ROUTER_FUSE=0 restores the two launches).
+        bool router_fused = false;
+        if (lw.router_gate_q6.blocks != nullptr && use_sm61_q8 && router_x_f16 == nullptr && fused_router_plan &&
+            !fuse_router_q8) {
+            if (!ops::router_q6_top8_plan_sm61(
+                    lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, d_b_router_ids_, d_b_router_weights_,
+                    d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts, cache_base, el.slot_bytes,
+                    d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_, d_g_pair_tok_, d_g_pair_w_,
+                    d_num_unique_hits_, pack_router_d2h, router_mirror ? pinned_dev(h_b_ids_) : nullptr, stream_, err,
+                    router_fused)) {
+                return false;
+            }
+        }
+        if (router_fused && ops::debug_exact_check_enabled()) {
+            // EXTENSA_EXACT_CHECK=1: the two-launch path into shadow buffers; logits, ids (+ packed weights), weights
+            // and the unique-hit count compared word by word (the plan lists' order is atomic-order dependent).
+            static uint8_t* sh = nullptr;
+            if (sh == nullptr) sh = static_cast<uint8_t*>(ops::debug_pool_alloc(64u << 10));
+            if (sh != nullptr && batch <= 8u) {
+                float* sh_logits = reinterpret_cast<float*>(sh);                  // 8 x 256 f32
+                int32_t* sh_ids = reinterpret_cast<int32_t*>(sh + (8u << 10));    // 8 x 16 words
+                float* sh_w = reinterpret_cast<float*>(sh + (9u << 10));          // 8 x 8 f32
+                auto** sh_us = reinterpret_cast<const uint8_t**>(sh + (10u << 10));  // 256 ptrs
+                uint32_t* sh_uo = reinterpret_cast<uint32_t*>(sh + (12u << 10));
+                uint32_t* sh_uc = reinterpret_cast<uint32_t*>(sh + (13u << 10));
+                uint32_t* sh_pt = reinterpret_cast<uint32_t*>(sh + (14u << 10));
+                float* sh_pw = reinterpret_cast<float*>(sh + (15u << 10));
+                uint32_t* sh_nu = reinterpret_cast<uint32_t*>(sh + (16u << 10));
+                if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, sh_logits, batch, stream_, err)) return false;
+                if (!dflash2_kernels::moe_router_top8_and_plan_batch(
+                        sh_logits, sh_ids, sh_w, d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
+                        cache_base, el.slot_bytes, batch, sh_us, sh_uo, sh_uc, sh_pt, sh_pw, sh_nu, stream_, err,
+                        pack_router_d2h, nullptr)) {
+                    return false;
+                }
+                ops::debug_cmp_words(sh_logits, d_b_small_a_, batch * S::kNumExperts, stream_);
+                ops::debug_cmp_words(sh_ids, d_b_router_ids_, batch * S::kTopK * (pack_router_d2h ? 2u : 1u), stream_);
+                ops::debug_cmp_words(sh_w, d_b_router_weights_, batch * S::kTopK, stream_);
+                ops::debug_cmp_words(sh_nu, d_num_unique_hits_, 1u, stream_);
+            }
+        }
+        if (router_fused) {
+        } else if (lw.router_gate_q6.blocks != nullptr) {
             if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, err, router_x_f16)) return false;
         } else {
             if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, err))
                 return false;
         }
         if (verify_mode) g_round_trace.kmark(layer_idx, 15, stream_);
-        if (fuse_router_q8) {
+        if (router_fused) {
+        } else if (fuse_router_q8) {
             if (!kernels::moe_router_top8_gate_q8_plan_batch(
                     d_b_small_a_, d_b_mixed_, /*shared_expert_gate_bf16_dev=*/nullptr,
                     d_b_router_ids_, d_b_router_weights_, /*shared_gate_scalar_dev=*/nullptr,
@@ -2969,9 +3013,27 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                           S::kHiddenSize, S::kHcCount, eps, stream_, err, batch))
                 return false;
         } else {
+            // sm_61 (EXTENSA_HC_Q8_FUSE, default on): the norm also writes xn's int8 form for the HC down read next.
+            static ::extensa::EnvOnce kEnv_hc_q8_fuse{"EXTENSA_HC_Q8_FUSE"};
+            const char* hq = kEnv_hc_q8_fuse.get();
+            const bool hc_q8 = blas_.is_sm61() && mlp_inj_down && batch >= 2u && batch <= 8u &&
+                               !(hq != nullptr && hq[0] != '\0' && std::atoi(hq) == 0);
+            uint8_t* hq8 = nullptr;
+            int32_t* hs16 = nullptr;
+            float* hsc = nullptr;
+            if (hc_q8) {
+                std::string q8_err;
+                if (!ops::sm61_q8q6_prequant_target(batch, S::kHcCount * S::kHiddenSize, hq8, hs16, hsc, q8_err)) {
+                    hq8 = nullptr;
+                    hs16 = nullptr;
+                    hsc = nullptr;
+                }
+            }
             if (!kernels::gr_post_residual_rmsnorm(d_b_R_, d_b_block_out_, d_b_hc_inject_, lw.mlp_hc.hc_norm,
-                                                   d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err, batch))
+                                                   d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err, batch,
+                                                   nullptr, hq8, hs16, hsc))
                 return false;
+            if (hq8 != nullptr) ops::sm61_q8_prequant_mark(d_b_xn_, batch, S::kHcCount * S::kHiddenSize, 1u);
         }
         if (verify_mode) g_round_trace.kmark(l, 13, stream_);
         if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, err, /*xn_ready=*/true, mlp_mixed_f16,
@@ -3263,7 +3325,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const bool has_rep_pen = (params.repetition_penalty != 1.0f);
     bool tree_spec_enabled = !constrained_active;
     if (!constrained_active) {
-        if (const char* env_ts = std::getenv("EXTENSA_TREE_SPEC")) {
+        static ::extensa::EnvOnce kEnv_tree_spec{"EXTENSA_TREE_SPEC"};
+        if (const char* env_ts = kEnv_tree_spec.get()) {
             tree_spec_enabled = (std::atoi(env_ts) != 0);
         }
     }
@@ -3499,7 +3562,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // When temperature > 0, uses exact GPU stochastic draft sampling q(·; T, top_p, top_k, rep_penalty)
         // for lossless Leviathan-Chen / Block Verification rejection sampling!
         bool use_stoch = (params.temperature > 0.0f);
-        if (const char* env_s = std::getenv("EXTENSA_STOCH_DRAFT")) {
+        static ::extensa::EnvOnce kEnv_stoch_draft{"EXTENSA_STOCH_DRAFT"};
+        if (const char* env_s = kEnv_stoch_draft.get()) {
             use_stoch = (std::atoi(env_s) != 0) && (params.temperature > 0.0f);
         }
         // Dual-Stratum Counterfactual Draft Shaping EMA (EXTENSA_DUAL_SHAPING_EMA=1 default):
@@ -3511,13 +3575,15 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         const bool dual_ema_on = use_stoch && dual_shaping_ema_enabled() && stoch_ema_enabled();
         float fixed_mult = 0.0f;
         bool fixed_mult_explicit = false;
-        if (const char* env_m = std::getenv("EXTENSA_DRAFT_T_MULT")) {
+        static ::extensa::EnvOnce kEnv_draft_t_mult{"EXTENSA_DRAFT_T_MULT"};
+        if (const char* env_m = kEnv_draft_t_mult.get()) {
             if (env_m[0] != '\0') {
                 fixed_mult = static_cast<float>(std::atof(env_m));
                 fixed_mult_explicit = true;
             }
         }
-        const char* env_sc = std::getenv("EXTENSA_DRAFT_SCALE");
+        static ::extensa::EnvOnce kEnv_draft_scale{"EXTENSA_DRAFT_SCALE"};
+        const char* env_sc = kEnv_draft_scale.get();
         const bool draft_scale_explicit = (env_sc != nullptr && env_sc[0] != '\0');
         if (!fixed_mult_explicit && shaping_on) {
             if (draft_scale_explicit || !dual_ema_on) {
@@ -3625,7 +3691,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // With EXTENSA_CAUSAL_ALPHA_FIX=1 (default) and EXTENSA_CAUSAL_TRIM=0, pin V = max_V (<= 8) on
         // stochastic DFlash2 rounds unless EXTENSA_SPEC_COST_MODEL or EXTENSA_SPEC_CONF is explicitly set,
         // preventing silent window collapse on creative prose (DEAD_ENDS.md #7) and ensuring 0% TVD bias.
-        const char* env_cm = std::getenv("EXTENSA_SPEC_COST_MODEL");
+        static ::extensa::EnvOnce kEnv_spec_cost_model{"EXTENSA_SPEC_COST_MODEL"};
+        const char* env_cm = kEnv_spec_cost_model.get();
         const bool explicit_cost_model_on = (env_cm != nullptr && env_cm[0] != '\0' && std::atoi(env_cm) != 0);
         if (SpecTrace::get().on()) {
             const auto& cm_t = drafter_->cost_model(has_stochastic_draft);
@@ -3659,7 +3726,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                                                     iso_mode);
         if (use_spec_iso) {
             static const uint32_t iso_min_v = [] {
-                const char* e = std::getenv("EXTENSA_SPEC_ISO_MINV");
+                static ::extensa::EnvOnce kEnv_spec_iso_minv{"EXTENSA_SPEC_ISO_MINV"};
+                const char* e = kEnv_spec_iso_minv.get();
                 return (e != nullptr && e[0] != '\0') ? static_cast<uint32_t>(std::clamp(std::atoi(e), 2, 8)) : 2u;
             }();
             const bool greedy_iso = (iso_mode == SpecIsoMode::kGreedy);
@@ -4280,7 +4348,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 }
             }
             bool use_block_verify = true;
-            if (const char* env_bv = std::getenv("EXTENSA_BLOCK_VERIFY")) {
+            static ::extensa::EnvOnce kEnv_block_verify{"EXTENSA_BLOCK_VERIFY"};
+            if (const char* env_bv = kEnv_block_verify.get()) {
                 use_block_verify = (std::atoi(env_bv) != 0);
             }
             // Track C1+C2: Exact lossless Block Verification (linear) OR Sequoia + SpecTr-GBV Traversal Verification
@@ -4919,7 +4988,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // Feed newly emitted tokens into dynamic draft supplement + online vocab widening hysteresis
     if (drafter_) {
         const uint32_t cur_lim = drafter_->draft_vocab_limit();
-        if (cur_lim > 0u && !std::getenv("EXTENSA_DRAFT_VOCAB")) {
+        static ::extensa::EnvOnce kEnv_draft_vocab{"EXTENSA_DRAFT_VOCAB"};
+        if (cur_lim > 0u && !kEnv_draft_vocab.get()) {
             ++draft_oov_rounds_;
             if (!stopped_on_draft_eos && matched_drafts < n_draft_verify &&
                 bonus_tok >= static_cast<int32_t>(cur_lim) &&

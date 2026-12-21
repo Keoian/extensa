@@ -3,6 +3,7 @@
 #include "extensa/ops/fp_unpack.cuh"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
+#include "extensa/ops/q8_per32.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -194,6 +195,7 @@ __global__ void add_inplace_kernel(float* __restrict__ dst, const float* __restr
     if (i < n) dst[i] += src[i];
 }
 
+template <bool Q8>
 __global__ void dyn_conv2_kernel(const float* __restrict__ x,
                                  const float* __restrict__ dyn,
                                  uint32_t ld_dyn,
@@ -202,7 +204,9 @@ __global__ void dyn_conv2_kernel(const float* __restrict__ x,
                                  uint32_t T,
                                  uint32_t H,
                                  uint32_t group,
-                                 uint32_t groups) {
+                                 uint32_t groups,
+                                 uint8_t* __restrict__ q8_out,
+                                 float* __restrict__ q8_sc) {
     const uint32_t t = blockIdx.y;
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= T || c >= H) return;
@@ -218,6 +222,7 @@ __global__ void dyn_conv2_kernel(const float* __restrict__ x,
         acc = fmaf(k1, x[static_cast<size_t>(t - 1u) * H + c], acc);
     }
     out[static_cast<size_t>(t) * H + c] = acc;
+    if constexpr (Q8) ::extensa::ops::q8_per32_warp_store(acc, q8_out, q8_sc, t, c, H);
     ::extensa::pdl_trigger();
 }
 
@@ -1142,6 +1147,14 @@ sliding_window_gqa_q4_split_g_kernel(const float* __restrict__ q,
     ::extensa::pdl_trigger();
 }
 
+// Standalone per-32 int8 quantize of rows x cols (cols % 32 == 0): the sm_61 GEMV quantize, for paths without a fused store.
+__global__ void q8_per32_rows_kernel(const float* __restrict__ x, uint8_t* __restrict__ q8_out, float* __restrict__ q8_sc,
+                                     uint32_t cols) {
+    const uint32_t e = blockIdx.x * 32u + threadIdx.x;
+    ::extensa::ops::q8_per32_warp_store(x[static_cast<size_t>(blockIdx.y) * cols + e], q8_out, q8_sc, blockIdx.y, e, cols);
+}
+
+template <bool Q8>
 __global__ void sliding_window_gqa_q4_merge_kernel(const float* __restrict__ scratch,
                                                    float* __restrict__ out,
                                                    uint32_t n_q,
@@ -1151,7 +1164,9 @@ __global__ void sliding_window_gqa_q4_merge_kernel(const float* __restrict__ scr
                                                    int32_t pos0_val,
                                                    const int32_t* __restrict__ pos0_dev,
                                                    uint32_t window,
-                                                   bool cap_active_splits) {
+                                                   bool cap_active_splits,
+                                                   uint8_t* __restrict__ q8_out,
+                                                   float* __restrict__ q8_sc) {
     const uint32_t h = blockIdx.x;
     const uint32_t t = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -1182,7 +1197,9 @@ __global__ void sliding_window_gqa_q4_merge_kernel(const float* __restrict__ scr
             g_val = fmaf(base[s * kStride + 2u + tid], f, g_val);
         }
     }
-    out[(static_cast<size_t>(t) * n_q + h) * head_dim + tid] = (g_sum > 0.0f) ? (g_val / g_sum) : 0.0f;
+    const float y = (g_sum > 0.0f) ? (g_val / g_sum) : 0.0f;
+    out[(static_cast<size_t>(t) * n_q + h) * head_dim + tid] = y;
+    if constexpr (Q8) ::extensa::ops::q8_per32_warp_store(y, q8_out, q8_sc, t, h * head_dim + tid, n_q * head_dim);
     ::extensa::pdl_trigger();
 }
 
@@ -2261,6 +2278,8 @@ __global__ void topk_merge_kernel(uint32_t vocab,
     ::extensa::pdl_trigger();
 }
 
+#include "dflash2_topk_rank.cuh"
+
 // Unpack 8 BF16 values from a 16-byte uint4 load and accumulate dot product against s_ph[r0..r0+7]
 // with zero local-stack array spills (portable across sm_75..sm_120a).
 __device__ __forceinline__ float df2_dot8_bf16_u4(const uint4 raw, const float* __restrict__ s_ph, uint32_t r0) {
@@ -3330,12 +3349,15 @@ bool dyn_conv2(const float* x_dev,
                uint32_t H,
                uint32_t group,
                void* stream,
-               std::string& err) {
+               std::string& err,
+               uint8_t* q8_out,
+               float* q8_sc) {
     const uint32_t groups = H / group;
     const dim3 grid((H + 255u) / 256u, T);
-    return ::extensa::pdl_launch("dyn_conv2", err, dyn_conv2_kernel,
+    const bool q8 = (q8_out != nullptr && q8_sc != nullptr && (H & 255u) == 0u);
+    return ::extensa::pdl_launch("dyn_conv2", err, q8 ? dyn_conv2_kernel<true> : dyn_conv2_kernel<false>,
                                  grid, dim3(256u), 0, static_cast<cudaStream_t>(stream),
-                                 x_dev, dyn_dev, ld_dyn, base_dev, out_dev, T, H, group, groups);
+                                 x_dev, dyn_dev, ld_dyn, base_dev, out_dev, T, H, group, groups, q8_out, q8_sc);
 }
 
 bool dyn_conv2_add_rmsnorm(const float* x_conv_dev,
@@ -3413,7 +3435,8 @@ bool compact_taps_by_meta(const float* src_taps_dev,
                                  src_taps_dev, dst_taps_dev, meta_dev, max_rows, row_floats);
 }
 
-bool sliding_window_gqa(const float* q_dev,
+static bool sliding_window_gqa_body(bool& q8_done,  // set when the fused q8 store ran
+                                    const float* q_dev,
                         const uint16_t* ring_k,
                         const uint16_t* ring_v,
                         float* out_dev,
@@ -3431,7 +3454,9 @@ bool sliding_window_gqa(const float* q_dev,
                         float* split_scratch_dev,
                         uint32_t split_scratch_floats,
                         const uint16_t* ring_k_sc,
-                        const uint16_t* ring_v_sc) {
+                        const uint16_t* ring_v_sc,
+                        uint8_t* q8_out,
+                        float* q8_sc) {
     if (head_dim != 128u) {
         err = "sliding_window_gqa currently requires head_dim == 128";
         return false;
@@ -3476,10 +3501,10 @@ bool sliding_window_gqa(const float* q_dev,
                     return false;
                 }
             }
-            return ::extensa::pdl_launch("sliding_window_gqa_q4_merge", err, sliding_window_gqa_q4_merge_kernel,
+            return ::extensa::pdl_launch("sliding_window_gqa_q4_merge", err, sliding_window_gqa_q4_merge_kernel<false>,
                                          dim3(n_q, T), dim3(128u), 0, cs,
                                          split_scratch_dev, out_dev, n_q, head_dim, n_splits,
-                                         T, pos0, pos0_dev, window, true);
+                                         T, pos0, pos0_dev, window, true, nullptr, nullptr);
         }
     }
     if ((n_q & 3u) == 0u && (gqa_ratio & 3u) == 0u && gqa_ratio >= 4u) {
@@ -3520,10 +3545,14 @@ bool sliding_window_gqa(const float* q_dev,
                         return false;
                     }
                 }
-                return ::extensa::pdl_launch("sliding_window_gqa_q4_merge", err, sliding_window_gqa_q4_merge_kernel,
+                const bool q8 = (q8_out != nullptr && q8_sc != nullptr);
+                q8_done = q8;
+                return ::extensa::pdl_launch("sliding_window_gqa_q4_merge", err,
+                                             q8 ? sliding_window_gqa_q4_merge_kernel<true>
+                                                : sliding_window_gqa_q4_merge_kernel<false>,
                                              dim3(n_q, T), dim3(128u), 0, cs,
                                              split_scratch_dev, out_dev, n_q, head_dim, n_splits,
-                                             T, pos0, pos0_dev, window, false);
+                                             T, pos0, pos0_dev, window, false, q8_out, q8_sc);
             }
         }
         const dim3 grid(n_q >> 2, T);
@@ -3545,6 +3574,42 @@ bool sliding_window_gqa(const float* q_dev,
             q_dev, ring_k, ring_v, ring_k_sc, ring_v_sc, out_dev, T, pos0, pos0_dev, window, ring_cap, causal, n_q, n_kv, head_dim);
     }
     return check_launch("sliding_window_gqa", err);
+}
+
+bool sliding_window_gqa(const float* q_dev,
+                        const uint16_t* ring_k,
+                        const uint16_t* ring_v,
+                        float* out_dev,
+                        uint32_t T,
+                        int32_t pos0,
+                        uint32_t window,
+                        uint32_t ring_cap,
+                        bool causal,
+                        uint32_t n_q,
+                        uint32_t n_kv,
+                        uint32_t head_dim,
+                        void* stream,
+                        std::string& err,
+                        const int32_t* pos0_dev,
+                        float* split_scratch_dev,
+                        uint32_t split_scratch_floats,
+                        const uint16_t* ring_k_sc,
+                        const uint16_t* ring_v_sc,
+                        uint8_t* q8_out,
+                        float* q8_sc) {
+    bool q8_done = false;
+    if (!sliding_window_gqa_body(q8_done, q_dev, ring_k, ring_v, out_dev, T, pos0, window, ring_cap, causal, n_q, n_kv,
+                                 head_dim, stream, err, pos0_dev, split_scratch_dev, split_scratch_floats, ring_k_sc,
+                                 ring_v_sc, q8_out, q8_sc)) {
+        return false;
+    }
+    if (q8_out != nullptr && q8_sc != nullptr && !q8_done) {
+        // Path without the fused store: same bytes from a standalone per-32 quantize of the output.
+        const uint32_t cols = n_q * head_dim;
+        q8_per32_rows_kernel<<<dim3(cols >> 5, T), 32u, 0, static_cast<cudaStream_t>(stream)>>>(out_dev, q8_out, q8_sc, cols);
+        return check_launch("q8_per32_rows", err);
+    }
+    return true;
 }
 
 bool topk_logprobs(const float* logits_dev,
@@ -3576,16 +3641,51 @@ bool topk_logprobs(const float* logits_dev,
                                              ? std::max(vocab, sp_id_base + sp_count)
                                              : vocab);
     auto cs = static_cast<cudaStream_t>(stream);
-    if (!::extensa::pdl_launch("topk_chunk", err, topk_chunk_kernel,
+    // EXTENSA_DF2_TOPK_RANK=0 restores the pick-one-at-a-time kernels (the rank kernels give the same bytes).
+    static const bool rank_on = [] {
+        const char* env = std::getenv("EXTENSA_DF2_TOPK_RANK");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    if (!::extensa::pdl_launch("topk_chunk", err, rank_on ? topk_chunk_rank_kernel : topk_chunk_kernel,
                                dim3(n_chunks, rows), dim3(256u), 0, cs,
                                logits_dev, vocab, max_valid_id, sp_logits_dev, sp_id_base, sp_count,
                                sp_ids_dev, sp_count_dev, top_k, row0_top_k, n_lo_chunks, n_chunks, scratch_dev)) {
         return false;
     }
-    return ::extensa::pdl_launch("topk_merge", err, topk_merge_kernel,
-                                 dim3(rows), dim3(256u), 0, cs,
-                                 max_valid_id, top_k, row0_top_k, n_chunks, scratch_dev, out_ids_dev, out_lp_dev,
-                                 out_lse_dev);
+    const uint32_t max_k = std::max(top_k, row0_top_k);
+    const bool merge_rank = rank_on && n_chunks * max_k <= kTopkChunk;
+    if (!::extensa::pdl_launch("topk_merge", err, merge_rank ? topk_merge_rank_kernel : topk_merge_kernel,
+                               dim3(rows), dim3(256u), 0, cs,
+                               max_valid_id, top_k, row0_top_k, n_chunks, scratch_dev, out_ids_dev, out_lp_dev,
+                               out_lse_dev)) {
+        return false;
+    }
+    if (rank_on && ::extensa::ops::debug_exact_check_enabled()) {
+        // EXTENSA_EXACT_CHECK=1: the old kernels on the same logits into shadow buffers, outputs compared word by word.
+        constexpr uint32_t kMaxRows = 16u, kMaxChunks = 248320u / kTopkChunk + 2u;
+        static float* sh_scratch = nullptr;
+        static uint32_t* sh_out = nullptr;
+        if (sh_scratch == nullptr) {
+            sh_scratch = static_cast<float*>(::extensa::ops::debug_pool_alloc(
+                static_cast<size_t>(kMaxRows) * kMaxChunks * kTopkPartStride * sizeof(float)));
+            sh_out = static_cast<uint32_t*>(::extensa::ops::debug_pool_alloc(kMaxRows * (2u * kTopkMaxK + 1u) * 4u));
+        }
+        const uint32_t out_stride = std::max(top_k, row0_top_k);
+        if (sh_scratch != nullptr && sh_out != nullptr && rows <= kMaxRows && n_chunks <= kMaxChunks) {
+            int32_t* sh_ids = reinterpret_cast<int32_t*>(sh_out);
+            float* sh_lp = reinterpret_cast<float*>(sh_out + rows * out_stride);
+            float* sh_lse = reinterpret_cast<float*>(sh_out + 2u * rows * out_stride);
+            topk_chunk_kernel<<<dim3(n_chunks, rows), 256u, 0, cs>>>(
+                logits_dev, vocab, max_valid_id, sp_logits_dev, sp_id_base, sp_count, sp_ids_dev, sp_count_dev, top_k,
+                row0_top_k, n_lo_chunks, n_chunks, sh_scratch);
+            topk_merge_kernel<<<rows, 256u, 0, cs>>>(max_valid_id, top_k, row0_top_k, n_chunks, sh_scratch, sh_ids, sh_lp,
+                                                     out_lse_dev != nullptr ? sh_lse : nullptr);
+            ::extensa::ops::debug_cmp_words(sh_ids, out_ids_dev, rows * out_stride, cs);
+            ::extensa::ops::debug_cmp_words(sh_lp, out_lp_dev, rows * out_stride, cs);
+            if (out_lse_dev != nullptr) ::extensa::ops::debug_cmp_words(sh_lse, out_lse_dev, rows, cs);
+        }
+    }
+    return check_launch("topk_logprobs", err);
 }
 
 bool lazy_select_candidate_path(const int32_t* cand_ids_dev,

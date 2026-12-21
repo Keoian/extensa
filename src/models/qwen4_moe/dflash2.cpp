@@ -1,5 +1,6 @@
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 
+#include "extensa/core/env_once.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
@@ -846,6 +847,16 @@ bool df2_zc_enabled() {
     return on;
 }
 
+// EXTENSA_DF2_Q8_FUSE=0 restores the sm_61 NVFP4 GEMVs' own x quantize launches in the draft graph. Default: the
+// producer kernels (dyn_conv2, attention merge) also write the per-32 int8 bytes and scales (same arithmetic).
+static bool df2_q8_fuse_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_DF2_Q8_FUSE");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    return on;
+}
+
 DFlash2Drafter::~DFlash2Drafter() { release(); }
 
 void DFlash2Drafter::release() {
@@ -1622,7 +1633,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
 
     const bool stochastic = (draft_temp > 0.0f && (out_dists != nullptr || out_gpu_stoch_used != nullptr));
     bool gpu_sel_active = use_gpu_selector_;
-    if (const char* env_cpu = std::getenv("EXTENSA_CPU_SELECTOR")) {
+    static ::extensa::EnvOnce kEnv_cpu_selector{"EXTENSA_CPU_SELECTOR"};
+    if (const char* env_cpu = kEnv_cpu_selector.get()) {
         if (std::atoi(env_cpu) != 0) gpu_sel_active = false;
     }
     const bool kcand32 = stoch_kcand32_enabled();
@@ -1640,8 +1652,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             ? std::min<uint32_t>(std::max<uint32_t>(target_top_k > 0u ? target_top_k : row0_k_cand, eff_k_clamped),
                                  row0_k_cand)
             : eff_k_clamped;
-    const char* env_dtm = std::getenv("EXTENSA_DRAFT_T_MULT");
-    const char* env_dsc = std::getenv("EXTENSA_DRAFT_SCALE");
+    static ::extensa::EnvOnce kEnv_draft_t_mult{"EXTENSA_DRAFT_T_MULT"};
+    const char* env_dtm = kEnv_draft_t_mult.get();
+    static ::extensa::EnvOnce kEnv_draft_scale{"EXTENSA_DRAFT_SCALE"};
+    const char* env_dsc = kEnv_draft_scale.get();
     const bool explicit_mult_override =
         (env_dtm != nullptr && env_dtm[0] != '\0') || (env_dsc != nullptr && env_dsc[0] != '\0');
     const bool slot_shaping_active = stochastic && df2_slot_shaping_enabled() && !explicit_mult_override;
@@ -1744,6 +1758,24 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
 
         auto record_body = [&]() -> bool {
             const uint32_t KV = cfg_.num_key_value_heads * cfg_.head_dim;
+            // EXTENSA_DF2_Q8_FUSE: the kernel that produces a GEMV input also writes its int8 quantization (same
+            // bytes), and the sm_61 NVFP4 GEMV skips its own quantize launch. Only for the many-CTA producers
+            // (dyn_conv2, attention merge): in the one-CTA-per-row norm kernels the store costs more than it saves.
+            auto q8_target = [&](uint32_t rows, uint32_t cols, uint8_t*& q8, float*& sc) {
+                q8 = nullptr;
+                sc = nullptr;
+                if (!df2_q8_fuse_enabled() || !nvfp4_all_active_) return;
+                std::string q8_err;
+                if (!ops::sm61_q8_prequant_target(rows, cols, q8, sc, q8_err)) {
+                    q8 = nullptr;
+                    sc = nullptr;
+                }
+            };
+            auto q8_mark = [&](const uint8_t* q8, const float* x, uint32_t rows, uint32_t cols) {
+                if (q8 != nullptr) ops::sm61_q8_prequant_mark(x, rows, cols);
+            };
+            uint8_t* q8p = nullptr;
+            float* q8s = nullptr;
             dk(1);
             if (zc) {
                 // Same bytes as the copy-engine path: anchor embedding row, pos/anchor, commit meta, stoch params.
@@ -1842,8 +1874,11 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     if (!ops::gemv_q6_batch(L.conv_a, d_xn_, d_dyn_, B, stream, err)) return false;
                 }
                 dk(lb + 0);
-                if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, d_bh_, B, H, cfg_.conv_group_size, stream, err))
+                q8_target(B, H, q8p, q8s);
+                if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, d_bh_, B, H, cfg_.conv_group_size, stream, err,
+                                                q8p, q8s))
                     return false;
+                q8_mark(q8p, d_bh_, B, H);
                 dk(lb + 1);
 
                 if (nvfp4_all_active_) {
@@ -1866,13 +1901,17 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     return false;
                 }
                 dk(lb + 4);
+                const uint32_t ao_cols = cfg_.num_attention_heads * cfg_.head_dim;
+                q8_target(B, ao_cols, q8p, q8s);
+                if (cfg_.head_dim != 128u) q8p = nullptr, q8s = nullptr;
                 if (!dflash2_kernels::sliding_window_gqa(d_qo_, d_ring_k_[l], d_ring_v_[l], d_ao_,
                                                          B, 0, cfg_.sliding_window, ring_cap_, cfg_.is_causal,
                                                          cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
                                                          stream, err, d_anchor_pos_, d_logits_buf, swa_scratch_floats,
-                                                         d_ring_k_sc_[l], d_ring_v_sc_[l])) {
+                                                         d_ring_k_sc_[l], d_ring_v_sc_[l], q8p, q8s)) {
                     return false;
                 }
+                q8_mark(q8p, d_ao_, B, ao_cols);
                 dk(lb + 5);
                 if (!ops::gemv_nvfp4_batch(L.o, d_ao_, d_tmp_, B, stream, err)) return false;
                 dk(lb + 6);
@@ -1889,8 +1928,11 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     if (!ops::gemv_q6_batch(L.conv_f, d_xn_, d_dyn_, B, stream, err)) return false;
                 }
                 dk(lb + 8);
-                if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, d_bh_, B, H, cfg_.conv_group_size, stream, err))
+                q8_target(B, H, q8p, q8s);
+                if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, d_bh_, B, H, cfg_.conv_group_size, stream, err,
+                                                q8p, q8s))
                     return false;
+                q8_mark(q8p, d_bh_, B, H);
                 dk(lb + 9);
                 if (!ops::gemv_nvfp4_gate_up_swiglu_batch(L.gate, L.up, d_bh_, d_mlp_h_, B, stream, err)) return false;
                 dk(lb + 10);
@@ -2086,6 +2128,16 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         }
     }
     if (!cuda_stream_sync(stream, err)) return false;
+    if (ops::debug_exact_check_enabled()) {
+        static uint32_t n_chk = 0u;
+        if ((++n_chk & 63u) == 0u) {
+            unsigned long long words = 0ull, diffs = 0ull;
+            if (ops::debug_cmp_report(words, diffs)) {
+                std::fprintf(stderr, "[extensa] exact-check: %llu words compared, %llu differ (%u drafts)\n", words,
+                             diffs, n_chk);
+            }
+        }
+    }
 
     if (gpu_sel_active) {
         std::memcpy(out_draft, h_out_draft_, static_cast<size_t>(D1) * sizeof(int32_t));

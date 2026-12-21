@@ -628,6 +628,33 @@ bool fp4_i8_lut_sm61_check(int32_t* host_out32, void* stream, std::string& err);
 // capture (call once at startup); reset_sm61_q8_scratch_state must be called before cudaDeviceReset
 // (--idle-sleep wake-up) so the slab pointer is not left dangling in the destroyed context.
 bool ensure_sm61_q8_scratch(std::string& err);
+
+// sm_61 pre-quantized activations (fused x quantize): sm61_q8_prequant_target returns the scratch q8 bytes / per-32
+// scales a producer kernel may fill for rows x cols (false: not available, quantize as usual). After enqueuing that
+// producer, sm61_q8_prequant_mark(x, rows, cols) lets the next sm_61 NVFP4 GEMV of the same x skip its quantize.
+bool sm61_q8_prequant_target(uint32_t rows, uint32_t cols, uint8_t*& x_q8, float*& x_sc, std::string& err);
+void sm61_q8_prequant_mark(const float* x, uint32_t rows, uint32_t cols, uint32_t fmt = 0u);
+// Q6 form (quantize_x_q8_sm61: permuted bytes, per-16 sums x 32, per-32 scales; cols % 1024 == 0) for the sm_61 HC
+// down read; mark with fmt = 1.
+bool sm61_q8q6_prequant_target(uint32_t rows, uint32_t cols, uint8_t*& x_q8, int32_t*& x_sum16, float*& x_sc,
+                               std::string& err);
+
+// EXTENSA_EXACT_CHECK=1 (diagnostic): device pool (allocated with the sm_61 scratch, outside capture), word compare
+// of two device buffers accumulated on the GPU, and a synchronous read of the totals.
+bool debug_exact_check_enabled();
+void* debug_pool_alloc(size_t bytes);
+void debug_cmp_words(const void* a, const void* b, uint32_t n_words, void* stream);
+bool debug_cmp_report(unsigned long long& words, unsigned long long& diffs);
+
+// sm_61 MoE router (Q6, 256 rows) + top-8 + device route plan in one launch: same outputs as gemv_q6_batch followed
+// by dflash2_kernels::moe_router_top8_and_plan_batch (EXTENSA_ROUTER_FUSE=0 disables). handled = false: not
+// applicable (nothing enqueued), use the two calls.
+bool router_q6_top8_plan_sm61(const Q6Matrix& w, const float* x_dev, float* logits_dev, uint32_t batch, int32_t* ids_dev,
+                              float* weights_dev, const int32_t* layer_expert_to_slot_dev, const uint8_t* cache_base,
+                              uint64_t slot_bytes, const uint8_t** out_unique_slots_dev, uint32_t* out_unique_off_dev,
+                              uint32_t* out_unique_cnt_dev, uint32_t* out_pair_tok_dev, float* out_pair_w_dev,
+                              uint32_t* out_num_unique_hits_dev, bool pack_weights_after_ids, void* packed_mirror_dev,
+                              void* stream, std::string& err, bool& handled);
 void reset_sm61_q8_scratch_state(bool free_device_mem = false);
 
 }  // namespace extensa::ops

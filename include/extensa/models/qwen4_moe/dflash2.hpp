@@ -639,6 +639,8 @@ bool add_inplace(float* dst_dev, const float* src_dev, uint32_t count, void* str
 // DFlash2 two-tap grouped dynamic convolution along a block's rows:
 //   out[t, c] = (base[0, c] + dyn[t, c / group]) * x[t, c]
 //             + (t > 0 ? (base[1, c] + dyn[t, groups + c / group]) * x[t - 1, c] : 0)
+// Optional q8_out / q8_sc (here and in sliding_window_gqa): also write the output's per-32 int8 quantization
+// (ops::q8_per32_warp_store) for the next sm_61 NVFP4 GEMV (ops::sm61_q8_prequant_target / _mark); needs H % 256 == 0.
 bool dyn_conv2(const float* x_dev,
                const float* dyn_dev,
                uint32_t ld_dyn,
@@ -648,7 +650,9 @@ bool dyn_conv2(const float* x_dev,
                uint32_t H,
                uint32_t group,
                void* stream,
-               std::string& err);
+               std::string& err,
+               uint8_t* q8_out = nullptr,
+               float* q8_sc = nullptr);
 
 // Fused DFlash2 post-block dyn_conv2 + in-place residual add + next RMSNorm in ONE launch!
 // Updates resid_inout_dev[t, :] += conv_out[t, :] for t in [out_row_start..T) and writes
@@ -728,7 +732,9 @@ bool sliding_window_gqa(const float* q_dev,
                         float* split_scratch_dev = nullptr,
                         uint32_t split_scratch_floats = 0u,
                         const uint16_t* ring_k_sc = nullptr,
-                        const uint16_t* ring_v_sc = nullptr);
+                        const uint16_t* ring_v_sc = nullptr,
+                        uint8_t* q8_out = nullptr,
+                        float* q8_sc = nullptr);
 
 // Exact 2-stage shared-memory log-softmax + top-K (id, log_prob) selection across vocab logits.
 // Scratch size required: topk_logprobs_scratch_floats(rows, vocab, top_k) floats.
