@@ -456,6 +456,12 @@ struct AsyncPleWorker {
         return ok;
     }
 
+    // True when the last submitted job has finished (or none is in flight); never blocks on the job.
+    bool done() {
+        std::lock_guard<std::mutex> lk(mu);
+        return !in_flight || done_gen == job_gen;
+    }
+
     void wait_ignore() {
         std::unique_lock<std::mutex> lk(mu);
         if (!in_flight) return;

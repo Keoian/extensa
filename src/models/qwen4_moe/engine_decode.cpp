@@ -2044,10 +2044,15 @@ bool Qwen4Engine::sync_expert_map_for_verify(bool verify_mode, std::string& err,
 void Qwen4Engine::pre_verify_during_draft() {
     if (!pre_verify_err_.empty()) return;
     std::string e;
-    if (!ple_anchor_prefetch_wait(e) || !drain_round_promotions(/*blocking=*/false, e) ||
-        !sync_expert_map_for_verify(/*verify_mode=*/true, e, /*allow_block=*/false)) {
-        pre_verify_err_ = e.empty() ? std::string("pre_verify_during_draft failed") : e;
-    }
+    // The anchor PLE fetch is reaped here only if it already finished: blocking on a slow read here would also
+    // hold back the host work after the draft that used to overlap it.
+    const bool ple_ready = !ple_anchor_pf_pending_ || ple_worker_.done();
+    bool ok = !ple_ready || ple_anchor_prefetch_wait(e);
+    g_round_trace.xm(26);
+    ok = ok && drain_round_promotions(/*blocking=*/false, e);
+    g_round_trace.xm(27);
+    ok = ok && sync_expert_map_for_verify(/*verify_mode=*/true, e, /*allow_block=*/false);
+    if (!ok) pre_verify_err_ = e.empty() ? std::string("pre_verify_during_draft failed") : e;
 }
 
 bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
