@@ -7,7 +7,7 @@
 
 **Run Qwen4-35B-A3B, a 35-billion-parameter model, locally on an ordinary Windows PC with an older 8-11 GB GeForce
 card and 32 GB of RAM.** Double-click one file, wait about a minute, and chat in your browser: no WSL, no Linux, no
-flags to tune. On a GTX 1070 it reads prompts at 360-430 tokens/s, writes at about 45 tokens/s, handles images and
+flags to tune. On a GTX 1070 it reads prompts at 440-560 tokens/s, writes at 45-80 tokens/s, handles images and
 holds up to 264K tokens of context. Follow-up questions about an image, and repeated prompts, answer in
 under a second because their work is cached.
 
@@ -141,8 +141,10 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 
 Medians of cold requests (no cached prefix) with 400-token answers; needle recall was 3/3 in every long-context
 request. Read speed at 250K and up varies more between runs (413-486 tok/s).
-**Newer build:** the table was measured just before faster SSD reads for prompt processing were added; in an A/B
-test the newer build reads 534-540 tok/s at 16K-128K (3-17% faster) and loads the model in about 24 s instead of 44 s.
+**Newer build (current `main`):** the table was measured before the SSD-read and decode changes below. In paired
+A/B tests against the table's build, the current build reads 534-540 tok/s at 16K-128K (3-17% faster), loads the
+model in about 24 s instead of 44 s, and writes about 19% faster at 1K-64K and about 20-30% faster at 128K
+(roughly 80 tok/s at 1K and 55-60 at 128K), with bit-identical output. The table will be re-measured.
 **SSD speed matters:** part of the model (per-layer embeddings) is read from the SSD for every prompt chunk, so a slow
 or busy SSD lowers read speed. The engine uses about 19-22 GB of RAM (16.9 GB of it the expert copy); keep about
 4 GB free for Windows and other programs. Write speeds are for chat-style
@@ -256,6 +258,12 @@ All changes are measured on the GTX 1070; the full list with file names is in
 - **Faster SSD reads on Windows:** prompt processing reads the per-layer embeddings on 4 threads and fetches the
   next chunk's rows while the current chunk runs (+3-17% read speed); the model loads with direct reads that skip
   Windows' file cache, so loading takes about 24 s instead of 44 s and no longer pushes other programs out of RAM.
+- **Faster writing, bit-identical output:** the per-layer embedding rows for each step are fetched while the
+  drafter runs, small copies go through a copy kernel, the attention, indexer, router and norm kernels used to check
+  drafted tokens were reworked for sm_61, and the DFlash2 drafter's own kernels were rewritten (its pass went from
+  4.05 to about 2.5 ms per step). Writing is about 19% faster at 1K-64K and about 20-30% faster at 128K.
+- **Optional RAM lock:** `EXTENSA_LOCK_TAIL=1` keeps the 2.1 GB of the expert copy that is not pinned from being
+  paged out. Off by default: with at least 1 GB of RAM free, Windows did not page it out in testing.
 - **Steadier CPU expert threads:** when Windows pauses one worker thread, the others take over its share instead
   of waiting.
 - **Zero-config start:** `--ctx auto` and int8-first KV; int4 (lossy) only when you ask for more context than fits.
@@ -265,7 +273,7 @@ All changes are measured on the GTX 1070; the full list with file names is in
   speculative-decoding fixes for sampling, and a fix for an FP16 rounding bug in the Windows CPU expert path.
   Upstream's new tensor-core kernels need newer GPUs and stay off on Pascal. From 64K to 264K, prompt reading is
   unchanged and writing stays within about 6% of the previous release, with all needle-recall checks passing.
-- **The full test suite passes on sm_61** (168 tests).
+- **The full test suite passes on sm_61** (169 tests).
 
 ## Known limitations
 
