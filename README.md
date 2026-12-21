@@ -141,9 +141,11 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 
 Medians of cold requests (no cached prefix) with 400-token answers; needle recall was 3/3 in every long-context
 request. Read speed at 250K and up varies more between runs (413-486 tok/s).
-**Keep RAM free:** the engine uses about 27 GB of a 32 GB PC. With other programs open (about 3.5 GB free), Windows
-pages part of the model to disk and read speed drops 10-25% (128K: 433-456 instead of 510 tok/s); a model load
-that takes much longer than usual (over a minute instead of 45-50 s) is the sign. Write speeds are for chat-style
+**Newer build:** the table was measured just before faster SSD reads for prompt processing were added; in an A/B
+test the newer build reads 534-540 tok/s at 16K-128K (3-17% faster) and loads the model in about 24 s instead of 44 s.
+**SSD speed matters:** part of the model (per-layer embeddings) is read from the SSD for every prompt chunk, so a slow
+or busy SSD lowers read speed. The engine uses about 19-22 GB of RAM (16.9 GB of it the expert copy); keep about
+4 GB free for Windows and other programs. Write speeds are for chat-style
 text. Code is more predictable and writes faster: 82 tok/s at 1K, 81 at 16K and 65 at 64K (greedy, 4 runs each).
 
 The GTX 1080 and 1080 Ti tables below were scaled from the previous 1070 numbers and have not been updated for
@@ -251,6 +253,9 @@ All changes are measured on the GTX 1070; the full list with file names is in
   to check drafted tokens and to read prompts were reworked for the GTX 10-series. Writing is 20-29% faster at
   1K-64K and 11-13% faster at 128K; prompt reading is 21-32% faster at 16K-128K and 60-70% faster at 250K and the maximum context
   (time to first token at 264K: 16 min down to 9.5 min).
+- **Faster SSD reads on Windows:** prompt processing reads the per-layer embeddings on 4 threads and fetches the
+  next chunk's rows while the current chunk runs (+3-17% read speed); the model loads with direct reads that skip
+  Windows' file cache, so loading takes about 24 s instead of 44 s and no longer pushes other programs out of RAM.
 - **Steadier CPU expert threads:** when Windows pauses one worker thread, the others take over its share instead
   of waiting.
 - **Zero-config start:** `--ctx auto` and int8-first KV; int4 (lossy) only when you ask for more context than fits.
