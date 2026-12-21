@@ -127,19 +127,21 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 
 | Prompt | Read (tok/s) | Time to first token | Write (tok/s) | Experts on GPU / on CPU | Basis |
 |---|---|---|---|---|---|
-| 1920x1080 image + short question (~2K tokens) | - | **~16 s** (11.8 s image encoding) | 45.3 | 2,994 (29%) / 71% | measured, previous build (write is faster now) |
+| 1920x1080 image + short question (~2K tokens) | - | **16 s** (11.7 s image encoding) | 74 | 2,990 (29%) / 71% | measured, 2 runs |
+| Same image in a new chat | - | 4.4 s (image encoding reused) | 73 | 2,990 (29%) / 71% | measured, 2 runs |
 | Follow-up question about the same image | - | **0.3-0.6 s** (cached) | 45 | 2,994 (29%) / 71% | measured, previous build (write is faster now) |
 | Second image added later in the chat | - | ~15 s (only the new image is encoded) | 45 | 2,994 (29%) / 71% | measured, previous build (write is faster now) |
 | Same 16K prompt sent again (retry) | - | **~0.5 s** (cached) | 40 | 2,896 (28%) / 72% | measured, previous build (write is faster now) |
-| 1K | ~360 | ~3 s | 60 (62 at T 0.7) | 2,994 (29%) / 71% | write measured, 12 runs; read from the previous build |
-| 16K | 526 | ~31 s | 58 (53 at T 0.7) | 2,896 (28%) / 72% | measured |
-| 64K | 528 | ~2 min | 52 (53 at T 0.7) | 2,570 (25%) / 75% | measured |
-| 128K | 513 | ~4.2 min | 43 (46 at T 0.7) | 2,129 (21%) / 79% | measured |
-| 250K | 279 | ~15 min | 35 (35 at T 0.7) | 1,296 (13%) / 87% | previous build, 4 runs; not yet re-measured (both should be faster now) |
-| **264K (max, picked automatically)** | 272 | ~16 min | 35 (34 at T 0.7) | 1,205 (12%) / 88% | previous build, 4 runs; not yet re-measured |
+| 1K | 444 | 2.3 s | 68 (65 at T 0.7) | 2,997 (29%) / 71% | measured, 4+4 runs |
+| 16K | 565 | 29 s | 61 (60 at T 0.7) | 2,892 (28%) / 72% | measured, 4+4 runs |
+| 64K | 490 | 2.2 min | 55 (57 at T 0.7) | 2,570 (25%) / 75% | measured, 4+4 runs |
+| 128K | 433 | 4.9 min | 45 (48 at T 0.7) | 2,129 (21%) / 79% | measured, 2+2 runs |
+| 250K | 445 | 9.4 min | 40 (40 at T 0.7) | 1,296 (13%) / 87% | measured, 2+2 runs |
+| **264K (max, picked automatically)** | 462 | 9.5 min | 39 (39 at T 0.7) | 1,212 (12%) / 88% | measured, 2+2 runs |
 
-Write speeds are for chat-style text. Code is more predictable and writes 40-60% faster: about 92 tok/s at 1K,
-88 at 16K and 75 at 64K (greedy).
+Medians of cold requests (no cached prefix) with 400-token answers; needle recall was 3/3 in every long-context
+request. Read speed at 250K and up varies more between runs (413-486 tok/s). Write speeds are for chat-style
+text. Code is more predictable and writes faster: 82 tok/s at 1K, 81 at 16K and 65 at 64K (greedy, 4 runs each).
 
 The GTX 1080 and 1080 Ti tables below were scaled from the previous 1070 numbers and have not been updated for
 the newer kernels. For a rough current estimate, multiply the 1070 table above by the factors listed under them.
@@ -244,7 +246,8 @@ All changes are measured on the GTX 1070; the full list with file names is in
   sampled text decide how many drafted tokens to check per step: writing +2-6%.
 - **Faster Pascal kernels**, all with bit-identical output: the attention, expert, router and output kernels used
   to check drafted tokens and to read prompts were reworked for the GTX 10-series. Writing is 20-29% faster at
-  1K-64K and 11-13% faster at 128K; prompt reading is 23% faster at 16K, 33% at 64K and 43% at 128K.
+  1K-64K and 11-13% faster at 128K; prompt reading is 21-32% faster at 16K-128K and 60-70% faster at 250K and the maximum context
+  (time to first token at 264K: 16 min down to 9.5 min).
 - **Steadier CPU expert threads:** when Windows pauses one worker thread, the others take over its share instead
   of waiting.
 - **Zero-config start:** `--ctx auto` and int8-first KV; int4 (lossy) only when you ask for more context than fits.
