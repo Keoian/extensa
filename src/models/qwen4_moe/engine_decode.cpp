@@ -1001,6 +1001,12 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     const bool fuse_router_q8 = (!pre_moe_graphed && !overlap_q8 && fused_router_plan && !all_vram &&
                                  use_gpu_q8_f16 && batch <= 8u && kernels::fuse_router_hc_enabled());
     const bool pack_router_d2h = (!pre_moe_graphed && !fuse_router_q8 && fused_router_plan && batch <= 8u);
+    // EXTENSA_ROUTER_MIRROR=0: copy the packed router result to the mapped host buffer with its own kernel (as before).
+    static const bool router_mirror_on = []() {
+        const char* e = std::getenv("EXTENSA_ROUTER_MIRROR");
+        return !(e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
+    }();
+    const bool router_mirror = router_mirror_on && pack_router_d2h && d_pinned_map_ != nullptr && !fuse_router_q8;
 
     if (!pre_moe_graphed) {
         // Wave 2 Raid 2: Overlap Q8 activation quantize + 20 KB D2H on copy_stream_ with router_gate + top8_plan!
@@ -1051,7 +1057,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                     cache_base, el.slot_bytes, batch,
                     d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
                     d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, err,
-                    pack_router_d2h)) {
+                    pack_router_d2h, router_mirror ? pinned_dev(h_b_ids_) : nullptr)) {
                 return false;
             }
         } else {
@@ -1060,7 +1066,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
         }
         if (verify_mode) g_round_trace.gpu_layer(g_round_trace.evR, layer_idx, 16u, stream_);
-        if (pack_router_d2h && d_pinned_map_ != nullptr) {
+        if (router_mirror) {
+            // top8_and_plan wrote the packed ids + weights to the mapped buffer itself.
+        } else if (pack_router_d2h && d_pinned_map_ != nullptr) {
             if (!dflash2_kernels::copy_bytes_kernel(pinned_dev(h_b_ids_), d_b_router_ids_,
                                                     batch * S::kTopK * (sizeof(int32_t) + sizeof(float)), stream_, err)) {
                 return false;

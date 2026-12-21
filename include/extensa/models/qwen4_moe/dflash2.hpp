@@ -869,7 +869,8 @@ bool moe_router_top8_and_plan_batch(const float* logits_dev,
                                     uint32_t* out_num_unique_hits_dev,
                                     void* stream,
                                     std::string& err,
-                                    bool pack_weights_after_ids = false);
+                                    bool pack_weights_after_ids = false,
+                                    void* packed_mirror_dev = nullptr);
 
 // 3. Fused MoE Combine (GPU hits + optional CPU misses + gated shared expert) + HC Post-Residual + Optional Next RMSNorm.
 //    Replaces add_gated_shared_batch + gr_post_residual[_rmsnorm] across 40 layers (-40 launches, eliminates d_b_block_out_ R/W).
