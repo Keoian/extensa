@@ -2326,6 +2326,9 @@ qsa_indexer_score_fp8_prefill_sm61_kernel(const float* __restrict__ idx_qk_batch
 // exact FP8 products, then relu((d * qsc) * ksc) per head and (r0 + r1) + (r2 + r3), so scores are bit-identical.
 // Thread = (key, head pair): 128 keys per tile, both lanes of a key run 2 heads each for all queries of the window;
 // the next tile's FP8 keys are loaded into registers while the current tile is computed.
+// NQ is the window's query count at compile time (8 = any batch <= 8, the first version): with NQ = batch the
+// unrolled query loops no longer issue predicated-off FMAs and shared loads for absent queries (same arithmetic).
+template <uint32_t NQ>
 __global__ void __launch_bounds__(256, 2)
 qsa_indexer_score_fp8_window_sm61_kernel(const float* __restrict__ idx_qk_batch,
                                          uint32_t idx_qk_stride,
@@ -2482,7 +2485,7 @@ qsa_indexer_score_fp8_window_sm61_kernel(const float* __restrict__ idx_qk_batch,
         row_blocks[q] = 0u;
         qsc_a[q] = 0.0f;
         qsc_b[q] = 0.0f;
-        if (q < local_batch) {
+        if (q < NQ && q < local_batch) {
             const uint32_t gs = eff_step_off + q;
             const bool is_b = (branch_split > 0u && gs >= branch_split);
             const uint32_t sl = static_cast<uint32_t>(qsa_tree_seq_len(orig_base_pos, gs, branch_split, tree));
@@ -2543,7 +2546,7 @@ qsa_indexer_score_fp8_window_sm61_kernel(const float* __restrict__ idx_qk_batch,
                 const float kb = kf[p * 2u];
 #pragma unroll
                 for (uint32_t q = 0u; q < 8u; ++q) {
-                    if (q < local_batch) {
+                    if (q < NQ && q < local_batch) {
                         const float2 qa = *reinterpret_cast<const float2*>(&sm.s_qf[k + 1u][q][hp2]);
                         const float2 qb = *reinterpret_cast<const float2*>(&sm.s_qf[k][q][hp2]);
                         da[q] = fmaf(qb.x, kb, fmaf(qa.x, ka, da[q]));
@@ -2561,7 +2564,7 @@ qsa_indexer_score_fp8_window_sm61_kernel(const float* __restrict__ idx_qk_batch,
         }
 #pragma unroll
         for (uint32_t q = 0u; q < 8u; ++q) {
-            if (q < local_batch) {
+            if (q < NQ && q < local_batch) {
                 const float ra = fmaxf(0.0f, da[q] * qsc_a[q] * ksc);
                 const float rb = fmaxf(0.0f, db[q] * qsc_b[q] * ksc);
                 const float s = ra + rb;
@@ -10795,6 +10798,17 @@ static bool use_qsa_idx_sm61() {
     return cached;
 }
 
+// EXTENSA_QSA_IDX_WIN_NQ=0 runs the sm_61 window scorer for 8 queries whatever the window (the first version).
+static bool use_qsa_idx_win_nq() {
+    static const bool cached = []() -> bool {
+        if (const char* env = std::getenv("EXTENSA_QSA_IDX_WIN_NQ"); env && env[0] != '\0') {
+            return std::atoi(env) != 0;
+        }
+        return true;
+    }();
+    return cached;
+}
+
 // EXTENSA_QSA_IDX_WIN_SM61=0 restores the emulated-MMA FP8 window (verify) indexer scorer on sm_61.
 static bool use_qsa_idx_win_sm61() {
     static const bool cached = []() -> bool {
@@ -11566,11 +11580,25 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
             if (batch <= 8u && is_sm61_qsa() && !qmma_sf && use_qsa_idx_win_sm61()) {
                 const uint32_t n_tiles128 = (max_blocks + 127u) >> 7;
                 auto run_new = [&]() -> bool {
-                    qsa_indexer_score_fp8_window_sm61_kernel<<<std::max<uint32_t>(1u, std::min<uint32_t>(n_tiles128, 60u)), 256u, 0, cs>>>(
-                        idx_qk_batch_dev + static_cast<size_t>(off) * idx_qk_stride, idx_qk_stride, idx_q_ln_dev,
-                        block_scores_batch_dev, scores_stride, base_pos, off, b, budget,
-                        idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
-                        rope_delta, mrope_pos_3d_all_dev, tree);
+                    // With NQ = batch: one wave of 2 CTAs/SM (cold bench, 64K: 30 CTAs beat 15/45/60 at every batch).
+                    const uint32_t grid_cap = (use_qsa_idx_win_nq() && qsa_sm_count() > 0u) ? 2u * qsa_sm_count() : 60u;
+                    const dim3 grid(std::max<uint32_t>(1u, std::min<uint32_t>(n_tiles128, grid_cap)));
+#define EXTENSA_IDX_WIN_SM61_LAUNCH(NQ_)                                                                          \
+    qsa_indexer_score_fp8_window_sm61_kernel<NQ_><<<grid, 256u, 0, cs>>>(                                          \
+        idx_qk_batch_dev + static_cast<size_t>(off) * idx_qk_stride, idx_qk_stride, idx_q_ln_dev,                 \
+        block_scores_batch_dev, scores_stride, base_pos, off, b, budget, idx_heads, idx_dim, n_rot, eps,           \
+        theta_scale, kv, branch_split, rope_delta, mrope_pos_3d_all_dev, tree)
+                    switch (use_qsa_idx_win_nq() ? b : 8u) {
+                        case 1u: EXTENSA_IDX_WIN_SM61_LAUNCH(1u); break;
+                        case 2u: EXTENSA_IDX_WIN_SM61_LAUNCH(2u); break;
+                        case 3u: EXTENSA_IDX_WIN_SM61_LAUNCH(3u); break;
+                        case 4u: EXTENSA_IDX_WIN_SM61_LAUNCH(4u); break;
+                        case 5u: EXTENSA_IDX_WIN_SM61_LAUNCH(5u); break;
+                        case 6u: EXTENSA_IDX_WIN_SM61_LAUNCH(6u); break;
+                        case 7u: EXTENSA_IDX_WIN_SM61_LAUNCH(7u); break;
+                        default: EXTENSA_IDX_WIN_SM61_LAUNCH(8u); break;
+                    }
+#undef EXTENSA_IDX_WIN_SM61_LAUNCH
                     return check_launch("qsa_indexer_score_fp8_window_sm61", err);
                 };
                 if (qsa_idx_win_check()) {
