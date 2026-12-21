@@ -13,6 +13,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -794,6 +795,57 @@ bool ple_early_submit_enabled() {
 #endif
 }
 
+// EXTENSA_ROUND_TRACE_K=2 (or 3) with EXTENSA_ROUND_TRACE: GPU marks after each drafter kernel group. The marks
+// are external event-record nodes captured into each draft graph; the engine prints the last launched graph's
+// marks as one "J" line per round (id:us from the round's first event). Diagnostic only, off by default.
+namespace {
+struct DraftKTrace {
+    bool init{false};
+    bool on{false};
+    std::vector<std::pair<int, void*>>* building{nullptr};
+    std::vector<std::pair<const void*, std::vector<std::pair<int, void*>>>> per_exec;
+    const std::vector<std::pair<int, void*>>* last{nullptr};
+    bool enabled() {
+        if (!init) {
+            init = true;
+            const char* t = std::getenv("EXTENSA_ROUND_TRACE");
+            const char* k = std::getenv("EXTENSA_ROUND_TRACE_K");
+            on = (t != nullptr && t[0] != '\0' && k != nullptr && (std::atoi(k) & 2) != 0);
+        }
+        return on;
+    }
+    void mark(int id, void* stream) {
+        if (building == nullptr) return;
+        void* ev = nullptr;
+        std::string e;
+        if (!cuda_event_create(ev, e)) return;
+        if (!cuda_event_record_external(ev, stream, e)) return;
+        building->emplace_back(id, ev);
+    }
+};
+DraftKTrace g_dk{};
+}  // namespace
+
+void dflash2_draft_ktrace_dump(FILE* f, void* base_ev) {
+    if (f == nullptr || g_dk.last == nullptr) return;
+    std::fputs("\nJ", f);
+    for (const auto& m : *g_dk.last) {
+        std::fprintf(f, " %d:%.1f", m.first, cuda_event_elapsed_ms(base_ev, m.second) * 1000.0f);
+    }
+    g_dk.last = nullptr;
+}
+
+// EXTENSA_DF2_ZC=0 restores the copy-engine H2D/D2H copies of the draft's per-round inputs and outputs. Default:
+// one copy kernel at the start of the draft graph reads them from the mapped pinned block and one at the end writes
+// the results back (same bytes; on WDDM each small copy-engine copy costs ~15-17 us of stream time).
+bool df2_zc_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_DF2_ZC");
+        return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+    }();
+    return on;
+}
+
 DFlash2Drafter::~DFlash2Drafter() { release(); }
 
 void DFlash2Drafter::release() {
@@ -806,6 +858,7 @@ void DFlash2Drafter::release() {
     if (h_pinned_) {
         cuda_free_pinned_small(h_pinned_);
         h_pinned_ = nullptr;
+        d_hpin_ = nullptr;
     }
     if (h_pred_cb_mapped_) {
         cuda_free_pinned_small(h_pred_cb_mapped_);
@@ -1238,6 +1291,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     d_ctx_raw_ = alloc_f32(static_cast<uint64_t>(kMaxTapBatch) * H);
     d_ctx_ = alloc_f32(static_cast<uint64_t>(kMaxTapBatch) * H);
     d_kvb_ = alloc_f32(static_cast<uint64_t>(kMaxTapBatch) * 2u * KV);
+    d_kvb_commit_ = alloc_f32(static_cast<uint64_t>(cfg_.num_hidden_layers) * 8u * 2u * KV);
 
     d_emb_bf16_ = static_cast<uint16_t*>(runtime_vram_.alloc(static_cast<uint64_t>(B) * H * sizeof(uint16_t), 256));
     d_x_ = alloc_f32(static_cast<uint64_t>(B) * H);
@@ -1274,6 +1328,11 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
 
     if (!cuda_alloc_pinned_small(h_pinned_, 128ull << 10, err)) return false;
     auto* hb = static_cast<uint8_t*>(h_pinned_);
+    d_hpin_ = nullptr;
+    if (df2_zc_enabled()) {
+        void* dp = nullptr;
+        if (cuda_host_device_pointer(h_pinned_, dp)) d_hpin_ = static_cast<uint8_t*>(dp);
+    }
     h_emb_ = reinterpret_cast<uint16_t*>(hb);                  // 32 KB (8 * 2048 * 2)
     h_cand_ids_ = reinterpret_cast<int32_t*>(hb + 65536);      // up to 4 KB (16 * 64 * 4)
     h_cand_lp_ = reinterpret_cast<float*>(hb + 69632);         // up to 4 KB (16 * 64 * 4)
@@ -1527,6 +1586,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     // 1. Initialize persistent MASK rows 1..B-1 ONCE per model load, then upload ONLY anchor_tok (4 KB) + pos (4 B)!
     const uint16_t* emb_table = target_w.host_embed_tokens.data();
     std::memcpy(h_emb_, emb_table + static_cast<size_t>(anchor_tok) * H, H * sizeof(uint16_t));
+    // Zero-copy inputs (EXTENSA_DF2_ZC): the graph's first kernel copies them from the mapped pinned block.
+    const bool zc = (d_hpin_ != nullptr);
     if (mask_init_emb_key_ != static_cast<const void*>(emb_table)) {
         const uint16_t* mask_row = emb_table + static_cast<size_t>(cfg_.mask_token_id) * H;
         for (uint32_t t = 1; t < B; ++t) {
@@ -1535,13 +1596,13 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         if (!cuda_copy_h2d_async(d_emb_bf16_, h_emb_, static_cast<uint64_t>(B) * H * sizeof(uint16_t), stream, err))
             return false;
         mask_init_emb_key_ = static_cast<const void*>(emb_table);
-    } else {
+    } else if (!zc) {
         if (!cuda_copy_h2d_async(d_emb_bf16_, h_emb_, static_cast<uint64_t>(H) * sizeof(uint16_t), stream, err))
             return false;
     }
     h_anchor_pos_[0] = pos;
     h_anchor_pos_[1] = anchor_tok;
-    if (!cuda_copy_h2d_async(d_anchor_pos_, h_anchor_pos_, 2u * sizeof(int32_t), stream, err)) return false;
+    if (!zc && !cuda_copy_h2d_async(d_anchor_pos_, h_anchor_pos_, 2u * sizeof(int32_t), stream, err)) return false;
 
     const bool use_pruned = (draft_vocab_limit_ > 0u && draft_vocab_limit_ < target_w.lm_head.rows &&
                              target_w.lm_head.rows >= 248108u);
@@ -1612,7 +1673,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                    (online_bias_active ? 32u : 0u);
         sp.top_p_p0_high_h = top_p_p0_high_h;
         *h_stoch_params_ = sp;
-        if (!cuda_copy_h2d_async(d_stoch_params_, h_stoch_params_, sizeof(DraftStochParams), stream, err)) return false;
+        if (!zc && !cuda_copy_h2d_async(d_stoch_params_, h_stoch_params_, sizeof(DraftStochParams), stream, err))
+            return false;
 
         DraftTreeConfig tc{};
         if (tree_cfg != nullptr) {
@@ -1622,7 +1684,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         }
         tc.online_spec_alpha = online_alpha;
         *h_tree_cfg_ = tc;
-        if (!cuda_copy_h2d_async(d_tree_cfg_, h_tree_cfg_, sizeof(DraftTreeConfig), stream, err)) return false;
+        if (!zc && !cuda_copy_h2d_async(d_tree_cfg_, h_tree_cfg_, sizeof(DraftTreeConfig), stream, err)) return false;
     }
 
     // Track C2: Fuse deferred commit (1..8 rows) directly into the draft() CUDA Graph!
@@ -1630,7 +1692,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     if (fused_commit) {
         *h_commit_meta_ = pending_commit_;
         pending_commit_ = {};
-        if (!cuda_copy_h2d_async(d_commit_meta_, h_commit_meta_, sizeof(DFlashCommitMeta), stream, err)) return false;
+        if (!zc && !cuda_copy_h2d_async(d_commit_meta_, h_commit_meta_, sizeof(DFlashCommitMeta), stream, err))
+            return false;
     } else if (pending_commit_.count > 8u) {
         if (!flush_pending_commit(stream, err)) return false;
     }
@@ -1675,9 +1738,36 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         // Ensure prior H2D finishes cleanly before stream capture
         if (!cuda_stream_sync(stream, err)) return false;
         if (!cuda_stream_begin_capture(stream, err)) return false;
+        std::vector<std::pair<int, void*>> dk_marks;
+        g_dk.building = g_dk.enabled() ? &dk_marks : nullptr;
+        auto dk = [&](int id) { g_dk.mark(id, stream); };
 
         auto record_body = [&]() -> bool {
             const uint32_t KV = cfg_.num_key_value_heads * cfg_.head_dim;
+            dk(1);
+            if (zc) {
+                // Same bytes as the copy-engine path: anchor embedding row, pos/anchor, commit meta, stoch params.
+                auto dev_of = [&](const void* h) {
+                    return static_cast<const void*>(d_hpin_ + (static_cast<const uint8_t*>(h) -
+                                                               static_cast<const uint8_t*>(h_pinned_)));
+                };
+                auto n16 = [](uint64_t bytes) { return static_cast<uint32_t>((bytes + 15u) >> 4); };
+                dflash2_kernels::CopySegs16 in{};
+                auto add = [&](void* dst, const void* h, uint64_t bytes) {
+                    in.dst[in.n] = dst;
+                    in.src[in.n] = dev_of(h);
+                    in.n16[in.n] = n16(bytes);
+                    ++in.n;
+                };
+                add(d_emb_bf16_, h_emb_, static_cast<uint64_t>(H) * sizeof(uint16_t));
+                add(d_anchor_pos_, h_anchor_pos_, 2u * sizeof(int32_t));
+                if (fused_commit) add(d_commit_meta_, h_commit_meta_, sizeof(DFlashCommitMeta));
+                if (stochastic && gpu_sel_active) {
+                    add(d_stoch_params_, h_stoch_params_, sizeof(DraftStochParams));
+                    add(d_tree_cfg_, h_tree_cfg_, sizeof(DraftTreeConfig));
+                }
+                if (!dflash2_kernels::copy_segs16_kernel(in, stream, err)) return false;
+            }
             if (fused_commit) {
                 constexpr uint32_t kCommitBatch = 8u;
                 const uint32_t row_floats = static_cast<uint32_t>(cfg_.target_layer_ids.size()) * H;
@@ -1686,6 +1776,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                                            kCommitBatch, row_floats, stream, err)) {
                     return false;
                 }
+                dk(2);
                 if (nvfp4_all_active_) {
                     if (!ops::gemv_nvfp4_batch(fc_fp4_, compacted_taps, d_ctx_raw_, kCommitBatch, stream, err)) {
                         return false;
@@ -1693,18 +1784,34 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 } else {
                     if (!ops::gemv_q6_batch(fc_, compacted_taps, d_ctx_raw_, kCommitBatch, stream, err)) return false;
                 }
+                dk(3);
                 if (!dflash2_kernels::rmsnorm_rows(d_ctx_raw_, hidden_norm_, d_ctx_, kCommitBatch, H,
                                                    cfg_.rms_norm_eps, stream, err)) {
                     return false;
                 }
+                dk(4);
+                // All layers' K+V projections of the same d_ctx_ rows in one launch (NVFP4, <= 6 layers).
+                const bool kv_all = nvfp4_all_active_ && d_kvb_commit_ != nullptr && cfg_.num_hidden_layers <= 6u;
+                if (kv_all) {
+                    const ops::Nvfp4Matrix* ws[6]{};
+                    float* ys[6]{};
+                    for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
+                        ws[l] = &layers_[l].kv_fp4;
+                        ys[l] = d_kvb_commit_ + static_cast<size_t>(l) * kCommitBatch * 2u * KV;
+                    }
+                    if (!ops::gemv_nvfp4_multi_batch(ws, ys, cfg_.num_hidden_layers, d_ctx_, kCommitBatch, stream, err))
+                        return false;
+                }
                 for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
                     const auto& L = layers_[l];
-                    if (nvfp4_all_active_) {
+                    float* kvb = kv_all ? d_kvb_commit_ + static_cast<size_t>(l) * kCommitBatch * 2u * KV : d_kvb_;
+                    if (!kv_all && nvfp4_all_active_) {
                         if (!ops::gemv_nvfp4_batch(L.kv_fp4, d_ctx_, d_kvb_, kCommitBatch, stream, err)) return false;
-                    } else {
+                    } else if (!kv_all) {
                         if (!ops::gemv_q6_batch(L.kv, d_ctx_, d_kvb_, kCommitBatch, stream, err)) return false;
                     }
-                    if (!dflash2_kernels::qk_rope_ring_write(nullptr, d_kvb_, d_kvb_ + KV, nullptr, L.k_norm, nullptr,
+                    dk(10 + 2 * static_cast<int>(l));
+                    if (!dflash2_kernels::qk_rope_ring_write(nullptr, kvb, kvb + KV, nullptr, L.k_norm, nullptr,
                                                              d_ring_k_[l], d_ring_v_[l], kCommitBatch, 0, ring_cap_,
                                                              0u, cfg_.num_key_value_heads, cfg_.head_dim,
                                                              cfg_.rms_norm_eps, cfg_.rope_theta, stream, err,
@@ -1712,6 +1819,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                                              d_ring_k_sc_[l], d_ring_v_sc_[l], &d_commit_meta_->count)) {
                         return false;
                     }
+                    dk(11 + 2 * static_cast<int>(l));
                 }
             }
             // Fused BF16->FP32 unpack + Layer 0 input RMSNorm (saves 1 launch + d_x_ round-trip!)
@@ -1719,27 +1827,37 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                                       B, H, cfg_.rms_norm_eps, stream, err)) {
                 return false;
             }
+            dk(20);
 
             // 2. Run 5 DFlash2 layers (fused L.kv, fused dyn_conv2_add_rmsnorm, multi-split SWA, PDL!)
             const uint32_t swa_scratch_floats = static_cast<uint32_t>(
                 std::min<uint64_t>(static_cast<uint64_t>(D1) * target_w.lm_head.rows, 0xFFFFFFFFull));
             for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
                 const auto& L = layers_[l];
+                const int lb = 100 + 20 * static_cast<int>(l);
 
                 if (nvfp4_all_active_) {
                     if (!ops::gemv_nvfp4_batch(L.conv_a_fp4, d_xn_, d_dyn_, B, stream, err)) return false;
                 } else {
                     if (!ops::gemv_q6_batch(L.conv_a, d_xn_, d_dyn_, B, stream, err)) return false;
                 }
+                dk(lb + 0);
                 if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, d_bh_, B, H, cfg_.conv_group_size, stream, err))
                     return false;
+                dk(lb + 1);
 
-                if (!ops::gemv_nvfp4_batch(L.q, d_bh_, d_q_, B, stream, err)) return false;
                 if (nvfp4_all_active_) {
-                    if (!ops::gemv_nvfp4_batch(L.kv_fp4, d_bh_, d_kvb_, B, stream, err)) return false;
+                    // q and K+V of the same d_bh_ rows: one quantization of d_bh_ and one launch.
+                    const ops::Nvfp4Matrix* ws[2] = {&L.q, &L.kv_fp4};
+                    float* ys[2] = {d_q_, d_kvb_};
+                    if (!ops::gemv_nvfp4_multi_batch(ws, ys, 2u, d_bh_, B, stream, err)) return false;
+                    dk(lb + 2);
                 } else {
+                    if (!ops::gemv_nvfp4_batch(L.q, d_bh_, d_q_, B, stream, err)) return false;
+                    dk(lb + 2);
                     if (!ops::gemv_q6_batch(L.kv, d_bh_, d_kvb_, B, stream, err)) return false;
                 }
+                dk(lb + 3);
                 if (!dflash2_kernels::qk_rope_ring_write(d_q_, d_kvb_, d_kvb_ + KV, L.q_norm, L.k_norm, d_qo_,
                                                          d_ring_k_[l], d_ring_v_[l], B, 0, ring_cap_,
                                                          cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
@@ -1747,6 +1865,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                                          d_anchor_pos_, 2u * KV, d_ring_k_sc_[l], d_ring_v_sc_[l])) {
                     return false;
                 }
+                dk(lb + 4);
                 if (!dflash2_kernels::sliding_window_gqa(d_qo_, d_ring_k_[l], d_ring_v_[l], d_ao_,
                                                          B, 0, cfg_.sliding_window, ring_cap_, cfg_.is_causal,
                                                          cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
@@ -1754,22 +1873,29 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                                          d_ring_k_sc_[l], d_ring_v_sc_[l])) {
                     return false;
                 }
+                dk(lb + 5);
                 if (!ops::gemv_nvfp4_batch(L.o, d_ao_, d_tmp_, B, stream, err)) return false;
+                dk(lb + 6);
                 if (!dflash2_kernels::dyn_conv2_add_rmsnorm(d_tmp_, d_dyn_ + 2u * groups, conv_out, L.base_a + 2u * H,
                                                             d_x_, L.post_ln, d_xn_, B, H, cfg_.conv_group_size,
                                                             cfg_.rms_norm_eps, 0u, stream, err)) {
                     return false;
                 }
+                dk(lb + 7);
 
                 if (nvfp4_all_active_) {
                     if (!ops::gemv_nvfp4_batch(L.conv_f_fp4, d_xn_, d_dyn_, B, stream, err)) return false;
                 } else {
                     if (!ops::gemv_q6_batch(L.conv_f, d_xn_, d_dyn_, B, stream, err)) return false;
                 }
+                dk(lb + 8);
                 if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, d_bh_, B, H, cfg_.conv_group_size, stream, err))
                     return false;
+                dk(lb + 9);
                 if (!ops::gemv_nvfp4_gate_up_swiglu_batch(L.gate, L.up, d_bh_, d_mlp_h_, B, stream, err)) return false;
+                dk(lb + 10);
                 if (!ops::gemv_nvfp4_batch(L.down, d_mlp_h_, d_tmp_, B, stream, err)) return false;
+                dk(lb + 11);
                 const bool is_last = (l + 1u == cfg_.num_hidden_layers);
                 const float* next_ln = is_last ? norm_ : layers_[l + 1u].input_ln;
                 const uint32_t out_row_start = is_last ? 1u : 0u;
@@ -1778,6 +1904,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                                             cfg_.rms_norm_eps, out_row_start, stream, err)) {
                     return false;
                 }
+                dk(lb + 12);
             }
 
             // 3. Score rows 1..7 through SpecVocab (opt-in EXTENSA_DF2_SPECVOCAB=1), or pruned Q6_32
@@ -1804,10 +1931,12 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     lm_lo.rows = eff_vocab;
                     if (!ops::gemv_q6_batch(lm_lo, d_xn_, d_logits_buf, D1, stream, err)) return false;
                 }
+                dk(200);
                 if (!ops::gemv_q6_gather_batch(target_w.lm_head, d_supp_ids_, d_supp_count_, kMaxSuppTokens,
                                                d_xn_, d_sp_logits_, D1, stream, err)) {
                     return false;
                 }
+                dk(201);
                 if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, eff_vocab, k_cand,
                                                     d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err,
                                                     d_sp_logits_, 0u, kMaxSuppTokens,
@@ -1825,6 +1954,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 } else {
                     if (!ops::gemv_q6_batch(target_w.lm_head, d_xn_, d_logits_buf, D1, stream, err)) return false;
                 }
+                dk(200);
                 if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, cfg_.vocab_size, k_cand,
                                                     d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err,
                                                     nullptr, 0u, 0u, nullptr, nullptr, 0u,
@@ -1833,11 +1963,13 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     return false;
                 }
             }
+            dk(202);
             if (nvfp4_all_active_) {
                 if (!ops::gemv_nvfp4_batch(sel_h_fp4_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
             } else {
                 if (!ops::gemv_q6_batch(sel_h_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
             }
+            dk(203);
 
             // 4. GPU Lazy Rank-256 Selector (reads 60.9 KB over PCIe, D2Hs only 128 B!) or CPU fallback
             if (gpu_sel_active) {
@@ -1853,7 +1985,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                             d_online_bias_)) {
                         return false;
                     }
-                    if (!cuda_copy_d2h_async(h_out_tree_, d_out_tree_, sizeof(TreeSpecDesc), stream, err)) return false;
+                    dk(204);
+                    if (!zc && !cuda_copy_d2h_async(h_out_tree_, d_out_tree_, sizeof(TreeSpecDesc), stream, err))
+                        return false;
+                    dk(205);
                 } else {
                     if (!dflash2_kernels::lazy_select_candidate_path(
                             d_cand_ids_, d_cand_lp_, d_sel_h_out_,
@@ -1864,8 +1999,29 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                             reanchor_active ? 2u : 0u, d_out_conf_, d_out_conf_exp_)) {
                         return false;
                     }
+                    dk(204);
                 }
-                if (!cuda_copy_d2h_async(h_out_draft_, d_out_draft_, 64u * sizeof(uint32_t), stream, err)) return false;
+                if (zc) {
+                    // Results straight into the mapped pinned block (read by the host after the stream sync below).
+                    static_assert(sizeof(TreeSpecDesc) <= 256u, "h_out_tree_ slot is 256 bytes");
+                    dflash2_kernels::CopySegs16 out{};
+                    out.src[0] = d_out_draft_;
+                    out.dst[0] = d_hpin_ + (reinterpret_cast<const uint8_t*>(h_out_draft_) -
+                                            static_cast<const uint8_t*>(h_pinned_));
+                    out.n16[0] = (64u * sizeof(uint32_t)) / 16u;
+                    out.n = 1u;
+                    if (stochastic) {
+                        out.src[1] = d_out_tree_;
+                        out.dst[1] = d_hpin_ + (reinterpret_cast<const uint8_t*>(h_out_tree_) -
+                                                static_cast<const uint8_t*>(h_pinned_));
+                        out.n16[1] = static_cast<uint32_t>((sizeof(TreeSpecDesc) + 15u) / 16u);
+                        out.n = 2u;
+                    }
+                    if (!dflash2_kernels::copy_segs16_kernel(out, stream, err)) return false;
+                } else if (!cuda_copy_d2h_async(h_out_draft_, d_out_draft_, 64u * sizeof(uint32_t), stream, err)) {
+                    return false;
+                }
+                dk(206);
             } else {
                 const uint64_t cand_n = static_cast<uint64_t>(D1) * cand_stride;
                 if (!cuda_copy_d2h_async(h_cand_ids_, d_cand_ids_, cand_n * sizeof(int32_t), stream, err)) return false;
@@ -1883,6 +2039,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         };
 
         const bool ok = record_body();
+        g_dk.building = nullptr;
         void* exec = nullptr;
         std::string end_err;
         const bool end_ok = cuda_stream_end_capture_instantiate(stream, exec, end_err);
@@ -1918,10 +2075,16 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         entry.tree_mode = tree_mode;
         entry.specvocab = use_specvocab;
         draft_graphs_.push_back(entry);
+        if (g_dk.enabled()) g_dk.per_exec.emplace_back(exec, std::move(dk_marks));
         graph_exec = exec;
     }
 
     if (!cuda_graph_launch(graph_exec, stream, err)) return false;
+    if (g_dk.enabled()) {
+        for (const auto& pe : g_dk.per_exec) {
+            if (pe.first == graph_exec) g_dk.last = &pe.second;
+        }
+    }
     if (!cuda_stream_sync(stream, err)) return false;
 
     if (gpu_sel_active) {

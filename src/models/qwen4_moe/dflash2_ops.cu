@@ -12,6 +12,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace extensa::models::qwen4_moe::dflash2_kernels {
 namespace {
@@ -845,6 +846,262 @@ __global__ void sliding_window_gqa_q4_split_kernel(const float* __restrict__ q,
             acc[i][3] = acc[i][3] * corr + wgt * v23.y;
             w_max[i] = new_max;
         }
+    }
+
+    __shared__ float s_max[4];
+    __shared__ float s_sum[4];
+    __shared__ float s_acc[4][128];
+
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (lane == 0u) {
+            s_max[warp] = w_max[i];
+            s_sum[warp] = w_sum[i];
+        }
+        s_acc[warp][lane * 4u + 0u] = acc[i][0];
+        s_acc[warp][lane * 4u + 1u] = acc[i][1];
+        s_acc[warp][lane * 4u + 2u] = acc[i][2];
+        s_acc[warp][lane * 4u + 3u] = acc[i][3];
+        __syncthreads();
+
+        const float g_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+        float g_sum = 0.0f;
+        float g_val = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (s_sum[w] > 0.0f) {
+                const float f = exp2f(s_max[w] - g_max);
+                g_sum += s_sum[w] * f;
+                g_val += s_acc[w][tid] * f;
+            }
+        }
+        float* dst = scratch + ((static_cast<size_t>(t) * n_q + (h0 + i)) * n_splits + split) * kStride;
+        if (tid == 0u) {
+            dst[0] = g_max;
+            dst[1] = g_sum;
+        }
+        dst[2u + tid] = g_val;
+        if (i < 3u) __syncthreads();
+    }
+    ::extensa::pdl_trigger();
+}
+
+template <int N> struct SwaLog2 { static constexpr int v = 1 + SwaLog2<N / 2>::v; };
+template <> struct SwaLog2<1> { static constexpr int v = 0; };
+
+// Sums N per-lane partials across the warp by recursive halving: each step adds the same two partials as warp_sum's
+// xor butterfly (offsets 16, 8, 4, 2, 1; a + b == b + a), so every sum is bit-identical to warp_sum(v[k]).
+// Lane l ends with the sum for index swa_halving_idx<N>(l); the 32 / N lanes l ^ (0 .. 32/N-1) hold the same value.
+template <int N>
+__device__ __forceinline__ float swa_halving_sum(float (&v)[N], uint32_t lane) {
+    constexpr int L = SwaLog2<N>::v;
+#pragma unroll
+    for (int st = 0; st < L; ++st) {
+        const int h = N >> (st + 1);
+        const int off = 16 >> st;
+        const bool up = (lane & static_cast<uint32_t>(off)) != 0u;
+#pragma unroll
+        for (int k = 0; k < N / 2; ++k) {
+            if (k < h) {
+                const float send = up ? v[k] : v[k + h];
+                const float keep = up ? v[k + h] : v[k];
+                v[k] = keep + __shfl_xor_sync(0xffffffffu, send, off, 32);
+            }
+        }
+    }
+    float s = v[0];
+#pragma unroll
+    for (int st = L; st < 5; ++st) s += __shfl_xor_sync(0xffffffffu, s, 16 >> st, 32);
+    return s;
+}
+template <int N>
+__device__ __forceinline__ uint32_t swa_halving_idx(uint32_t lane) {
+    constexpr int L = SwaLog2<N>::v;
+    uint32_t idx = 0;
+#pragma unroll
+    for (int st = 0; st < L; ++st) {
+        if (lane & (16u >> st)) idx += static_cast<uint32_t>(N >> (st + 1));
+    }
+    return idx;
+}
+
+// sliding_window_gqa_q4_split_kernel, G keys of a warp at a time (sm_61: the original spends 5 shuffles + 5 adds +
+// 2 ex2 per key and head in every lane, and is issue-bound). Each warp still takes keys lo + warp + 4k in order:
+//  - the G x 4 dot partials (same fmaf chain as the original's contraction) are reduced in one recursive halving
+//    (same pairs as warp_sum), so every dot is bit-identical;
+//  - the lane holding dot (key j, head i) computes the running max m_j = fmaxf(.. fmaxf(w_max, d_0) .., d_j) in the
+//    original's order and corr = exp2f(m_{j-1} - m_j), wgt = exp2f(d_j - m_j) from the same operands;
+//  - all lanes then apply w_sum = fma(corr, w_sum, wgt) and acc = fma(v, wgt, corr * acc) key by key as before
+//    (corr * acc is skipped when corr == 1, where it equals acc bit for bit, also under ftz).
+// The in-CTA merge is the original's. Scratch partials are bit-identical to sliding_window_gqa_q4_split_kernel
+// (bench: G = 1, 2, 4, 8, int8 and bf16 rings). G = 2 is the fastest (GTX 1070, 64 K: 175 -> 135 us cold).
+// EXTENSA_DF2_SWA_G=0 restores the original kernel.
+template <bool Int8Ring, int G, int MINB = 1>
+__global__ void __launch_bounds__(128, MINB)
+sliding_window_gqa_q4_split_g_kernel(const float* __restrict__ q,
+                                     const uint16_t* __restrict__ ring_k,
+                                     const uint16_t* __restrict__ ring_v,
+                                     const uint16_t* __restrict__ ring_k_sc,
+                                     const uint16_t* __restrict__ ring_v_sc,
+                                     float* __restrict__ scratch,
+                                     uint32_t T,
+                                     int32_t pos0_val,
+                                     const int32_t* __restrict__ pos0_dev,
+                                     uint32_t window,
+                                     uint32_t ring_cap,
+                                     bool causal,
+                                     uint32_t n_q,
+                                     uint32_t n_kv,
+                                     uint32_t head_dim) {
+    constexpr int N = 4 * G;
+    const uint32_t h0 = blockIdx.x * 4u;
+    const uint32_t t = blockIdx.y;
+    const uint32_t split = blockIdx.z;
+    const uint32_t n_splits = gridDim.z;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const uint32_t kv_h = h0 / (n_q / n_kv);
+    const float scale_log2 = rsqrtf(static_cast<float>(head_dim)) * 1.4426950408889634f;
+    constexpr size_t kStride = 130u;
+
+    ::extensa::pdl_wait();
+    const int32_t pos0 = (pos0_dev != nullptr) ? *pos0_dev : pos0_val;
+    const int32_t p_q = pos0 + static_cast<int32_t>(t);
+    const int32_t lo_all = (p_q + 1 > static_cast<int32_t>(window)) ? (p_q + 1 - static_cast<int32_t>(window)) : 0;
+    const int32_t hi_all = causal ? (p_q + 1) : (pos0 + static_cast<int32_t>(T));
+    const int32_t total_len = (hi_all > lo_all) ? (hi_all - lo_all) : 0;
+    const int32_t per_sp = (total_len + static_cast<int32_t>(n_splits) - 1) / static_cast<int32_t>(n_splits);
+    const int32_t lo = lo_all + static_cast<int32_t>(split) * per_sp;
+    const int32_t hi = (lo < hi_all) ? min(hi_all, lo + per_sp) : lo;
+
+    if (lo >= hi) {
+        if (tid < 4u) {
+            float* dst = scratch + ((static_cast<size_t>(t) * n_q + (h0 + tid)) * n_splits + split) * kStride;
+            dst[0] = -FLT_MAX;
+            dst[1] = 0.0f;
+        }
+        ::extensa::pdl_trigger();
+        return;
+    }
+
+    float4 qv[4];
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const float* qh = q + (static_cast<size_t>(t) * n_q + (h0 + i)) * head_dim;
+        float4 q_raw = reinterpret_cast<const float4*>(qh)[lane];
+        qv[i] = make_float4(q_raw.x * scale_log2, q_raw.y * scale_log2, q_raw.z * scale_log2, q_raw.w * scale_log2);
+    }
+
+    float w_max[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
+    float w_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[4][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+
+    __shared__ float s_dot[4][N];
+    __shared__ float2 s_cw[4][N];
+    __shared__ float s_m[4][N];
+
+    const uint32_t own = swa_halving_idx<N>(lane);
+    const uint32_t own_j = own >> 2;
+    const uint32_t own_i = own & 3u;
+    const bool own_writer = (lane & static_cast<uint32_t>(32 / N - 1)) == 0u;
+
+    const int32_t first = lo + static_cast<int32_t>(warp);
+    const int32_t n_keys = (hi > first) ? ((hi - first + 3) >> 2) : 0;
+    uint32_t cell = static_cast<uint32_t>(first) % ring_cap;
+    for (int32_t k0 = 0; k0 < n_keys; k0 += G) {
+        const int32_t nv = min(G, n_keys - k0);
+        uint32_t kw[G][2], vw[G][2];
+        float ksc[G], vsc[G];
+#pragma unroll
+        for (int j = 0; j < G; ++j) {
+            kw[j][0] = kw[j][1] = vw[j][0] = vw[j][1] = 0u;
+            ksc[j] = vsc[j] = 0.0f;
+            if (j < nv) {
+                const size_t head_slot = static_cast<size_t>(cell) * n_kv + kv_h;
+                const size_t base_off = head_slot * head_dim;
+                if constexpr (Int8Ring) {
+                    ksc[j] = f16_to_f32_dev(ring_k_sc[head_slot]);
+                    vsc[j] = f16_to_f32_dev(ring_v_sc[head_slot]);
+                    kw[j][0] = reinterpret_cast<const uint32_t*>(reinterpret_cast<const int8_t*>(ring_k) + base_off)[lane];
+                    vw[j][0] = reinterpret_cast<const uint32_t*>(reinterpret_cast<const int8_t*>(ring_v) + base_off)[lane];
+                } else {
+                    const uint2 kb = reinterpret_cast<const uint2*>(ring_k + base_off)[lane];
+                    const uint2 vb = reinterpret_cast<const uint2*>(ring_v + base_off)[lane];
+                    kw[j][0] = kb.x; kw[j][1] = kb.y; vw[j][0] = vb.x; vw[j][1] = vb.y;
+                }
+                cell += 4u;
+                if (cell >= ring_cap) cell -= ring_cap;
+            }
+        }
+        auto unpack = [&](const uint32_t (&w)[2], float sc, float2& a01, float2& a23) {
+            if constexpr (Int8Ring) {
+                const int32_t x = static_cast<int32_t>(w[0]);
+                a01 = make_float2(__fmul_rn(static_cast<float>(static_cast<int8_t>(x & 0xFF)), sc),
+                                  __fmul_rn(static_cast<float>(static_cast<int8_t>((x >> 8) & 0xFF)), sc));
+                a23 = make_float2(__fmul_rn(static_cast<float>(static_cast<int8_t>((x >> 16) & 0xFF)), sc),
+                                  __fmul_rn(static_cast<float>(static_cast<int8_t>((x >> 24) & 0xFF)), sc));
+            } else {
+                a01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[0]));
+                a23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[1]));
+            }
+        };
+        float part[N];
+#pragma unroll
+        for (int j = 0; j < G; ++j) {
+            float2 k01, k23;
+            unpack(kw[j], ksc[j], k01, k23);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                part[j * 4 + i] = __fmaf_rn(k23.y, qv[i].w,
+                                            __fmaf_rn(k23.x, qv[i].z, __fmaf_rn(k01.x, qv[i].x, __fmul_rn(k01.y, qv[i].y))));
+            }
+        }
+        const float dot = swa_halving_sum<N>(part, lane);
+        if (own_writer) s_dot[warp][own] = dot;
+        __syncwarp();
+        // Running max of head own_i up to key own_j, in the original's fmaxf order.
+        float m_prev = w_max[0];
+#pragma unroll
+        for (int i = 1; i < 4; ++i) {
+            if (own_i == static_cast<uint32_t>(i)) m_prev = w_max[i];
+        }
+        for (uint32_t j = 0u; j < own_j; ++j) m_prev = fmaxf(m_prev, s_dot[warp][j * 4u + own_i]);
+        const float m_cur = fmaxf(m_prev, dot);
+        const float corr = exp2f(m_prev - m_cur);
+        const float wgt = exp2f(dot - m_cur);
+        if (own_writer) {
+            s_cw[warp][own] = make_float2(corr, wgt);
+            s_m[warp][own] = m_cur;
+        }
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < G; ++j) {
+            if (j < nv) {
+                float2 v01, v23;
+                unpack(vw[j], vsc[j], v01, v23);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 cw = s_cw[warp][j * 4 + i];
+                    w_sum[i] = __fmaf_rn(cw.x, w_sum[i], cw.y);
+                    if (cw.x == 1.0f) {
+                        acc[i][0] = __fmaf_rn(v01.x, cw.y, acc[i][0]);
+                        acc[i][1] = __fmaf_rn(v01.y, cw.y, acc[i][1]);
+                        acc[i][2] = __fmaf_rn(v23.x, cw.y, acc[i][2]);
+                        acc[i][3] = __fmaf_rn(v23.y, cw.y, acc[i][3]);
+                    } else {
+                        acc[i][0] = __fmaf_rn(v01.x, cw.y, __fmul_rn(cw.x, acc[i][0]));
+                        acc[i][1] = __fmaf_rn(v01.y, cw.y, __fmul_rn(cw.x, acc[i][1]));
+                        acc[i][2] = __fmaf_rn(v23.x, cw.y, __fmul_rn(cw.x, acc[i][2]));
+                        acc[i][3] = __fmaf_rn(v23.y, cw.y, __fmul_rn(cw.x, acc[i][3]));
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) w_max[i] = s_m[warp][(nv - 1) * 4 + i];
+        __syncwarp();
     }
 
     __shared__ float s_max[4];
@@ -3238,9 +3495,16 @@ bool sliding_window_gqa(const float* q_dev,
             }
             if (n_splits >= 2u) {
                 const dim3 grid(n_q >> 2, T, n_splits);
+                // EXTENSA_DF2_SWA_G=0: original split kernel (the grouped one, 2 keys per warp step, is ~25% faster
+                // on a GTX 1070 and bit-identical).
+                static const bool swa_g = [] {
+                    const char* env = std::getenv("EXTENSA_DF2_SWA_G");
+                    return !(env != nullptr && env[0] != '\0' && std::atoi(env) == 0);
+                }();
                 if (use_i8) {
                     if (!::extensa::pdl_launch("sliding_window_gqa_q4_split_i8", err,
-                                               sliding_window_gqa_q4_split_kernel<true>,
+                                               swa_g ? sliding_window_gqa_q4_split_g_kernel<true, 2>
+                                                     : sliding_window_gqa_q4_split_kernel<true>,
                                                grid, dim3(128u), 0, cs,
                                                q_dev, ring_k, ring_v, ring_k_sc, ring_v_sc, split_scratch_dev, T, pos0, pos0_dev,
                                                window, ring_cap, causal, n_q, n_kv, head_dim)) {
@@ -3248,7 +3512,8 @@ bool sliding_window_gqa(const float* q_dev,
                     }
                 } else {
                     if (!::extensa::pdl_launch("sliding_window_gqa_q4_split", err,
-                                               sliding_window_gqa_q4_split_kernel<false>,
+                                               swa_g ? sliding_window_gqa_q4_split_g_kernel<false, 2>
+                                                     : sliding_window_gqa_q4_split_kernel<false>,
                                                grid, dim3(128u), 0, cs,
                                                q_dev, ring_k, ring_v, ring_k_sc, ring_v_sc, split_scratch_dev, T, pos0, pos0_dev,
                                                window, ring_cap, causal, n_q, n_kv, head_dim)) {
@@ -3581,6 +3846,31 @@ bool copy_bytes_kernel(void* dst, const void* src, uint64_t bytes, void* stream,
     copy_bytes16_kernel<<<(n16 + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<int4*>(dst), static_cast<const int4*>(src), n16);
     return check_launch("copy_bytes16", err);
+}
+
+__global__ void __launch_bounds__(256)
+copy_segs16_kernel_impl(CopySegs16 segs) {
+    for (uint32_t s = 0u; s < segs.n; ++s) {
+        const int4* src = static_cast<const int4*>(segs.src[s]);
+        int4* dst = static_cast<int4*>(segs.dst[s]);
+        for (uint32_t i = blockIdx.x * 256u + threadIdx.x; i < segs.n16[s]; i += gridDim.x * 256u) dst[i] = src[i];
+    }
+}
+
+bool copy_segs16_kernel(const CopySegs16& segs, void* stream, std::string& err) {
+    if (segs.n == 0u) return true;
+    if (segs.n > 6u) {
+        err = "copy_segs16_kernel: at most 6 segments";
+        return false;
+    }
+    for (uint32_t s = 0u; s < segs.n; ++s) {
+        if (((reinterpret_cast<uintptr_t>(segs.dst[s]) | reinterpret_cast<uintptr_t>(segs.src[s])) & 15u) != 0u) {
+            err = "copy_segs16_kernel: pointers must be 16-byte aligned";
+            return false;
+        }
+    }
+    copy_segs16_kernel_impl<<<1u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(segs);
+    return check_launch("copy_segs16", err);
 }
 
 __global__ void __launch_bounds__(64, 4)

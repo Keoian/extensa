@@ -22,6 +22,8 @@
 
 namespace extensa::models::qwen4_moe {
 
+void dflash2_draft_ktrace_dump(FILE* f, void* base_ev);  // dflash2.cpp (EXTENSA_ROUND_TRACE_K & 2)
+
 namespace {
 
 // C++20 zero-overhead hooks for Phase 13A integration (compiles cleanly standalone on feat/p13b
@@ -138,7 +140,8 @@ struct RoundTrace {
     void* evQ[64]{};
     uint8_t recf[kNumFixed]{};
     uint8_t rec[64]{};
-    // EXTENSA_ROUND_TRACE_K=1 adds one "K" line per round: per layer, GPU marks after each pre-MoE kernel group.
+    // EXTENSA_ROUND_TRACE_K=1 (bit 0) adds one "K" line per round: per layer, GPU marks after each pre-MoE kernel
+    // group. Bit 1 (K=2/3) adds one "J" line with the drafter graph's marks (dflash2.cpp).
     static constexpr int kNumK = 20;
     bool kon{false};
     void* evK[64][kNumK]{};
@@ -167,7 +170,7 @@ struct RoundTrace {
                     cuda_event_create(evR[i], e);
                     cuda_event_create(evQ[i], e);
                 }
-                if (const char* k = std::getenv("EXTENSA_ROUND_TRACE_K"); k && std::atoi(k) != 0) {
+                if (const char* k = std::getenv("EXTENSA_ROUND_TRACE_K"); k && (std::atoi(k) & 1) != 0) {
                     kon = true;
                     for (int i = 0; i < 64; ++i)
                         for (int j = 0; j < kNumK; ++j) cuda_event_create(evK[i][j], e);
@@ -237,6 +240,7 @@ struct RoundTrace {
                     if (first) std::fputc('-', f);
                 }
             }
+            dflash2_draft_ktrace_dump(f, evf[kD0]);
         }
         for (auto& r : recK) r = 0u;
         std::fputc('\n', f);
