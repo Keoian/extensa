@@ -161,11 +161,13 @@ uint32_t default_ple_cache_mb_for_host_ram(uint64_t total_host_ram_bytes) {
 
 Qwen4Engine::~Qwen4Engine() {
     ple_prefetch_join();
+    shadow_presync_join();
     if (cpu_check_mode_ != 0u) cpu_check_report("exit");
     release();
 }
 
 void Qwen4Engine::release() {
+    shadow_presync_join();
     {
         std::string ignore_err;
         (void) ple_anchor_prefetch_wait(ignore_err);  // the worker writes the PLE row cache
@@ -940,6 +942,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             pcie_base_burst_ = 18u;
             gpu_base_ms_ = 0.025;
             gpu_per_hit_ms_ = 0.0065;
+        }
+        // EXTENSA_PROMO_BASE=<n> (sweeps): steady-state promotions per round before the miss-rate multipliers.
+        if (const char* env_b = std::getenv("EXTENSA_PROMO_BASE"); env_b && env_b[0] != '\0') {
+            const int v = std::atoi(env_b);
+            if (v >= 1 && v <= 72) pcie_base_burst_ = static_cast<uint32_t>(v);
         }
     }
     pending_round_promos_.clear();
@@ -2220,6 +2227,7 @@ void Qwen4Engine::ngram_rebuild() {
 }
 
 bool Qwen4Engine::reset(std::string& err) {
+    shadow_presync_join();
     if (!sync_commit_stream(err)) return false;
     if (!flush_deferred_borrowed_slots(err)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;

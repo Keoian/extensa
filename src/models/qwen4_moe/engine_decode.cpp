@@ -82,6 +82,29 @@ bool fused_moe_combine_enabled() {
     return on;
 }
 
+// Per-round LRFU decay of the expert residency score, opt-in fast mode (EXTENSA_LRFU_FAST_DECAY=1, default off):
+// 0.97 per round in both states while fewer than EXTENSA_LRFU_FAST_DECAY_SLOTS (default 2048) expert slots are
+// active, i.e. at long context. It raises the VRAM hit rate 2-4 points at 250K-264K with ~1.7x the promotions; the
+// round was 2-5% faster in fixed generate runs but 2-3% slower in live server sessions, so it stays off.
+// EXTENSA_LRFU_DECAY / EXTENSA_LRFU_SPIKE_DECAY (0.5, 1] override the fast steady / spike values.
+uint32_t lrfu_fast_decay_max_slots() {
+    static const uint32_t v = [] {
+        const char* on = std::getenv("EXTENSA_LRFU_FAST_DECAY");
+        if (on == nullptr || on[0] != '1') return 0u;
+        const char* env = std::getenv("EXTENSA_LRFU_FAST_DECAY_SLOTS");
+        return (env != nullptr && env[0] != '\0') ? static_cast<uint32_t>(std::strtoul(env, nullptr, 10)) : 2048u;
+    }();
+    return v;
+}
+
+double lrfu_decay_from_env(const char* name, double fast) {
+    if (const char* env = std::getenv(name); env != nullptr && env[0] != '\0') {
+        const double v = std::strtod(env, nullptr);
+        if (v > 0.5 && v <= 1.0) return v;
+    }
+    return fast;
+}
+
 // EXTENSA_SPLIT_TRACE=<file>: per verify layer, host timings + routing (hit/miss experts), and per round the
 // GPU-side gaps from three events per layer (A = router D2H done, B = GPU hits enqueued, C = CPU result ready).
 struct SplitTrace {
@@ -1375,7 +1398,11 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         ++lrfu_step_counter_;
         const bool cold_spike = (verify_mode && (decode_miss_ema_ >= 0.42f ||
                                                  (rounds_since_prefill_ <= 4u && decode_miss_ema_ >= 0.30f)));
-        const double decay = cold_spike ? 0.990 : 0.996;
+        // Fast decay with few active expert slots (see lrfu_fast_decay_max_slots), else 0.996 / 0.990.
+        static const double kFastSteady = lrfu_decay_from_env("EXTENSA_LRFU_DECAY", 0.97);
+        static const double kFastSpike = lrfu_decay_from_env("EXTENSA_LRFU_SPIKE_DECAY", 0.97);
+        const bool fast_decay = (active_expert_slots_ < lrfu_fast_decay_max_slots());
+        const double decay = fast_decay ? (cold_spike ? kFastSpike : kFastSteady) : (cold_spike ? 0.990 : 0.996);
         lrfu_inv_decay_ /= decay;
         maybe_rescale_lrfu();
     }
@@ -3607,6 +3634,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // Wave 2: Shadow-View SAM (JSON-escaped write_file, unified diff +/- prefix stripping, degree 0..3 numeric progressions).
         // Preserves Wave 1's T>0 suffix hijack guard intact!
         if (!ngram_hit && sam_shadow_view_enabled() && drafter_ != nullptr && w_ != nullptr && !w_->model_dir.empty()) {
+            shadow_presync_join();
             const auto* shadow_tok = drafter_->ensure_shadow_tokenizer(w_->model_dir);
             if (shadow_tok != nullptr) {
                 const uint32_t shadow_max = std::min<uint32_t>(

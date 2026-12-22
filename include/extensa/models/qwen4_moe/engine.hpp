@@ -1386,6 +1386,14 @@ private:
     void ple_prefetch_join() {
         if (ple_pf_thread_.joinable()) ple_pf_thread_.join();
     }
+    // Shadow-View SAM index of a long prompt, built on a thread while the prompt prefills instead of in the first
+    // decode round (0.4 s at 128K, 0.9 s at 264K). Same sync_tokens calls on the same tokens, only earlier.
+    // EXTENSA_SHADOW_PRESYNC=0 disables. Joined before any use of the drafter's shadow SAM and on reset.
+    std::thread shadow_presync_thread_;
+    void shadow_presync_start(const int32_t* token_ids, uint32_t count);
+    void shadow_presync_join() {
+        if (shadow_presync_thread_.joinable()) shadow_presync_thread_.join();
+    }
 
     // Wave 2: Exact Clustered Cauchy-Schwarz lm_head index (~9 MiB VRAM, allocated before expert cache)
     ops::Q6LmHeadClusterIndex lmhead_cluster_idx_{};
