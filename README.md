@@ -7,7 +7,7 @@
 
 **Run Qwen4-35B-A3B, a 35-billion-parameter model, locally on an ordinary Windows PC with an older 8-11 GB GeForce
 card and 32 GB of RAM.** Double-click one file, wait about a minute, and chat in your browser: no WSL, no Linux, no
-flags to tune. On a GTX 1070 it reads prompts at 440-560 tokens/s, writes at 45-80 tokens/s, handles images and
+flags to tune. On a GTX 1070 it reads prompts at 470-575 tokens/s, writes at 50-90 tokens/s, handles images and
 holds up to 264K tokens of context. Follow-up questions about an image, and repeated prompts, answer in
 under a second because their work is cached.
 
@@ -127,28 +127,26 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 
 | Prompt | Read (tok/s) | Time to first token | Write (tok/s) | Experts on GPU / on CPU | Basis |
 |---|---|---|---|---|---|
-| 1920x1080 image + short question (~2K tokens) | - | **16 s** (11.7 s image encoding) | 74 | 2,990 (29%) / 71% | measured, 2 runs |
-| Same image in a new chat | - | 4.4 s (image encoding reused) | 73 | 2,990 (29%) / 71% | measured, 2 runs |
-| Follow-up question about the same image | - | **0.3-0.6 s** (cached) | 45 | 2,994 (29%) / 71% | measured, previous build (write is faster now) |
-| Second image added later in the chat | - | ~15 s (only the new image is encoded) | 45 | 2,994 (29%) / 71% | measured, previous build (write is faster now) |
-| Same 16K prompt sent again (retry) | - | **~0.5 s** (cached) | 40 | 2,896 (28%) / 72% | measured, previous build (write is faster now) |
-| 1K | 444 | 2.3 s | 68 (65 at T 0.7) | 2,997 (29%) / 71% | measured, 4+4 runs |
-| 16K | 520-565 | 29-31 s | 61 (60 at T 0.7) | 2,892 (28%) / 72% | measured, 4+4 runs |
-| 64K | 490-525 | 2-2.2 min | 55 (57 at T 0.7) | 2,570 (25%) / 75% | measured, 4+4 runs |
-| 128K | 510 | 4.2 min | 45 (48 at T 0.7) | 2,129 (21%) / 79% | measured, 6 runs (read) and 2+2 runs (write) |
-| 250K | 445 | 9.4 min | 40 (40 at T 0.7) | 1,296 (13%) / 87% | measured, 2+2 runs |
-| **264K (max, picked automatically)** | 462 | 9.5 min | 39 (39 at T 0.7) | 1,212 (12%) / 88% | measured, 2+2 runs |
+| 1920x1080 image + short question (~2K tokens) | - | **15.5 s** (11.4 s image encoding) | 89 | 2,990 (29%) / 71% | measured, 2 runs |
+| Same image in a new chat | - | 4.0 s (image encoding reused) | 100 | 2,990 (29%) / 71% | measured, 2 runs |
+| Follow-up question about the same image | - | **0.35 s** (cached) | 70 | 2,990 (29%) / 71% | measured, 3 runs |
+| Second image added later in the chat | - | 14 s (only the new image is encoded) | 80 | 2,976 (29%) / 71% | measured, 3 runs |
+| Same 16K prompt sent again (retry) | - | **0.07 s** (cached) | 91 | 2,892 (28%) / 72% | measured, 3 runs |
+| 1K | 474 | 2.1 s | 88 (85 at T 0.7) | 2,997 (29%) / 71% | measured, 4+4 runs |
+| 16K | 575 | 28 s | 75 (73 at T 0.7) | 2,892 (28%) / 72% | measured, 4+4 runs |
+| 64K | 563 | 1.9 min | 64 (70 at T 0.7) | 2,570 (25%) / 75% | measured, 4+4 runs |
+| 128K | 544 | 3.9 min | 62 (61 at T 0.7) | 2,129 (21%) / 79% | measured, 6 runs (read) and 2+2 runs (write) |
+| 250K | 515 | 8.1 min | 54 (53 at T 0.7) | 1,296 (13%) / 87% | measured, 2+2 runs |
+| **264K (max, picked automatically)** | 513 | 8.6 min | 52 (47 at T 0.7) | 1,205 (12%) / 88% | measured, 2+2 runs |
 
-Medians of cold requests (no cached prefix) with 400-token answers; needle recall was 3/3 in every long-context
-request. Read speed at 250K and up varies more between runs (413-486 tok/s).
-**Newer build (current `main`):** the table was measured before the SSD-read and decode changes below. In paired
-A/B tests against the table's build, the current build reads 534-540 tok/s at 16K-128K (3-17% faster), loads the
-model in about 24 s instead of 44 s, and writes about 19% faster at 1K-64K and about 20-30% faster at 128K
-(roughly 80 tok/s at 1K and 55-60 at 128K), with bit-identical output. The table will be re-measured.
+Medians of cold requests (no cached prefix) with 400-token answers (image answers stopped at 200-320 tokens);
+needle recall was 3/3 in every long-context request. Model load takes about 24 s; VRAM peak was 7.7 GB of 8 GB.
+**Compared with the previous release's table:** writing is 16-38% faster (1K 68 -> 88, 128K 45 -> 62, 264K
+39 -> 52 tok/s), reading is 2-16% faster (128K 510 -> 544, 250K 445 -> 515), and output is bit-identical.
 **SSD speed matters:** part of the model (per-layer embeddings) is read from the SSD for every prompt chunk, so a slow
 or busy SSD lowers read speed. The engine uses about 19-22 GB of RAM (16.9 GB of it the expert copy); keep about
 4 GB free for Windows and other programs. Write speeds are for chat-style
-text. Code is more predictable and writes faster: 82 tok/s at 1K, 81 at 16K and 65 at 64K (greedy, 4 runs each).
+text. Code is more predictable and writes faster: 105 tok/s at 1K, 101 at 16K and 95 at 64K (greedy, 4 runs each).
 
 The GTX 1080 and 1080 Ti tables below were scaled from the previous 1070 numbers and have not been updated for
 the newer kernels. For a rough current estimate, multiply the 1070 table above by the factors listed under them.
@@ -261,7 +259,8 @@ All changes are measured on the GTX 1070; the full list with file names is in
 - **Faster writing, bit-identical output:** the per-layer embedding rows for each step are fetched while the
   drafter runs, small copies go through a copy kernel, the attention, indexer, router and norm kernels used to check
   drafted tokens were reworked for sm_61, and the DFlash2 drafter's own kernels were rewritten (its pass went from
-  4.05 to about 2.5 ms per step). Writing is about 19% faster at 1K-64K and about 20-30% faster at 128K.
+  4.05 to about 2.5 ms per step), and host work between drafting and checking was cut in half. Writing is
+  16-38% faster than the previous release (1K 68 -> 88 tok/s, 128K 45 -> 62).
 - **Optional RAM lock:** `EXTENSA_LOCK_TAIL=1` keeps the 2.1 GB of the expert copy that is not pinned from being
   paged out. Off by default: with at least 1 GB of RAM free, Windows did not page it out in testing.
 - **Steadier CPU expert threads:** when Windows pauses one worker thread, the others take over its share instead
