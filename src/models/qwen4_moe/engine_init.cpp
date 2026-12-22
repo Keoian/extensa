@@ -331,6 +331,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     }
     cpu_pool_.init(cpu_threads);
     cpu_check_mode_ = 0u;
+    cpu_async_ = true;
+    if (const char* env_ca = std::getenv("EXTENSA_CPU_ASYNC"); env_ca && env_ca[0] == '0' && env_ca[1] == '\0') cpu_async_ = false;
     if (const char* env_chk = std::getenv("EXTENSA_CPU_CHECK"); env_chk && env_chk[0] != '\0') {
         const int v = std::atoi(env_chk);
         cpu_check_mode_ = (v >= 2) ? 2u : (v == 1 ? 1u : 0u);
@@ -875,6 +877,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     // B7: GPU-quantized Q8_16 D2H packet (48 KB) + FP16 CPU partial return (64 KB) inside free [811008..925696) tail!
     h_b_q8_pkt_ = hb + 811008;                                                          // 48 KB (16 * 128 * 24 B)
     h_b_cpu_out_f16_ = reinterpret_cast<uint16_t*>(hb + 860160);                        // 64 KB (16 * 2048 * 2 B)
+    h_cpu_done_flag_ = reinterpret_cast<volatile uint32_t*>(hb + 925696);              // 64 B (async CPU-expert done seq)
+    h_cpu_done_flag_[0] = 0u;
+    h_cpu_done_flag_[1] = 0u;
+    cpu_async_seq_ = 0u;
 
     h_promo_bounce_ = hb + (1ull << 20);
     for (uint32_t p = 0; p < kPromoRing; ++p) {

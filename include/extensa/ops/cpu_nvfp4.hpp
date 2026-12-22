@@ -313,6 +313,41 @@ public:
                                      float gate_softcap = 0.0f,
                                      float up_softcap = 0.0f);
 
+    // Asynchronous variant of run_grouped_misses_q8_f16 (EXTENSA_CPU_ASYNC, default on in the engine): when eligible
+    // (robust dispatch, <= kMaxPipelinedExperts experts, <= 512 pairs, > 1 thread) the workers start the job and the
+    // call returns at once with true; the thread that completes the last output row stores `done_seq` to
+    // `*done_flag` (read by a GPU wait kernel on mapped memory). The caller joins later through finish_async().
+    // Arithmetic and per-element work split are those of the synchronous call, so outputs are bit-identical.
+    // Returns false (nothing started) when not eligible; the caller then uses the synchronous call.
+    bool start_grouped_misses_q8_f16_async(const uint8_t* const* unique_slots,
+                                           const uint32_t* unique_off,
+                                           const uint32_t* unique_cnt,
+                                           uint32_t num_unique,
+                                           const uint32_t* pair_tok,
+                                           const float* pair_w,
+                                           const int8_t* x_q8_even,
+                                           const int8_t* x_q8_odd,
+                                           const int32_t* x_bias12,
+                                           const float* x_scales,
+                                           float* out_batch_f32,
+                                           uint16_t* out_batch_f16,
+                                           uint32_t batch,
+                                           uint32_t hidden_size,
+                                           uint32_t inter_size,
+                                           uint64_t gate_data_off,
+                                           uint64_t gate_scale_off,
+                                           uint64_t up_data_off,
+                                           uint64_t up_scale_off,
+                                           uint64_t down_data_off,
+                                           uint64_t down_scale_off,
+                                           uint64_t meta_off,
+                                           volatile uint32_t* done_flag,
+                                           uint32_t done_seq);
+    // Joins a pending asynchronous job (the calling thread takes any unclaimed range), waits for the workers that
+    // joined it and returns its compute time in ms (dispatch -> last output row); 0 if none was pending.
+    double finish_async();
+    bool async_pending() const { return async_pending_; }
+
     uint32_t num_threads() const { return num_threads_; }
     uint32_t active_threads() const { return active_threads_; }
     uint32_t pcore_spin_us() const { return pcore_spin_us_; }
@@ -355,12 +390,16 @@ private:
         uint64_t meta_off{0};
         float gate_softcap{0.0f};
         float up_softcap{0.0f};
+        volatile uint32_t* done_flag{nullptr};  // async stage 58: the last completed output row stores done_seq here
+        uint32_t done_seq{0};
         int stage{0};  // 1=decode g+u, 2=decode down, 3=single g+u, 4=single down, 56=grouped v1, 57=prefill, 58=grouped v2
     };
 
     void worker_loop(uint32_t tid);
     void run_stage_slice(uint32_t tid, const Job& job);
     void dispatch_stage(int stage, uint32_t active_t = 0u);
+    bool dispatch_begin(int stage, uint32_t eff_t);           // set up + wake workers; returns robust
+    void dispatch_end(int stage, uint32_t eff_t, bool robust);  // caller slice, close epoch, wait for joined workers
     bool try_join_epoch(uint64_t ep);
     static constexpr uint64_t kJoinClosed = 1ull << 31;
     static constexpr uint64_t kJoinRobust = 1ull << 30;
@@ -438,6 +477,18 @@ private:
     uint32_t robust_mode_{1u};
     uint64_t robust_calls_{0};
     bool cur_robust_{false};
+    // Async stage 58 (start_grouped_misses_q8_f16_async / finish_async); job arrays are copied here because the
+    // caller's buffers go out of scope before the job ends.
+    alignas(64) std::atomic<uint32_t> s6_rows_done_{0};
+    alignas(64) std::atomic<uint64_t> async_t1_tsc_{0};
+    uint64_t async_t0_tsc_{0};
+    uint32_t async_eff_t_{0};
+    bool async_pending_{false};
+    const uint8_t* async_slots_[kMaxPipelinedExperts]{};
+    uint32_t async_off_[kMaxPipelinedExperts]{};
+    uint32_t async_cnt_[kMaxPipelinedExperts]{};
+    uint32_t async_tok_[512]{};
+    float async_w_[512]{};
     std::mutex cv_mu_;
     std::condition_variable cv_;
 

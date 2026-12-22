@@ -1300,6 +1300,10 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         if (verify_mode && use_device_plan) g_round_trace.gpu_layer(g_round_trace.evH, layer_idx, 4u, stream_);
     }
 
+    if (cpu_pool_.async_pending()) {
+        (void) cuda_stream_query_ready(stream_);  // WDDM: submit the queued launches before the host joins the CPU job
+        finish_cpu_async();
+    }
     const auto rt_w0 = g_round_trace.on() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!cuda_event_sync(ev_router_, err)) return false;
     if (verify_mode && g_round_trace.on()) {
@@ -1597,6 +1601,26 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
         }
 
+        // Async CPU experts start before the PCIe-split launches below (their host API calls are then off the CPU
+        // job's critical path). Same job and GPU-side order as starting it in the CPU block.
+        bool cpu_async_layer = false;
+        if (u_cpu_total > 0u && u_pcie > 0u && use_gpu_q8_f16 && verify_mode && cpu_async_ && cpu_check_mode_ == 0u &&
+            !join_prof && d_pinned_map_ != nullptr && h_cpu_done_flag_ != nullptr &&
+            !(igpu_enabled_ && vk_igpu_.is_ready() && u_cpu_total >= igpu_min_u_ && batch <= ops::VkIgpuNvfp4::kMaxBatch)) {
+            cpu_async_layer = cpu_pool_.start_grouped_misses_q8_f16_async(
+                m_slots, m_off, m_cnt, u_cpu_total, m_ptok, m_pw,
+                reinterpret_cast<const int8_t*>(h_b_q8_pkt_),
+                reinterpret_cast<const int8_t*>(h_b_q8_pkt_ + q8_odd_off),
+                reinterpret_cast<const int32_t*>(h_b_q8_pkt_ + q8_bias_off),
+                reinterpret_cast<const float*>(h_b_q8_pkt_ + q8_scale_off),
+                h_b_cpu_out_, h_b_cpu_out_f16_,
+                batch, S::kHiddenSize, S::kMoeInter,
+                el.gate_data_off, el.gate_scale_off,
+                el.up_data_off, el.up_scale_off,
+                el.down_data_off, el.down_scale_off,
+                el.meta_off, h_cpu_done_flag_, cpu_async_seq_ + 1u);
+            if (cpu_async_layer) ++cpu_async_seq_;
+        }
         // Launch PCIe-split GPU misses IMMEDIATELY on stream_ (batched DMA on copy_stream_ overlaps Blackwell compute with cpu_pool_!)
         if (u_pcie > 0u) {
             if (!w_->pinned_experts.copy_h2d_batch_async(pcie_copies, u_pcie, copy_stream_, err)) return false;
@@ -1645,7 +1669,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             const auto t_cpu0 = std::chrono::steady_clock::now();
             bool igpu_dispatched = false;
             uint32_t u_igpu = 0u;
-            if (igpu_enabled_ && vk_igpu_.is_ready() && u_cpu_total >= igpu_min_u_ &&
+            if (!cpu_async_layer && igpu_enabled_ && vk_igpu_.is_ready() && u_cpu_total >= igpu_min_u_ &&
                 batch <= ops::VkIgpuNvfp4::kMaxBatch) {
                 if (igpu_frac_ >= 0.99f) {
                     u_igpu = std::min<uint32_t>(u_cpu_total, ops::VkIgpuNvfp4::kMaxUnique);
@@ -1660,7 +1684,25 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
             const uint32_t u_cpu = u_cpu_total - u_igpu;
             if (u_cpu > 0u) {
-                if (use_gpu_q8_f16 && !igpu_dispatched) {
+                if (!cpu_async_layer && use_gpu_q8_f16 && !igpu_dispatched && verify_mode && cpu_async_ && cpu_check_mode_ == 0u &&
+                    !join_prof && d_pinned_map_ != nullptr && h_cpu_done_flag_ != nullptr) {
+                    cpu_async_layer = cpu_pool_.start_grouped_misses_q8_f16_async(
+                        m_slots, m_off, m_cnt, u_cpu, m_ptok, m_pw,
+                        reinterpret_cast<const int8_t*>(h_b_q8_pkt_),
+                        reinterpret_cast<const int8_t*>(h_b_q8_pkt_ + q8_odd_off),
+                        reinterpret_cast<const int32_t*>(h_b_q8_pkt_ + q8_bias_off),
+                        reinterpret_cast<const float*>(h_b_q8_pkt_ + q8_scale_off),
+                        h_b_cpu_out_, h_b_cpu_out_f16_,
+                        batch, S::kHiddenSize, S::kMoeInter,
+                        el.gate_data_off, el.gate_scale_off,
+                        el.up_data_off, el.up_scale_off,
+                        el.down_data_off, el.down_scale_off,
+                        el.meta_off, h_cpu_done_flag_, cpu_async_seq_ + 1u);
+                    if (cpu_async_layer) ++cpu_async_seq_;
+                }
+                if (cpu_async_layer) {
+                    // started; the copy kernel below waits for the done flag
+                } else if (use_gpu_q8_f16 && !igpu_dispatched) {
                     cpu_pool_.run_grouped_misses_q8_f16(
                         m_slots, m_off, m_cnt, u_cpu, m_ptok, m_pw,
                         reinterpret_cast<const int8_t*>(h_b_q8_pkt_),
@@ -1705,7 +1747,13 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             if (join_prof) {
                 if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
             }
-            if (use_gpu_q8_f16 && !igpu_dispatched && d_pinned_map_ != nullptr) {
+            if (cpu_async_layer) {
+                if (!dflash2_kernels::copy_bytes_after_flag_kernel(
+                        d_b_tmp8192_, pinned_dev(h_b_cpu_out_f16_), batch * S::kHiddenSize * sizeof(uint16_t),
+                        static_cast<volatile uint32_t*>(pinned_dev(const_cast<uint32_t*>(h_cpu_done_flag_))),
+                        cpu_async_seq_, stream_, err))
+                    return false;
+            } else if (use_gpu_q8_f16 && !igpu_dispatched && d_pinned_map_ != nullptr) {
                 if (!dflash2_kernels::copy_bytes_kernel(d_b_tmp8192_, pinned_dev(h_b_cpu_out_f16_),
                                                         batch * S::kHiddenSize * sizeof(uint16_t), stream_, err))
                     return false;
@@ -4720,6 +4768,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     }
     const double round_verify_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count();
     g_round_trace.mark(RoundTrace::hV1);
+    finish_cpu_async();
     const double round_cpu_ms = std::max(0.0, stats_.miss_h2d_ms - cpu_ms_before_verify);
     stats_.prof_dflash_verify_ms += round_verify_ms;
 
@@ -5255,6 +5304,17 @@ void Qwen4Engine::cpu_check_report(const char* why) const {
                  (unsigned long long) chk_.g_diff_tok, chk_.g_max_abs_tok, (unsigned long long) chk_.g_diff_var,
                  chk_.g_max_abs_var);
     std::fflush(stderr);
+}
+
+void Qwen4Engine::finish_cpu_async() {
+    if (!cpu_pool_.async_pending()) return;
+    const double ms = cpu_pool_.finish_async();
+    stats_.miss_h2d_ms += ms;
+    if (g_round_trace.on()) g_round_trace.cpu_us += ms * 1000.0;
+    if (h_cpu_done_flag_ != nullptr && h_cpu_done_flag_[1] != 0u) {
+        std::fprintf(stderr, "[extensa] warning: GPU wait for CPU expert result %u timed out\n", h_cpu_done_flag_[1]);
+        h_cpu_done_flag_[1] = 0u;
+    }
 }
 
 bool Qwen4Engine::cpu_check_batch(const uint8_t* const* m_slots, const uint32_t* m_off, const uint32_t* m_cnt, uint32_t n,

@@ -1428,6 +1428,10 @@ bool cuda_event_query_ready(void* event) {
     return cudaEventQuery(static_cast<cudaEvent_t>(event)) == cudaSuccess;
 }
 
+bool cuda_stream_query_ready(void* stream) {
+    return cudaStreamQuery(static_cast<cudaStream_t>(stream)) == cudaSuccess;
+}
+
 float cuda_event_elapsed_ms(void* start_ev, void* end_ev) {
     float ms = 0.0f;
     std::string ignored_err;

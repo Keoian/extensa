@@ -3936,6 +3936,37 @@ copy_bytes16_kernel(int4* __restrict__ dst, const int4* __restrict__ src, uint32
     if (i < n16) dst[i] = src[i];
 }
 
+// copy_bytes16 that first waits (thread 0 of each block spins on mapped host memory) until the host-written
+// sequence number reaches `seq`. Used for the asynchronous CPU-expert result: the launch is queued before the CPU
+// work ends. Gives up after ~1.2e9 clocks (below the 2 s WDDM TDR) and marks flag[1] so the host can report it.
+__global__ void __launch_bounds__(256)
+copy_bytes16_after_flag_kernel(int4* __restrict__ dst, const int4* __restrict__ src, uint32_t n16,
+                               volatile uint32_t* flag, uint32_t seq) {
+    if (threadIdx.x == 0u) {
+        const long long t0 = clock64();
+        while (static_cast<int32_t>(flag[0] - seq) < 0) {
+            if (clock64() - t0 > 1200000000ll) { flag[1] = seq; break; }
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i < n16) dst[i] = src[i];
+}
+
+bool copy_bytes_after_flag_kernel(void* dst, const void* src, uint64_t bytes, volatile uint32_t* flag_dev,
+                                  uint32_t seq, void* stream, std::string& err) {
+    if (bytes == 0u) return true;
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src) | bytes) & 15u) != 0u) {
+        err = "copy_bytes_after_flag_kernel: pointers and size must be 16-byte aligned";
+        return false;
+    }
+    const uint32_t n16 = static_cast<uint32_t>(bytes >> 4);
+    copy_bytes16_after_flag_kernel<<<(n16 + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<int4*>(dst), static_cast<const int4*>(src), n16, flag_dev, seq);
+    return check_launch("copy_bytes16_after_flag", err);
+}
+
 bool copy_bytes_kernel(void* dst, const void* src, uint64_t bytes, void* stream, std::string& err) {
     if (bytes == 0u) return true;
     if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src) | bytes) & 15u) != 0u) {
