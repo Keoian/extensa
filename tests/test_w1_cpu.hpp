@@ -9,6 +9,8 @@
 #include "extensa/models/qwen4_moe/shape.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
 
+#include <immintrin.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -485,6 +487,77 @@ inline void run_w1_cpu_tests_and_microbench() {
                 }
             }
             std::printf("[CHECK] Robust pool dispatch (claimed ranges, all-dynamic) bit-identical to static partition (nu=1,2,%u)\n", kNumExp);
+        }
+
+        // 4c3. Async stage 58 (start_grouped_misses_q8_f16_async + finish_async) is bit-identical to the synchronous
+        // q8_f16 call: same arithmetic per element; the caller's static ranges move to the workers. The job arrays
+        // are copied at start (the caller's copies are clobbered here before the job ends).
+        {
+            const uint32_t ng = L.H >> 4;
+            std::vector<int8_t> xe(static_cast<size_t>(kBatch) * ng * 8u), xo(static_cast<size_t>(kBatch) * ng * 8u);
+            std::vector<int32_t> xb(static_cast<size_t>(kBatch) * ng);
+            std::vector<float> xs(static_cast<size_t>(kBatch) * ng);
+            for (uint32_t b = 0; b < kBatch; ++b) {
+                quantize_split_q8_16_interleaved_ref(x_f32.data() + static_cast<size_t>(b) * L.H, L.H,
+                                                     xe.data() + static_cast<size_t>(b) * ng * 8u,
+                                                     xo.data() + static_cast<size_t>(b) * ng * 8u,
+                                                     xb.data() + static_cast<size_t>(b) * ng,
+                                                     xs.data() + static_cast<size_t>(b) * ng);
+            }
+            alignas(64) static volatile uint32_t flag[16] = {};
+            auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+            auto& pool = *pool_storage;
+            pool.init(0);
+            uint32_t seq = 0u;
+            for (uint32_t nu : {1u, 2u, 3u, kNumExp}) {
+                std::vector<float> s32(static_cast<size_t>(kBatch) * L.H, 0.0f), a32(s32.size(), 0.0f);
+                std::vector<uint16_t> s16(s32.size(), 0u), a16(s32.size(), 0u);
+                pool.run_grouped_misses_q8_f16(slots_ptr, u_off, u_cnt, nu, p_tok.data(), p_w.data(),
+                                               xe.data(), xo.data(), xb.data(), xs.data(), s32.data(), s16.data(),
+                                               kBatch, L.H, L.I, L.gate_data_off, L.gate_scale_off, L.up_data_off,
+                                               L.up_scale_off, L.down_data_off, L.down_scale_off, L.meta_off);
+                for (int rep = 0; rep < 3; ++rep) {
+                    std::vector<const uint8_t*> sl(slots_ptr, slots_ptr + nu);
+                    std::vector<uint32_t> uo(u_off, u_off + nu), uc(u_cnt, u_cnt + nu), pt(p_tok);
+                    std::vector<float> pw(p_w);
+                    std::fill(a16.begin(), a16.end(), 0u);
+                    ++seq;
+                    const bool started = pool.start_grouped_misses_q8_f16_async(
+                        sl.data(), uo.data(), uc.data(), nu, pt.data(), pw.data(), xe.data(), xo.data(), xb.data(),
+                        xs.data(), a32.data(), a16.data(), kBatch, L.H, L.I, L.gate_data_off, L.gate_scale_off,
+                        L.up_data_off, L.up_scale_off, L.down_data_off, L.down_scale_off, L.meta_off, flag, seq);
+                    if (pool.num_threads() < 2u) {
+                        EXTENSA_ASSERT(!started);
+                        break;
+                    }
+                    EXTENSA_ASSERT(started && pool.async_pending());
+                    std::fill(sl.begin(), sl.end(), nullptr);  // the job must not read the caller's arrays
+                    std::fill(uo.begin(), uo.end(), 0xFFFFu);
+                    std::fill(pt.begin(), pt.end(), 0xFFFFu);
+                    if (rep == 1) {
+                        while (flag[0] != seq) _mm_pause();  // GPU-style wait on the flag alone, then join
+                    }
+                    (void) pool.finish_async();
+                    EXTENSA_ASSERT(!pool.async_pending() && flag[0] == seq);
+                    EXTENSA_ASSERT(std::memcmp(s16.data(), a16.data(), a16.size() * sizeof(uint16_t)) == 0);
+                    EXTENSA_ASSERT(std::memcmp(s32.data(), a32.data(), a32.size() * sizeof(float)) == 0);
+                }
+            }
+            // A synchronous call after an async one still matches (the pending job is joined first).
+            ++seq;
+            std::vector<float> a32(static_cast<size_t>(kBatch) * L.H), b32(a32.size());
+            std::vector<uint16_t> a16(a32.size()), b16(a32.size());
+            (void) pool.start_grouped_misses_q8_f16_async(slots_ptr, u_off, u_cnt, kNumExp, p_tok.data(), p_w.data(),
+                xe.data(), xo.data(), xb.data(), xs.data(), a32.data(), a16.data(), kBatch, L.H, L.I, L.gate_data_off,
+                L.gate_scale_off, L.up_data_off, L.up_scale_off, L.down_data_off, L.down_scale_off, L.meta_off, flag, seq);
+            pool.run_grouped_misses_q8_f16(slots_ptr, u_off, u_cnt, kNumExp, p_tok.data(), p_w.data(),
+                                           xe.data(), xo.data(), xb.data(), xs.data(), b32.data(), b16.data(),
+                                           kBatch, L.H, L.I, L.gate_data_off, L.gate_scale_off, L.up_data_off,
+                                           L.up_scale_off, L.down_data_off, L.down_scale_off, L.meta_off);
+            EXTENSA_ASSERT(!pool.async_pending());
+            EXTENSA_ASSERT(std::memcmp(a16.data(), b16.data(), a16.size() * sizeof(uint16_t)) == 0);
+            pool.shutdown();
+            std::printf("[CHECK] Async CPU expert job (flag publish + late join) bit-identical to the synchronous call (nu=1,2,3,%u)\n", kNumExp);
         }
 
         // 4d. Prefill Stage 57 V2 vs V1 parity (FP32 and BF16->FP16, covering cnt=1,2,3,4,6,12 + preunpack!)

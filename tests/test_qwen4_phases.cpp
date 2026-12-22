@@ -4185,6 +4185,7 @@ static void test_phase14b_spec_decode_fuse() {
         auto* d_rt1 = static_cast<float*>(arena.alloc(16ull * kH * 4ull, 256));
         auto* d_sh = static_cast<float*>(arena.alloc(16ull * kH * 4ull, 256));
         auto* d_cp = static_cast<float*>(arena.alloc(16ull * kH * 4ull, 256));
+        auto* d_cph = static_cast<uint16_t*>(arena.alloc(16ull * kH * 2ull, 256));
         auto* d_sg = static_cast<float*>(arena.alloc(16ull * 4ull, 256));
         auto* d_inj = static_cast<float*>(arena.alloc(16ull * kHc * 4ull, 256));
         auto* d_gam = static_cast<float*>(arena.alloc(kHc * kH * 4ull, 256));
@@ -4201,27 +4202,49 @@ static void test_phase14b_spec_decode_fuse() {
         for (size_t i = 0; i < hgam.size(); ++i) hgam[i] = 0.8f + 0.2f * std::cos(static_cast<float>(i) * 0.02f);
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_sh, hsh.data(), hsh.size() * 4ull, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_cp, hcp.data(), hcp.size() * 4ull, err), err.c_str());
+        // FP16 CPU return (q8_f16 verify path): normal halves of both signs, |x| in [2^-9, 2).
+        std::vector<uint16_t> hcph(16u * kH);
+        for (size_t i = 0; i < hcph.size(); ++i) {
+            const uint32_t h = static_cast<uint32_t>(i * 2654435761ull >> 7);
+            hcph[i] = static_cast<uint16_t>(((h & 1u) << 15) | ((6u + (h >> 1) % 10u) << 10) | ((h >> 5) & 0x3FFu));
+        }
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_cph, hcph.data(), hcph.size() * 2ull, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_sg, hsg.data(), hsg.size() * 4ull, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_inj, hinj.data(), hinj.size() * 4ull, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_gam, hgam.data(), hgam.size() * 4ull, err), err.c_str());
 
+        // Byte-identical: fused combine (forward_chunk, EXTENSA_FUSED_COMBINE=1) vs add_gated_shared_batch[_f16_cpu]
+        // + gr_post_residual[_rmsnorm] (EXTENSA_FUSED_COMBINE=0), FP32 and FP16 CPU returns.
         float comb_max = 0.0f;
-        struct CombCase { uint32_t B; uint32_t gm; uint32_t cm; bool with_norm; };
+        size_t comb_ne = 0;
+        struct CombCase { uint32_t B; uint32_t gm; uint32_t cm; bool with_norm; bool f16; };
         const CombCase ccases[] = {
-            {1u, 0x1u, 0x0u, true},
-            {8u, 0xFFu, 0x0u, true},
-            {8u, 0x0u, 0xFFu, true},
-            {8u, 0xAAu, 0x55u, true},
-            {8u, 0xFFu, 0xFFu, false},
-            {16u, 0xF0F0u, 0x0FF0u, true},
+            {1u, 0x1u, 0x0u, true, false},
+            {8u, 0xFFu, 0x0u, true, false},
+            {8u, 0x0u, 0xFFu, true, false},
+            {8u, 0xAAu, 0x55u, true, false},
+            {8u, 0xFFu, 0xFFu, false, false},
+            {16u, 0xF0F0u, 0x0FF0u, true, false},
+            {1u, 0x1u, 0x1u, true, true},
+            {2u, 0x3u, 0x2u, true, true},
+            {3u, 0x5u, 0x7u, false, true},
+            {8u, 0xFFu, 0xFFu, true, true},
+            {8u, 0x0u, 0xFFu, true, true},
+            {8u, 0xAAu, 0x55u, false, true},
+            {8u, 0x7Fu, 0xC3u, true, true},
         };
         for (const auto& cc : ccases) {
             EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_R0, hR.data(), hR.size() * 4ull, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_R1, hR.data(), hR.size() * 4ull, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_rt0, hrt.data(), hrt.size() * 4ull, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_rt1, hrt.data(), hrt.size() * 4ull, err), err.c_str());
-            EXTENSA_ASSERT_MSG(kernels::add_gated_shared_batch(d_rt0, d_sh, d_sg, cc.cm ? d_cp : nullptr,
-                                                               cc.gm, cc.cm, kH, cc.B, stream, err), err.c_str());
+            if (cc.f16) {
+                EXTENSA_ASSERT_MSG(kernels::add_gated_shared_batch_f16_cpu(d_rt0, d_sh, d_sg, d_cph, cc.gm, cc.cm, kH, cc.B,
+                                                                           stream, err), err.c_str());
+            } else {
+                EXTENSA_ASSERT_MSG(kernels::add_gated_shared_batch(d_rt0, d_sh, d_sg, cc.cm ? d_cp : nullptr,
+                                                                   cc.gm, cc.cm, kH, cc.B, stream, err), err.c_str());
+            }
             if (cc.with_norm) {
                 EXTENSA_ASSERT_MSG(kernels::gr_post_residual_rmsnorm(d_R0, d_rt0, d_inj, d_gam, d_xn0,
                                                                      kH, kHc, 1e-6f, stream, err, cc.B), err.c_str());
@@ -4229,22 +4252,26 @@ static void test_phase14b_spec_decode_fuse() {
                 EXTENSA_ASSERT_MSG(kernels::gr_post_residual(d_R0, d_rt0, d_inj, kH, kHc, stream, err, cc.B), err.c_str());
             }
             EXTENSA_ASSERT_MSG(dflash2_kernels::moe_combine_post_residual_rmsnorm(
-                                   d_R1, d_rt1, d_sh, d_sg, cc.cm ? d_cp : nullptr, cc.gm, cc.cm,
-                                   d_inj, cc.with_norm ? d_gam : nullptr, cc.with_norm ? d_xn1 : nullptr,
-                                   kH, kHc, 1e-6f, cc.B, stream, err), err.c_str());
+                                   d_R1, d_rt1, d_sh, d_sg,
+                                   cc.cm ? (cc.f16 ? static_cast<const void*>(d_cph) : static_cast<const void*>(d_cp)) : nullptr,
+                                   cc.gm, cc.cm, d_inj, cc.with_norm ? d_gam : nullptr, cc.with_norm ? d_xn1 : nullptr,
+                                   kH, kHc, 1e-6f, cc.B, stream, err, cc.f16), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
             std::vector<float> r0(cc.B * kHc * kH), r1(cc.B * kHc * kH);
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(r0.data(), d_R0, r0.size() * 4ull, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(r1.data(), d_R1, r1.size() * 4ull, err), err.c_str());
             for (size_t i = 0; i < r0.size(); ++i) comb_max = std::max(comb_max, std::fabs(r0[i] - r1[i]));
+            comb_ne += (std::memcmp(r0.data(), r1.data(), r0.size() * 4ull) != 0) ? 1u : 0u;
             if (cc.with_norm) {
                 std::vector<float> x0(cc.B * kHc * kH), x1(cc.B * kHc * kH);
                 EXTENSA_ASSERT_MSG(cuda_copy_d2h(x0.data(), d_xn0, x0.size() * 4ull, err), err.c_str());
                 EXTENSA_ASSERT_MSG(cuda_copy_d2h(x1.data(), d_xn1, x1.size() * 4ull, err), err.c_str());
                 for (size_t i = 0; i < x0.size(); ++i) comb_max = std::max(comb_max, std::fabs(x0[i] - x1[i]));
+                comb_ne += (std::memcmp(x0.data(), x1.data(), x0.size() * 4ull) != 0) ? 1u : 0u;
             }
         }
-        EXTENSA_ASSERT(comb_max < 1e-6f);
+        if (comb_ne != 0u) std::printf("[FAIL] fused MoE combine differs from the two-launch form (max_abs %.3e)\n", comb_max);
+        EXTENSA_ASSERT(comb_ne == 0u);
         std::printf("[PASS] phase14b_decode_fuse_v2_bit_exact_parity (gdn=%.2e, router_plan=exact, combine_res_norm=%.2e)\n",
                     gdn_max, comb_max);
     }

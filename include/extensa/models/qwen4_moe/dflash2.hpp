@@ -915,6 +915,10 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
 // Byte-exact. Pointers and size must be 16-byte aligned. On sm_61/WDDM a 512 B D2H or 12 KB H2D costs ~15-17 us of
 // stream time through the copy engine and ~5-7 us this way.
 bool copy_bytes_kernel(void* dst, const void* src, uint64_t bytes, void* stream, std::string& err);
+// Same copy, but the kernel first waits until the host stores a value >= seq (wrap-safe) to flag_dev[0] (mapped
+// pinned memory). flag_dev[1] is set to seq if the wait gave up (~0.7 s).
+bool copy_bytes_after_flag_kernel(void* dst, const void* src, uint64_t bytes, volatile uint32_t* flag_dev,
+                                  uint32_t seq, void* stream, std::string& err);
 // Up to 6 independent copies of n16 x 16 bytes (16-byte-aligned pointers) in one launch.
 struct CopySegs16 {
     const void* src[6]{};

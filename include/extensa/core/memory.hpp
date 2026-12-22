@@ -244,6 +244,8 @@ bool cuda_event_record(void* event, void* stream, std::string& err);
 bool cuda_event_record_external(void* event, void* stream, std::string& err);
 bool cuda_event_sync(void* event, std::string& err);
 bool cuda_event_query_ready(void* event);
+// cudaStreamQuery: true when all work is done. On WDDM it also submits the queued launches to the GPU.
+bool cuda_stream_query_ready(void* stream);
 float cuda_event_elapsed_ms(void* start_ev, void* end_ev);
 bool cuda_stream_wait_event(void* stream, void* event, std::string& err);
 bool cuda_stream_begin_capture(void* stream, std::string& err);

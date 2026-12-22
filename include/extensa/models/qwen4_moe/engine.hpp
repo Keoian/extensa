@@ -1200,6 +1200,12 @@ private:
     } chk_;
     bool cpu_check_alloc(std::string& err);
     void cpu_check_report(const char* why) const;
+    // EXTENSA_CPU_ASYNC (default 1): verify-layer CPU experts run asynchronously; the CPU-result copy kernel waits
+    // on h_cpu_done_flag_ and the host joins the job before it waits for the next router result.
+    void finish_cpu_async();
+    bool cpu_async_{true};
+    uint32_t cpu_async_seq_{0u};
+    volatile uint32_t* h_cpu_done_flag_{nullptr};  // [0] = last completed sequence, [1] = GPU wait timeout marker
     bool cpu_check_batch(const uint8_t* const* m_slots, const uint32_t* m_off, const uint32_t* m_cnt, uint32_t n,
                          const uint32_t* m_ptok, const float* m_pw, uint32_t batch, bool q8_path,
                          std::string& err);

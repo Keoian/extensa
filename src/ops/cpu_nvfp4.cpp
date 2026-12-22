@@ -2959,6 +2959,7 @@ void CpuNvfp4Pool::init(uint32_t num_threads) {
 }
 
 void CpuNvfp4Pool::shutdown() {
+    if (async_pending_) (void) finish_async();
     if (!workers_.empty()) {
         stop_.store(true, std::memory_order_release);
         {
@@ -2996,7 +2997,11 @@ struct PoolTrace {
     std::vector<float> lag_us, main_us, wait_us;
     std::vector<uint8_t> slow_tid;
     double m_sum[2]{}; double m_slow[2]{}; uint64_t m_n[2]{}; uint64_t m_nslow[2]{};
-    PoolTrace() { const char* e = std::getenv("EXTENSA_POOL_TRACE"); on = (e && e[0] == '1'); }
+    FILE* f{nullptr};  // EXTENSA_POOL_TRACE_FILE=<path>: one line per stage-58 call (diagnostic, off by default)
+    PoolTrace() {
+        const char* e = std::getenv("EXTENSA_POOL_TRACE"); on = (e && e[0] == '1');
+        if (const char* p = std::getenv("EXTENSA_POOL_TRACE_FILE"); p && p[0]) { f = std::fopen(p, "w"); on = (f != nullptr); }
+    }
 };
 static PoolTrace g_pool_trace;
 
@@ -3132,7 +3137,25 @@ void CpuNvfp4Pool::worker_loop(uint32_t tid) {
 }
 
 void CpuNvfp4Pool::dispatch_stage(int stage, uint32_t active_t) {
+    if (async_pending_) (void) finish_async();
+    cur_job_.done_flag = nullptr;
     const uint32_t eff_t = (active_t == 0u) ? active_threads_ : std::clamp(active_t, 1u, num_threads_);
+    if (eff_t <= 1u) {
+        cur_job_.stage = stage;
+        cur_job_.active_threads = eff_t;
+        next_work_.store((stage == 58) ? s5_dyn_start_ : 0u, std::memory_order_relaxed);
+        next_xq_.store(0, std::memory_order_relaxed);
+        xq_done_.store(0, std::memory_order_relaxed);
+        phase5_done_.store(0, std::memory_order_relaxed);
+        next_work6_.store((stage == 58) ? s6_dyn_start_ : 0u, std::memory_order_relaxed);
+        run_stage_slice(0, cur_job_);
+        return;
+    }
+    const bool robust = dispatch_begin(stage, eff_t);
+    dispatch_end(stage, eff_t, robust);
+}
+
+bool CpuNvfp4Pool::dispatch_begin(int stage, uint32_t eff_t) {
     cur_job_.stage = stage;
     cur_job_.active_threads = eff_t;
     next_work_.store((stage == 58) ? s5_dyn_start_ : 0u, std::memory_order_relaxed);
@@ -3140,10 +3163,7 @@ void CpuNvfp4Pool::dispatch_stage(int stage, uint32_t active_t) {
     xq_done_.store(0, std::memory_order_relaxed);
     phase5_done_.store(0, std::memory_order_relaxed);
     next_work6_.store((stage == 58) ? s6_dyn_start_ : 0u, std::memory_order_relaxed);
-    if (eff_t <= 1u) {
-        run_stage_slice(0, cur_job_);
-        return;
-    }
+    s6_rows_done_.store(0u, std::memory_order_relaxed);
     const bool robust = (stage == 58) && use_pipelined_s56_ && robust_mode_ != 0u && eff_t <= kMaxClaimThreads &&
                         (robust_mode_ != 2u || ((robust_calls_++ & 1ull) == 0ull));
     cur_robust_ = robust;
@@ -3178,7 +3198,10 @@ void CpuNvfp4Pool::dispatch_stage(int stage, uint32_t active_t) {
         std::lock_guard<std::mutex> lk(cv_mu_);
         cv_.notify_all();
     }
+    return robust;
+}
 
+void CpuNvfp4Pool::dispatch_end(int stage, uint32_t eff_t, bool robust) {
     run_stage_slice(0, cur_job_);
     const uint64_t pt_main_end = g_pool_trace.on ? read_tsc_fast() : 0ull;
 
@@ -3212,6 +3235,16 @@ void CpuNvfp4Pool::dispatch_stage(int stage, uint32_t active_t) {
         {
             const int mi = robust ? 1 : 0; const double tot = (done - pt.t_disp) * inv;
             pt.m_sum[mi] += tot; ++pt.m_n[mi]; if (tot > 1000.0) { pt.m_slow[mi] += tot; ++pt.m_nslow[mi]; }
+        }
+        if (pt.f) {
+            const uint32_t nu = cur_job_.num_experts;
+            const uint32_t pairs = nu ? cur_job_.unique_off[nu - 1u] + cur_job_.unique_cnt[nu - 1u] : 0u;
+            std::fprintf(pt.f, "C %u %u %u %d %.1f %.1f |", nu, pairs, cur_job_.batch_toks, robust ? 1 : 0,
+                         (done - pt.t_disp) * inv, (pt_main_end - pt.t_disp) * inv);
+            for (uint32_t t = 1; t < eff_t && t < 32u; ++t)
+                std::fprintf(pt.f, " %.1f-%.1f", (pt.t_start[t] - pt.t_disp) * inv, (pt.t_end[t] - pt.t_disp) * inv);
+            std::fputc('\n', pt.f);
+            for (uint32_t t = 1; t < eff_t && t < 32u; ++t) pt.t_start[t] = pt.t_end[t] = pt.t_disp;
         }
         if ((done - pt.t_disp) * inv > 2000.0) {
             std::fprintf(stderr, "[pool-slow] total %.0f us main %.0f us |", (done - pt.t_disp) * inv, (pt_main_end - pt.t_disp) * inv);
@@ -4840,6 +4873,15 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                                            rw);
                 }
             }
+            if (job.done_flag != nullptr) {
+                // Async job: the thread that completes the last output row publishes the result (the GPU waits on it).
+                if (s6_rows_done_.fetch_add(r1 - r0, std::memory_order_acq_rel) + (r1 - r0) == job.hidden_size) {
+                    async_t1_tsc_.store(read_tsc_fast(), std::memory_order_relaxed);
+                    _mm_sfence();
+                    *job.done_flag = job.done_seq;
+                    _mm_sfence();
+                }
+            }
         };
 
         // Stage 6 static contiguous band + 16-row dynamic steal tail (with P-only final-tail guard)
@@ -4884,6 +4926,7 @@ void CpuNvfp4Pool::run_grouped_misses(const uint8_t* const* unique_slots,
                                       CpuStageProfile* prof,
                                       float gate_softcap,
                                       float up_softcap) {
+    if (async_pending_) (void) finish_async();
     if (num_unique == 0 || batch == 0) return;
     if (num_threads_ == 0) init(0);
 
@@ -4975,6 +5018,107 @@ void CpuNvfp4Pool::run_grouped_misses(const uint8_t* const* unique_slots,
     }
 }
 
+bool CpuNvfp4Pool::start_grouped_misses_q8_f16_async(const uint8_t* const* unique_slots,
+                                                     const uint32_t* unique_off,
+                                                     const uint32_t* unique_cnt,
+                                                     uint32_t num_unique,
+                                                     const uint32_t* pair_tok,
+                                                     const float* pair_w,
+                                                     const int8_t* x_q8_even,
+                                                     const int8_t* x_q8_odd,
+                                                     const int32_t* x_bias12,
+                                                     const float* x_scales,
+                                                     float* out_batch_f32,
+                                                     uint16_t* out_batch_f16,
+                                                     uint32_t batch,
+                                                     uint32_t hidden_size,
+                                                     uint32_t inter_size,
+                                                     uint64_t gate_data_off,
+                                                     uint64_t gate_scale_off,
+                                                     uint64_t up_data_off,
+                                                     uint64_t up_scale_off,
+                                                     uint64_t down_data_off,
+                                                     uint64_t down_scale_off,
+                                                     uint64_t meta_off,
+                                                     volatile uint32_t* done_flag,
+                                                     uint32_t done_seq) {
+    if (async_pending_) (void) finish_async();
+    if (num_unique == 0 || batch == 0 || done_flag == nullptr || out_batch_f16 == nullptr) return false;
+    if (num_threads_ == 0) init(0);
+    if (num_unique > kMaxPipelinedExperts || hybrid_auto_eligible_ || (robust_mode_ != 1u && robust_mode_ != 3u)) return false;
+    const uint32_t pairs = unique_off[num_unique - 1u] + unique_cnt[num_unique - 1u];
+    if (pairs > 512u) return false;
+    const uint32_t eff_t = active_threads_;
+    if (eff_t < 2u || eff_t > kMaxClaimThreads || (hidden_size & 15u) != 0u) return false;
+
+    std::memcpy(async_slots_, unique_slots, num_unique * sizeof(async_slots_[0]));
+    std::memcpy(async_off_, unique_off, num_unique * sizeof(uint32_t));
+    std::memcpy(async_cnt_, unique_cnt, num_unique * sizeof(uint32_t));
+    std::memcpy(async_tok_, pair_tok, pairs * sizeof(uint32_t));
+    std::memcpy(async_w_, pair_w, pairs * sizeof(float));
+    cur_job_.host_slots = async_slots_;
+    cur_job_.unique_off = async_off_;
+    cur_job_.unique_cnt = async_cnt_;
+    cur_job_.pair_tok = async_tok_;
+    cur_job_.pair_w = async_w_;
+    cur_job_.x_batch_f32 = nullptr;
+    cur_job_.x_batch_bf16 = nullptr;
+    cur_job_.x_q8_even = x_q8_even;
+    cur_job_.x_q8_odd = x_q8_odd;
+    cur_job_.x_bias12 = x_bias12;
+    cur_job_.x_scales = x_scales;
+    cur_job_.out_f32 = out_batch_f32;
+    cur_job_.out_f16 = out_batch_f16;
+    cur_job_.batch_toks = batch;
+    cur_job_.num_experts = num_unique;
+    cur_job_.hidden_size = hidden_size;
+    cur_job_.inter_size = inter_size;
+    cur_job_.gate_data_off = gate_data_off;
+    cur_job_.gate_scale_off = gate_scale_off;
+    cur_job_.up_data_off = up_data_off;
+    cur_job_.up_scale_off = up_scale_off;
+    cur_job_.down_data_off = down_data_off;
+    cur_job_.down_scale_off = down_scale_off;
+    cur_job_.meta_off = meta_off;
+    cur_job_.gate_softcap = 0.0f;
+    cur_job_.up_softcap = 0.0f;
+    cur_job_.done_flag = done_flag;
+    cur_job_.done_seq = done_seq;
+
+    n_active_toks_ = 0u;
+    use_pipelined_s56_ = true;
+    for (uint32_t u = 0; u < num_unique; ++u) exp_s5_done_[u].val.store(0u, std::memory_order_relaxed);
+    // The caller joins late, so its static ranges are empty: plan for the workers and shift by one. Range bounds stay
+    // on 16-row / whole-chunk units, so every output element is computed by the same arithmetic as before.
+    plan_v2_partitions(num_unique, hidden_size, inter_size, eff_t - 1u);
+    for (uint32_t t = eff_t - 1u; t >= 1u; --t) {
+        s5_start_[t] = s5_start_[t - 1u]; s5_end_[t] = s5_end_[t - 1u];
+        s6_start_[t] = s6_start_[t - 1u]; s6_end_[t] = s6_end_[t - 1u];
+    }
+    s5_start_[0] = s5_end_[0] = 0u;
+    s6_start_[0] = s6_end_[0] = 0u;
+    async_t0_tsc_ = read_tsc_fast();
+    async_t1_tsc_.store(0u, std::memory_order_relaxed);
+    const bool robust = dispatch_begin(58, eff_t);
+    if (!robust) {  // not reachable with the checks above; run it synchronously (the flag is still published)
+        dispatch_end(58, eff_t, false);
+        cur_job_.done_flag = nullptr;
+        return true;
+    }
+    async_eff_t_ = eff_t;
+    async_pending_ = true;
+    return true;
+}
+
+double CpuNvfp4Pool::finish_async() {
+    if (!async_pending_) return 0.0;
+    async_pending_ = false;
+    dispatch_end(58, async_eff_t_, true);
+    cur_job_.done_flag = nullptr;
+    const uint64_t t1 = async_t1_tsc_.load(std::memory_order_relaxed);
+    return (t1 > async_t0_tsc_) ? static_cast<double>(t1 - async_t0_tsc_) / (static_cast<double>(tsc_per_us_) * 1000.0) : 0.0;
+}
+
 void CpuNvfp4Pool::run_grouped_misses_q8_f16(const uint8_t* const* unique_slots,
                                              const uint32_t* unique_off,
                                              const uint32_t* unique_cnt,
@@ -5000,6 +5144,7 @@ void CpuNvfp4Pool::run_grouped_misses_q8_f16(const uint8_t* const* unique_slots,
                                              CpuStageProfile* prof,
                                              float gate_softcap,
                                              float up_softcap) {
+    if (async_pending_) (void) finish_async();
     if (num_unique == 0 || batch == 0) return;
     if (num_threads_ == 0) init(0);
 
@@ -5092,6 +5237,7 @@ void CpuNvfp4Pool::run_prefill_misses(const uint8_t* const* unique_slots,
                                       CpuStageProfile* prof,
                                       float gate_softcap,
                                       float up_softcap) {
+    if (async_pending_) (void) finish_async();
     if (batch == 0 || hidden_size == 0) return;
     if (num_unique == 0 || total_pairs == 0) {
         std::memset(out_batch, 0, static_cast<size_t>(batch) * hidden_size * sizeof(float));
@@ -5174,6 +5320,7 @@ void CpuNvfp4Pool::run_prefill_misses_bf16_f16(const uint8_t* const* unique_slot
                                                CpuStageProfile* prof,
                                                float gate_softcap,
                                                float up_softcap) {
+    if (async_pending_) (void) finish_async();
     if (batch == 0 || hidden_size == 0) return;
     if (num_unique == 0 || total_pairs == 0) {
         std::memset(out_batch_f16, 0, static_cast<size_t>(batch) * hidden_size * sizeof(uint16_t));
@@ -5250,6 +5397,7 @@ void CpuNvfp4Pool::run_single_expert_batched(const uint8_t* host_slot,
                                              uint64_t meta_off,
                                              float gate_softcap,
                                              float up_softcap) {
+    if (async_pending_) (void) finish_async();
     if (n_tok == 0) return;
     if (num_threads_ == 0) init(10);
 
@@ -5308,6 +5456,7 @@ void CpuNvfp4Pool::run_experts(const uint8_t* const* host_slots,
                                uint64_t meta_off,
                                float gate_softcap,
                                float up_softcap) {
+    if (async_pending_) (void) finish_async();
     if (num_experts == 0) {
         std::memset(out_f32, 0, static_cast<size_t>(hidden_size) * sizeof(float));
         return;
