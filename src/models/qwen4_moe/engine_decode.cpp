@@ -25,6 +25,7 @@
 namespace extensa::models::qwen4_moe {
 
 void dflash2_draft_ktrace_dump(FILE* f, void* base_ev);  // dflash2.cpp (EXTENSA_ROUND_TRACE_K & 2)
+void round_trace_xmark(int i);  // EXTENSA_ROUND_TRACE host sub-mark (X line), no-op when tracing is off
 
 namespace {
 
@@ -158,6 +159,13 @@ struct RoundTrace {
     uint32_t umiss{0}, lmiss{0};
     std::string pend;
     bool active{false};  // inside a speculative round
+    // X line (host sub-marks, us from round entry; -1 = not reached): x[0] = previous round end -> this call,
+    // x[1] = call entry -> round start (trace harvest), x[2..] = marks inside the round (see xmark calls).
+    static constexpr int kNumX = 32;
+    double x[kNumX]{};
+    std::chrono::steady_clock::time_point t_end_abs{};
+    uint64_t env0{0};  // EXTENSA_ENV uncached reads at round start (x[25] = reads in the round)
+    void xm(int i) { if (on() && i >= 0 && i < kNumX) x[i] = since(t0); }
     FILE* get() {
         if (!init) {
             init = true;
@@ -329,6 +337,8 @@ struct ScopedPendingMoeCombineClear {
 };
 
 }  // namespace
+
+void round_trace_xmark(int i) { g_round_trace.xm(i); }
 
 bool Qwen4Engine::run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready) {
     using S = Qwen4A3BShape;
@@ -1991,6 +2001,60 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     return true;
 }
 
+// Stage 5B + B3: Sync 40 KB expert_to_slot_ mirror to GPU ONCE per round when frozen mid-round (or all_vram)!
+// allow_block=false (pre_verify_during_draft): leave a pending promo ring for forward_chunk() instead of waiting.
+bool Qwen4Engine::sync_expert_map_for_verify(bool verify_mode, std::string& err, bool allow_block) {
+    using S = Qwen4A3BShape;
+    if ((verify_mode || free_slot_cursor_ >= S::kTotalExperts) &&
+        (free_slot_cursor_ >= active_expert_slots_ || free_slot_cursor_ >= S::kTotalExperts) &&
+        d_expert_to_slot_ != nullptr) {
+        bool any_ring = false;
+        for (const auto& ps : promo_ring_) {
+            if (ps.active) { any_ring = true; break; }
+        }
+        if (any_ring && !allow_block) return true;
+        if (any_ring) {
+            if (!cuda_stream_sync(copy_stream_, err)) return false;
+            for (auto& ps : promo_ring_) {
+                if (ps.active) {
+                    if (ps.vram_slot < active_expert_slots_) {
+                        slot_to_expert_[ps.vram_slot] = static_cast<int32_t>(ps.expert_gid);
+                        expert_to_slot_[ps.expert_gid] = static_cast<int32_t>(ps.vram_slot);
+                        heap_push(ps.vram_slot);
+                        device_expert_map_dirty_ = true;
+                    }
+                    ps.active = false;
+                }
+            }
+        }
+        if (device_expert_map_dirty_) {
+            if (!cuda_copy_h2d_async(d_expert_to_slot_, expert_to_slot_.data(),
+                                     S::kTotalExperts * sizeof(int32_t), stream_, err)) {
+                return false;
+            }
+            device_expert_map_dirty_ = false;
+        }
+    }
+    return true;
+}
+
+// Verify-prologue steps that do not need the drafted tokens, run by draft() between the graph launch and its wait
+// (EXTENSA_PRE_VERIFY_HOOK=0 disables). Same steps and order as forward_chunk(), which repeats them as no-ops.
+// The draft graph runs on stream_, so the expert-map upload lands after it and before the verify, as before.
+void Qwen4Engine::pre_verify_during_draft() {
+    if (!pre_verify_err_.empty()) return;
+    std::string e;
+    // The anchor PLE fetch is reaped here only if it already finished: blocking on a slow read here would also
+    // hold back the host work after the draft that used to overlap it.
+    const bool ple_ready = !ple_anchor_pf_pending_ || ple_worker_.done();
+    bool ok = !ple_ready || ple_anchor_prefetch_wait(e);
+    g_round_trace.xm(26);
+    ok = ok && drain_round_promotions(/*blocking=*/false, e);
+    g_round_trace.xm(27);
+    ok = ok && sync_expert_map_for_verify(/*verify_mode=*/true, e, /*allow_block=*/false);
+    if (!ok) pre_verify_err_ = e.empty() ? std::string("pre_verify_during_draft failed") : e;
+}
+
 bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                 uint32_t batch,
                                 bool compute_last_logits,
@@ -2024,7 +2088,13 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         g_round_trace.mark(RoundTrace::hFc0);
         g_round_trace.gpu(RoundTrace::kV0, stream_);
     }
+    if (!pre_verify_err_.empty()) {
+        err = pre_verify_err_;
+        pre_verify_err_.clear();
+        return false;
+    }
     if (!ple_anchor_prefetch_wait(err)) return false;
+    if (verify_mode) g_round_trace.xm(11);
 
     // 0. Validate token IDs & compute PLE row IDs upfront at round entry so NVMe io_uring PLE reads
     //    can launch asynchronously BEFORE round housekeeping + Layer 0 (hiding ~0.6-0.7 ms/round!).
@@ -2121,6 +2191,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
     }
 
+    if (verify_mode) g_round_trace.xm(12);
     static const bool promo_nowait = []() {
         const char* env = std::getenv("EXTENSA_PROMO_NOWAIT");
         return !(env != nullptr && env[0] == '0' && env[1] == '\0');
@@ -2129,40 +2200,15 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     if (drafter_ && drafter_->has_pending_commit()) {
         if (!drafter_->flush_pending_commit(stream_, err)) return false;
     }
+    if (verify_mode) g_round_trace.xm(13);
     // Phase 9C NOWAIT drain: victims are already detached from expert_to_slot_ when DMA launches, so if a burst
     // promo batch is still in flight on copy_stream_, never stall the next verify round waiting on it!
     if (!drain_round_promotions(/*blocking=*/verify_mode && !promo_nowait, err)) return false;
+    if (verify_mode) g_round_trace.xm(14);
     if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) return false;
-    // Stage 5B + B3: Sync 40 KB expert_to_slot_ mirror to GPU ONCE per round when frozen mid-round (or all_vram)!
-    if ((verify_mode || free_slot_cursor_ >= S::kTotalExperts) &&
-        (free_slot_cursor_ >= active_expert_slots_ || free_slot_cursor_ >= S::kTotalExperts) &&
-        d_expert_to_slot_ != nullptr) {
-        bool any_ring = false;
-        for (const auto& ps : promo_ring_) {
-            if (ps.active) { any_ring = true; break; }
-        }
-        if (any_ring) {
-            if (!cuda_stream_sync(copy_stream_, err)) return false;
-            for (auto& ps : promo_ring_) {
-                if (ps.active) {
-                    if (ps.vram_slot < active_expert_slots_) {
-                        slot_to_expert_[ps.vram_slot] = static_cast<int32_t>(ps.expert_gid);
-                        expert_to_slot_[ps.expert_gid] = static_cast<int32_t>(ps.vram_slot);
-                        heap_push(ps.vram_slot);
-                        device_expert_map_dirty_ = true;
-                    }
-                    ps.active = false;
-                }
-            }
-        }
-        if (device_expert_map_dirty_) {
-            if (!cuda_copy_h2d_async(d_expert_to_slot_, expert_to_slot_.data(),
-                                     S::kTotalExperts * sizeof(int32_t), stream_, err)) {
-                return false;
-            }
-            device_expert_map_dirty_ = false;
-        }
-    }
+    if (verify_mode) g_round_trace.xm(15);
+    if (!sync_expert_map_for_verify(verify_mode, err, /*allow_block=*/true)) return false;
+    if (verify_mode) g_round_trace.xm(16);
     const float eps = w_->config.rms_norm_eps;
     const int32_t base_pos = pos_;
 
@@ -2204,9 +2250,18 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
     }
 
+    if (verify_mode) g_round_trace.xm(22);
     // Verify rounds: small pinned->device copies go through a kernel (EXTENSA_ZC_SMALL=0 disables), not the copy engine.
     const bool zc_small = verify_mode && d_pinned_map_ != nullptr;
-    if (zc_small) {
+    // EXTENSA_EMB_DIRECT (default on): in verify rounds the replicate kernel reads the bf16 rows straight from the
+    // mapped pinned block (same bytes) instead of a copy kernel into d_b_emb_bf16_ first: one launch less while the
+    // GPU waits for the round to start. 0 restores the copy kernel.
+    static ::extensa::EnvOnce kEnv_emb_direct{"EXTENSA_EMB_DIRECT"};
+    const char* emb_direct_env = kEnv_emb_direct.get();
+    const bool emb_direct = zc_small && !(emb_direct_env != nullptr && emb_direct_env[0] != '\0' && std::atoi(emb_direct_env) == 0);
+    if (emb_direct) {
+        // nothing to copy: replicate below reads pinned_dev(h_b_emb_)
+    } else if (zc_small) {
         if (!dflash2_kernels::copy_bytes_kernel(d_b_emb_bf16_, pinned_dev(h_b_emb_), batch * S::kHiddenSize * sizeof(uint16_t),
                                                 stream_, err)) {
             return false;
@@ -2214,9 +2269,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     } else if (!cuda_copy_h2d_async(d_b_emb_bf16_, h_b_emb_, batch * S::kHiddenSize * sizeof(uint16_t), stream_, err)) {
         return false;
     }
-    if (!kernels::replicate_embed_bf16_to_hc(d_b_emb_bf16_, d_b_R_, S::kHiddenSize, S::kHcCount, stream_, err, batch)) {
+    const uint16_t* emb_src = emb_direct ? static_cast<const uint16_t*>(pinned_dev(h_b_emb_)) : d_b_emb_bf16_;
+    if (!kernels::replicate_embed_bf16_to_hc(emb_src, d_b_R_, S::kHiddenSize, S::kHcCount, stream_, err, batch)) {
         return false;
     }
+    if (verify_mode) g_round_trace.xm(17);
 
     // Reap early async PLE NVMe io_uring fetch right before Layer 1 PLE consumption (or fetch synchronously
     // when EXTENSA_PLE_EARLY_SUBMIT=0 / non-verify chunk).
@@ -2838,14 +2895,33 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             // (zero GDDR7 write traffic; exact commit happens once after accept!).
             // Phase 9B: zero-barrier FP16 transposed state by default (EXTENSA_GDN_STATE_FP32=1 selects FP32 fallback).
             if (gdn_state_fp16_) {
+                // sm_61 (EXTENSA_GDN_Q8_FUSE, default on): the norm-gate kernel also writes the int8 form of its
+                // output for the gdn_out Q6 GEMV, which then skips its quantize launch (same bytes).
+                static ::extensa::EnvOnce kEnv_gdn_q8_fuse{"EXTENSA_GDN_Q8_FUSE"};
+                const char* gq = kEnv_gdn_q8_fuse.get();
+                const bool gdn_q8 = blas_.is_sm61() && batch >= 2u && batch <= 8u &&
+                                    !(gq != nullptr && gq[0] != '\0' && std::atoi(gq) == 0);
+                uint8_t* gq8 = nullptr;
+                int32_t* gs16 = nullptr;
+                float* gsc = nullptr;
+                bool gq8_written = false;
+                if (gdn_q8) {
+                    std::string q8_err;
+                    if (!ops::sm61_q8q6_prequant_target(batch, S::kGdnValHeads * S::kGdnHeadDim, gq8, gs16, gsc, q8_err)) {
+                        gq8 = nullptr;
+                        gs16 = nullptr;
+                        gsc = nullptr;
+                    }
+                }
                 if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(d_gdn_state_[gdn_idx]),
                                                        qkv_base, gate_base, beta_base, d_b_tmp4096_,
                                                        batch, S::kGdnQkvDim, S::kGdnKeyDim,
                                                        S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
                                                        d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/!verify_mode,
-                                                       d_b_hc_gate_, branch_split, tree)) {
+                                                       d_b_hc_gate_, branch_split, tree, gq8, gs16, gsc, &gq8_written)) {
                     return false;
                 }
+                if (gq8_written) ops::sm61_q8_prequant_mark(d_b_tmp4096_, batch, S::kGdnValHeads * S::kGdnHeadDim, 1u);
             } else {
                 if (!kernels::gdn_recurrent_window(static_cast<float*>(d_gdn_state_[gdn_idx]),
                                                    qkv_base, gate_base, beta_base, d_b_tmp4096_,
@@ -3227,6 +3303,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                                    server::ToolChoiceRunner* tool_choice) {
     using S = Qwen4A3BShape;
     using Clock = std::chrono::steady_clock;
+    const auto t_entry = Clock::now();
     out_tokens.clear();
     if (max_new_tokens == 0) return true;
     // Verify-result transfers bypass the copy engine when the pinned block is mapped (EXTENSA_ZC_SMALL=0 disables):
@@ -3289,6 +3366,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         g_round_trace.active = true;
         g_round_trace.t0 = Clock::now();
         for (auto& v : g_round_trace.h) v = -1.0;
+        for (auto& v : g_round_trace.x) v = -1.0;
+        g_round_trace.x[0] = (g_round_trace.t_end_abs.time_since_epoch().count() != 0)
+                                 ? std::chrono::duration<double, std::micro>(t_entry - g_round_trace.t_end_abs).count()
+                                 : -1.0;
+        g_round_trace.x[1] = std::chrono::duration<double, std::micro>(g_round_trace.t0 - t_entry).count();
+        g_round_trace.env0 = ::extensa::env_uncached_reads().load(std::memory_order_relaxed);
         g_round_trace.rw_us = g_round_trace.cpu_us = g_round_trace.ple_us = g_round_trace.l0_rw_us = 0.0;
         g_round_trace.q8w_us = 0.0;
         g_round_trace.umiss = g_round_trace.lmiss = 0u;
@@ -3466,6 +3549,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             }
         }
     }
+    g_round_trace.xm(2);
 
     // Cross-Request Suffix Cache (qwengine 2.0 4-way ring buffer, windows 8 & 4, EXTENSA_SUFFIX_CACHE=1):
     // Strictly lossless at both T=0 and T>0 (deterministic proposal verifies against exact target p(d)).
@@ -3514,6 +3598,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         }
     }
 
+    g_round_trace.xm(3);
     DraftPosDist draft_dists[kMaxDraftRows]{};
     bool has_stochastic_draft = false;
     bool gpu_stoch_used = false;
@@ -3557,6 +3642,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         }
     }
 
+    g_round_trace.xm(4);
     if (!ngram_hit) {
         // Parallel DFlash2 draft (produces B-1 = 7 draft proposals + calibrated token probabilities + pos-0 runner-up).
         // When temperature > 0, uses exact GPU stochastic draft sampling q(·; T, top_p, top_k, rep_penalty)
@@ -3653,9 +3739,22 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 }
             }
         }
+        g_round_trace.xm(5);
         ple_anchor_prefetch_submit(anchor_tok);
         const auto t_d0 = Clock::now();
         g_round_trace.mark(RoundTrace::hD0);
+        static ::extensa::EnvOnce kEnv_pre_verify_hook{"EXTENSA_PRE_VERIFY_HOOK"};
+        {
+            const char* hv = kEnv_pre_verify_hook.get();
+            const bool hook_on = !(hv != nullptr && hv[0] == '0' && hv[1] == '\0');
+            drafter_->set_wait_hook(hook_on ? [](void* c) { static_cast<Qwen4Engine*>(c)->pre_verify_during_draft(); }
+                                            : nullptr,
+                                    this);
+        }
+        struct ClearWaitHook {
+            DFlash2Drafter* d;
+            ~ClearWaitHook() { d->set_wait_hook(nullptr, nullptr); }
+        } clear_wait_hook{drafter_};
         if (!drafter_->draft(anchor_tok, pos_, *w_, d_logits_, stream_, draft_ids, err, draft_probs,
                              use_stoch ? draft_dists : nullptr,
                              draft_t,
@@ -3766,6 +3865,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             V = compute_moe_tail_mask_window(causal_surv_p, V, moe_tail_mask_tau(), /*min_tail_p=*/4u);
         }
         trace_v_rule = V;
+        g_round_trace.xm(9);
         // EXTENSA_SPEC_TRACE_FULLV=1 (trace collection only): verify the whole block so every slot gets a label.
         if (SpecTrace::get().full_v() && !constrained_active) V = max_V;
         // When JSON grammar is active on free-value spans, pre-prune invalid DFlash2 drafts AND fuse
@@ -3983,6 +4083,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         w_->lm_head.bf16_ref == nullptr;
     auto* d_fused_tk_ids = use_fused_lmhead_topk ? reinterpret_cast<int32_t*>(d_b_tmp4096_) : nullptr;
     auto* d_fused_tk_vals = use_fused_lmhead_topk ? (d_b_tmp4096_ + static_cast<size_t>(V) * lmhead_topk_k) : nullptr;
+    g_round_trace.xm(10);
     const double cpu_ms_before_verify = stats_.miss_h2d_ms;
     const auto t_v0 = Clock::now();
     g_round_trace.mark(RoundTrace::hV0);
@@ -4650,6 +4751,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         }
     }
 
+    g_round_trace.xm(20);
     // 4. Stop cleanly if any accepted draft token is EOS/EOT (or `</tool_call>` when disable_parallel is active)
     const bool use_gpu_tree_tokens = (use_gpu_accept_ran && active_tree.has_branch() && h_verify_res_ != nullptr);
     const int32_t* win_drafts = use_gpu_tree_tokens
@@ -4857,6 +4959,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             commit_pending_ = false;
             return false;
         }
+        g_round_trace.xm(21);
         ngram_index_range(base_hist_size, base_hist_size + accepted);
         round_rollback_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_r0).count();
         stats_.prof_dflash_rollback_ms += round_rollback_ms;
@@ -4966,6 +5069,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         }
     }
 
+    g_round_trace.xm(23);
     // Update Cross-Request Suffix Cache online calibration & record completed request output into ring buffer.
     if (suffix_prop.count > 0u || suffix_cache_used) {
         suffix_cache_.observe(out_tokens.data(), static_cast<uint32_t>(out_tokens.size()));
@@ -5009,6 +5113,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         drafter_->add_supplement_tokens(out_tokens.data(), static_cast<uint32_t>(out_tokens.size()));
     }
 
+    g_round_trace.xm(24);
     ++stats_.spec_rounds;
     stats_.spec_drafted += n_draft_verify;
     stats_.spec_accepted += (accepted - 1u);
@@ -5036,9 +5141,19 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         for (int i = 0; i < RoundTrace::kNumHost && n > 0 && n < static_cast<int>(sizeof(buf)) - 16; ++i) {
             n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " %.0f", rt.h[i]);
         }
-        rt.pend.assign(buf, n > 0 ? static_cast<size_t>(n) : 0u);
+        rt.x[25] = static_cast<double>(::extensa::env_uncached_reads().load(std::memory_order_relaxed) - rt.env0);
+        std::string xl = "X";
+        for (int i = 0; i < RoundTrace::kNumX; ++i) {
+            char xb[24];
+            std::snprintf(xb, sizeof(xb), " %.0f", rt.x[i]);
+            xl += xb;
+        }
+        xl += "\n";
+        rt.pend = xl;
+        rt.pend.append(buf, n > 0 ? static_cast<size_t>(n) : 0u);
         rt.pend += " |";
         rt.active = false;
+        rt.t_end_abs = Clock::now();
     }
     return true;
 }

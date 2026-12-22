@@ -1,4 +1,5 @@
 #include "gemv_common.cuh"
+#include "extensa/core/env_once.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -4497,7 +4498,7 @@ void set_moe_stream8_override(int mode) {
 bool moe_stream8_enabled() {
     const int ov = g_moe_stream8_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env_v = std::getenv("EXTENSA_MOE_STREAM8");
+    const char* env_v = EXTENSA_ENV("EXTENSA_MOE_STREAM8");
     if (env_v != nullptr && env_v[0] != '\0') {
         return std::atoi(env_v) != 0;
     }
@@ -4509,7 +4510,7 @@ int moe_stream8_wave_align_mode() {
     // 1 (default): DownPar=1 (128 thr @ 8 CTAs/SM -> 1 wave for H=2048 on 26 SMs, 0 wave tail!)
     // 2: DownPar=2 (256 thr @ 4 CTAs/SM)
     // 0: DownPar=4 (legacy 512 thr @ 2 CTAs/SM)
-    if (const char* env_v = std::getenv("EXTENSA_MOE_S8_WAVE_ALIGN"); env_v != nullptr && env_v[0] != '\0') {
+    if (const char* env_v = EXTENSA_ENV("EXTENSA_MOE_S8_WAVE_ALIGN"); env_v != nullptr && env_v[0] != '\0') {
         const int v = std::atoi(env_v);
         if (v <= 0) return 0;
         if (v == 2) return 2;
@@ -4526,7 +4527,7 @@ void set_router_top8_first_override(int mode) {
 bool router_top8_first_enabled() {
     const int ov = g_router_top8_first_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env_v = std::getenv("EXTENSA_ROUTER_TOP8_FIRST");
+    const char* env_v = EXTENSA_ENV("EXTENSA_ROUTER_TOP8_FIRST");
     if (env_v != nullptr && env_v[0] != '\0') {
         return std::atoi(env_v) != 0;
     }

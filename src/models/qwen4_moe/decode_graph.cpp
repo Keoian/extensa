@@ -1,4 +1,5 @@
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
+#include "extensa/core/env_once.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,7 +14,7 @@ std::atomic<int> g_decode_graph_override{-1};
 bool decode_graph_enabled() {
     const int ov = g_decode_graph_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_DECODE_GRAPH");
+    const char* env = EXTENSA_ENV("EXTENSA_DECODE_GRAPH");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }

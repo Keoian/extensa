@@ -1,4 +1,5 @@
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
+#include "extensa/core/env_once.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/ops/philox.hpp"
 
@@ -11,37 +12,37 @@
 namespace extensa::models::qwen4_moe {
 
 bool stoch_calib_enabled() {
-    const char* env = std::getenv("EXTENSA_STOCH_CALIB");
+    const char* env = EXTENSA_ENV("EXTENSA_STOCH_CALIB");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return true;
 }
 
 bool stoch_kcand32_enabled() {
-    const char* env = std::getenv("EXTENSA_STOCH_KCAND32");
+    const char* env = EXTENSA_ENV("EXTENSA_STOCH_KCAND32");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
 
 bool stoch_tree_enabled() {
-    const char* env = std::getenv("EXTENSA_STOCH_TREE");
+    const char* env = EXTENSA_ENV("EXTENSA_STOCH_TREE");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
 
 bool stoch_ema_enabled() {
-    const char* env = std::getenv("EXTENSA_STOCH_EMA");
+    const char* env = EXTENSA_ENV("EXTENSA_STOCH_EMA");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return stoch_calib_enabled();
 }
 
 bool draft_shaping_enabled() {
-    const char* env = std::getenv("EXTENSA_DRAFT_SHAPING");
+    const char* env = EXTENSA_ENV("EXTENSA_DRAFT_SHAPING");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return true;
 }
 
 float draft_shaping_scale() {
-    const char* env = std::getenv("EXTENSA_DRAFT_SCALE");
+    const char* env = EXTENSA_ENV("EXTENSA_DRAFT_SCALE");
     if (env != nullptr && env[0] != '\0') {
         char* end = nullptr;
         const float v = std::strtof(env, &end);
@@ -53,7 +54,7 @@ float draft_shaping_scale() {
 }
 
 float draft_shaping_top_p() {
-    const char* env = std::getenv("EXTENSA_DRAFT_TOPP");
+    const char* env = EXTENSA_ENV("EXTENSA_DRAFT_TOPP");
     if (env != nullptr && env[0] != '\0') {
         char* end = nullptr;
         const float v = std::strtof(env, &end);
@@ -65,14 +66,14 @@ float draft_shaping_top_p() {
 }
 
 bool causal_trim_enabled() {
-    const char* env = std::getenv("EXTENSA_CAUSAL_TRIM");
+    const char* env = EXTENSA_ENV("EXTENSA_CAUSAL_TRIM");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;  // Opt-in: live 8 GB RTX 5060 A/B showed V=8 MOE_STREAM8 outperforms trimmed V
 }
 
 float causal_trim_tau(bool greedy) {
     if (greedy) {
-        const char* env = std::getenv("EXTENSA_TRIM_TAU_GREEDY");
+        const char* env = EXTENSA_ENV("EXTENSA_TRIM_TAU_GREEDY");
         if (env != nullptr && env[0] != '\0') {
             char* end = nullptr;
             const float v = std::strtof(env, &end);
@@ -80,7 +81,7 @@ float causal_trim_tau(bool greedy) {
         }
         return 0.25f;
     }
-    const char* env = std::getenv("EXTENSA_TRIM_TAU");
+    const char* env = EXTENSA_ENV("EXTENSA_TRIM_TAU");
     if (env != nullptr && env[0] != '\0') {
         char* end = nullptr;
         const float v = std::strtof(env, &end);
@@ -90,7 +91,7 @@ float causal_trim_tau(bool greedy) {
 }
 
 uint32_t causal_trim_kmin() {
-    const char* env = std::getenv("EXTENSA_TRIM_KMIN");
+    const char* env = EXTENSA_ENV("EXTENSA_TRIM_KMIN");
     if (env != nullptr && env[0] != '\0') {
         const int v = std::atoi(env);
         return static_cast<uint32_t>(std::clamp(v, 1, 7));
@@ -99,25 +100,25 @@ uint32_t causal_trim_kmin() {
 }
 
 bool df2_p0_kcand40_enabled() {
-    const char* env = std::getenv("EXTENSA_DF2_P0_KCAND40");
+    const char* env = EXTENSA_ENV("EXTENSA_DF2_P0_KCAND40");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
 
 bool df2_slot_shaping_enabled() {
-    const char* env = std::getenv("EXTENSA_DF2_SLOT_SHAPING");
+    const char* env = EXTENSA_ENV("EXTENSA_DF2_SLOT_SHAPING");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
 
 bool causal_6p2_tree_enabled() {
-    const char* env = std::getenv("EXTENSA_CAUSAL_6P2_TREE");
+    const char* env = EXTENSA_ENV("EXTENSA_CAUSAL_6P2_TREE");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
 
 float causal_6p2_entropy_thresh() {
-    const char* env = std::getenv("EXTENSA_6P2_ENTROPY_THRESH");
+    const char* env = EXTENSA_ENV("EXTENSA_6P2_ENTROPY_THRESH");
     if (env != nullptr && env[0] != '\0') {
         char* end = nullptr;
         const float v = std::strtof(env, &end);
@@ -129,13 +130,13 @@ float causal_6p2_entropy_thresh() {
 }
 
 bool online_spec_bias_enabled() {
-    const char* env = std::getenv("EXTENSA_ONLINE_SPEC_BIAS");
+    const char* env = EXTENSA_ENV("EXTENSA_ONLINE_SPEC_BIAS");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
 
 float online_spec_alpha() {
-    const char* env = std::getenv("EXTENSA_ONLINE_SPEC_ALPHA");
+    const char* env = EXTENSA_ENV("EXTENSA_ONLINE_SPEC_ALPHA");
     if (env != nullptr && env[0] != '\0') {
         char* end = nullptr;
         const float v = std::strtof(env, &end);
@@ -147,19 +148,19 @@ float online_spec_alpha() {
 }
 
 bool sam_shadow_view_enabled() {
-    const char* env = std::getenv("EXTENSA_SAM_SHADOW_VIEW");
+    const char* env = EXTENSA_ENV("EXTENSA_SAM_SHADOW_VIEW");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return true;
 }
 
 bool moe_tail_mask_enabled() {
-    const char* env = std::getenv("EXTENSA_MOE_TAIL_MASK");
+    const char* env = EXTENSA_ENV("EXTENSA_MOE_TAIL_MASK");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
 
 float moe_tail_mask_tau() {
-    const char* env = std::getenv("EXTENSA_MOE_TAIL_TAU");
+    const char* env = EXTENSA_ENV("EXTENSA_MOE_TAIL_TAU");
     if (env != nullptr && env[0] != '\0') {
         char* end = nullptr;
         const float v = std::strtof(env, &end);
@@ -171,7 +172,7 @@ float moe_tail_mask_tau() {
 }
 
 bool overlap_q8_router_enabled() {
-    const char* env = std::getenv("EXTENSA_OVERLAP_Q8_ROUTER");
+    const char* env = EXTENSA_ENV("EXTENSA_OVERLAP_Q8_ROUTER");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return true;
 }
@@ -252,7 +253,7 @@ bool parse_spec_relaxed_spec(const char* raw, SpecRelaxedConfig& out) {
 
 SpecRelaxedConfig spec_relaxed_from_env() {
     SpecRelaxedConfig cfg{};
-    const char* env = std::getenv("EXTENSA_SPEC_RELAXED");
+    const char* env = EXTENSA_ENV("EXTENSA_SPEC_RELAXED");
     if (env != nullptr && env[0] != '\0') {
         SpecRelaxedConfig parsed{};
         if (parse_spec_relaxed_spec(env, parsed)) cfg = parsed;

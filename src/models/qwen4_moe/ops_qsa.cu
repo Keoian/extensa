@@ -1,4 +1,5 @@
 #include "ops_common.cuh"
+#include "extensa/core/env_once.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -10718,14 +10719,14 @@ static int qsa_device_sm() {
 }
 
 static bool use_legacy_qsa_prefill() {
-    if (const char* env = std::getenv("EXTENSA_QSA_LEGACY"); env && env[0] == '1' && env[1] == '\0') {
+    if (const char* env = EXTENSA_ENV("EXTENSA_QSA_LEGACY"); env && env[0] == '1' && env[1] == '\0') {
         return true;
     }
     return false;
 }
 
 static bool use_qsa_merge16() {
-    if (const char* env = std::getenv("EXTENSA_QSA_MERGE16"); env && env[0] != '\0') {
+    if (const char* env = EXTENSA_ENV("EXTENSA_QSA_MERGE16"); env && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
     return true;
@@ -10733,7 +10734,7 @@ static bool use_qsa_merge16() {
 
 static bool use_qsa_prefill_v2() {
     if (use_legacy_qsa_prefill()) return false;
-    if (const char* env = std::getenv("EXTENSA_QSA_PREFILL_V2"); env && env[0] != '\0') {
+    if (const char* env = EXTENSA_ENV("EXTENSA_QSA_PREFILL_V2"); env && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
     return qsa_device_sm() >= 89;
@@ -10843,21 +10844,21 @@ __global__ void qsa_idx_win_cmp_kernel(const uint32_t* __restrict__ a, const uin
 }
 
 static bool use_qsa_qmma_sf() {
-    if (const char* env = std::getenv("EXTENSA_QSA_QMMA_SF"); env && env[0] != '\0') {
+    if (const char* env = EXTENSA_ENV("EXTENSA_QSA_QMMA_SF"); env && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
     return qsa_device_sm() >= 120;
 }
 
 static bool use_qsa_dense_2tok() {
-    if (const char* env = std::getenv("EXTENSA_QSA_DENSE_2TOK"); env && env[0] != '\0') {
+    if (const char* env = EXTENSA_ENV("EXTENSA_QSA_DENSE_2TOK"); env && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
     return true;
 }
 
 static bool use_qsa_gvr_topk() {
-    if (const char* env = std::getenv("EXTENSA_QSA_GVR_TOPK"); env && env[0] != '\0') {
+    if (const char* env = EXTENSA_ENV("EXTENSA_QSA_GVR_TOPK"); env && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
     return true;

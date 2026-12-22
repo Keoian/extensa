@@ -1,7 +1,9 @@
 #include "ops_common.cuh"
+#include "extensa/core/env_once.hpp"
 #include "../../ops/gemv_common.cuh"
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
 #include "extensa/models/qwen4_moe/gdn_prefill_v4.cuh"
+#include "extensa/ops/q8_per32.cuh"
 
 #include <atomic>
 #include <cstdlib>
@@ -1660,7 +1662,11 @@ gdn_out_norm_gate_v2_kernel(const float* __restrict__ attn,
                             const float* __restrict__ gamma,
                             float* __restrict__ out,
                             uint32_t total_heads,
-                            float eps) {
+                            float eps,
+                            uint8_t* __restrict__ q8_out = nullptr,
+                            int32_t* __restrict__ q8_sum16 = nullptr,
+                            float* __restrict__ q8_sc = nullptr,
+                            uint32_t h_v = 0u) {
     const uint32_t head_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const uint32_t lane = threadIdx.x & 31u;  // 0..31 (4 floats/lane = 128 floats/head)
     // Preload read-only gamma weights before pdl_wait() to hide launch/tail latency.
@@ -1679,12 +1685,20 @@ gdn_out_norm_gate_v2_kernel(const float* __restrict__ attn,
         outv.z = (a.z * inv_rms * g.z) * sigmoidf(zv.z);
         outv.w = (a.w * inv_rms * g.w) * sigmoidf(zv.w);
         reinterpret_cast<float4*>(out)[base4] = outv;
+        if (q8_out != nullptr) {
+            // EXTENSA_GDN_Q8_FUSE: also the Q6-GEMV int8 form of out (row b = token, columns head * 128 + 4 * lane),
+            // the bytes quantize_x_q8_sm61 would compute before the gdn_out GEMV (whole warp active: head_idx is
+            // uniform per warp).
+            const uint32_t b = head_idx / h_v;
+            const uint32_t hd = head_idx - b * h_v;
+            ::extensa::ops::q8q6_x4_warp_store(outv, q8_out, q8_sum16, q8_sc, b, hd * 128u + lane * 4u, h_v * 128u);
+        }
     }
     pdl_trigger();
 }
 
 static bool use_gdn_norm_v2() {
-    if (const char* env = std::getenv("EXTENSA_GDN_NORM_V2"); env && env[0] != '\0') {
+    if (const char* env = EXTENSA_ENV("EXTENSA_GDN_NORM_V2"); env && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
     return true;
@@ -1700,7 +1714,12 @@ static bool launch_gdn_out_norm_gate(const char* name,
                                      float eps,
                                      uint32_t batch,
                                      cudaStream_t cs,
-                                     std::string& err) {
+                                     std::string& err,
+                                     uint8_t* q8_out = nullptr,
+                                     int32_t* q8_sum16 = nullptr,
+                                     float* q8_sc = nullptr,
+                                     bool* q8_written = nullptr) {
+    if (q8_written != nullptr) *q8_written = false;
     if (batch == 0u || h_v == 0u) return true;
     const bool aligned16 =
         ((reinterpret_cast<uintptr_t>(attn_dev) | reinterpret_cast<uintptr_t>(z_dev) |
@@ -1709,9 +1728,15 @@ static bool launch_gdn_out_norm_gate(const char* name,
         const uint32_t total_heads = h_v * batch;
         const uint32_t warps_per_cta = (total_heads >= 128u) ? 4u : 1u;
         const uint32_t grid_x = (total_heads + warps_per_cta - 1u) / warps_per_cta;
-        return pdl_launch(name, err, gdn_out_norm_gate_v2_kernel,
-                          dim3(grid_x), dim3(warps_per_cta * 32u), 0, cs,
-                          attn_dev, z_dev, gamma_dev, out_dev, total_heads, eps);
+        const bool q8 = (q8_out != nullptr && q8_sum16 != nullptr && q8_sc != nullptr);
+        if (!pdl_launch(name, err, gdn_out_norm_gate_v2_kernel,
+                        dim3(grid_x), dim3(warps_per_cta * 32u), 0, cs,
+                        attn_dev, z_dev, gamma_dev, out_dev, total_heads, eps,
+                        q8 ? q8_out : nullptr, q8 ? q8_sum16 : nullptr, q8 ? q8_sc : nullptr, h_v)) {
+            return false;
+        }
+        if (q8_written != nullptr) *q8_written = q8;
+        return true;
     }
     return pdl_launch(name, err, gdn_out_norm_gate_kernel,
                       dim3(h_v, batch), dim3(128u), 0, cs,
@@ -3704,7 +3729,7 @@ std::atomic<int> g_gdn_fuse_tail_norm_override{-1};
 bool gdn_fuse_tail_norm_enabled() {
     const int ov = g_gdn_fuse_tail_norm_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_GDN_FUSE_TAIL_NORM");
+    const char* env = EXTENSA_ENV("EXTENSA_GDN_FUSE_TAIL_NORM");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -3733,7 +3758,12 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
                               bool write_state,
                               float* raw_out_scratch_dev,
                               uint32_t branch_split,
-                              TreeSpecDesc tree) {
+                              TreeSpecDesc tree,
+                              uint8_t* q8_out,
+                              int32_t* q8_sum16,
+                              float* q8_sc,
+                              bool* q8_written) {
+    if (q8_written != nullptr) *q8_written = false;
     if (batch == 0u || h_v == 0u) return true;
     auto cs = static_cast<cudaStream_t>(stream);
     const bool apply_norm_gate = (out_dev != nullptr && z_dev != nullptr && gamma_dev != nullptr);
@@ -3786,7 +3816,7 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
     }
     if (apply_norm_gate) {
         return launch_gdn_out_norm_gate("gdn_out_norm_gate_f16", raw_dst, z_dev, gamma_dev, out_dev,
-                                        h_v, 128u, eps, batch, cs, err);
+                                        h_v, 128u, eps, batch, cs, err, q8_out, q8_sum16, q8_sc, q8_written);
     }
     return true;
 }
@@ -3798,7 +3828,7 @@ std::atomic<int> g_gdn_deferred_fold_override{-1};
 bool gdn_deferred_fold_enabled() {
     const int ov = g_gdn_deferred_fold_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_GDN_DEFERRED_FOLD");
+    const char* env = EXTENSA_ENV("EXTENSA_GDN_DEFERRED_FOLD");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -4092,7 +4122,7 @@ bool gdn_out_norm_gate_f16in_bf16z_to_fp8(const uint16_t* attn_f16_dev,
 }
 
 bool gdn_wy_use_legacy() {
-    const char* env = std::getenv("EXTENSA_GDN_WY_LEGACY");
+    const char* env = EXTENSA_ENV("EXTENSA_GDN_WY_LEGACY");
     return env != nullptr && env[0] == '1' && env[1] == '\0';
 }
 

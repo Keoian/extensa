@@ -390,7 +390,7 @@ bool SpecCostModel::linear_cost_enabled() {
 }
 
 bool SpecCostModel::enabled() {
-    const char* env = std::getenv("EXTENSA_SPEC_COST_MODEL");
+    const char* env = EXTENSA_ENV("EXTENSA_SPEC_COST_MODEL");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -564,7 +564,7 @@ void SpecCostModel::observe_round(uint32_t W_verified,
 }
 
 bool ReAnchorState::enabled() {
-    const char* env = std::getenv("EXTENSA_DFLASH_REANCHOR");
+    const char* env = EXTENSA_ENV("EXTENSA_DFLASH_REANCHOR");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -572,7 +572,7 @@ bool ReAnchorState::enabled() {
 }
 
 bool SamSkipController::env_enabled() {
-    const char* env = std::getenv("EXTENSA_SAM_SKIP_DRAFT");
+    const char* env = EXTENSA_ENV("EXTENSA_SAM_SKIP_DRAFT");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -580,7 +580,7 @@ bool SamSkipController::env_enabled() {
 }
 
 uint32_t SamSkipController::env_min_match() {
-    const char* env = std::getenv("EXTENSA_SAM_SKIP_MIN_MATCH");
+    const char* env = EXTENSA_ENV("EXTENSA_SAM_SKIP_MIN_MATCH");
     if (env != nullptr && env[0] != '\0') {
         const int v = std::atoi(env);
         return static_cast<uint32_t>(std::clamp(v, 3, 64));
@@ -589,7 +589,7 @@ uint32_t SamSkipController::env_min_match() {
 }
 
 bool SamSkipController::env_min_match_explicit() {
-    const char* env = std::getenv("EXTENSA_SAM_SKIP_MIN_MATCH");
+    const char* env = EXTENSA_ENV("EXTENSA_SAM_SKIP_MIN_MATCH");
     return (env != nullptr && env[0] != '\0');
 }
 
@@ -710,7 +710,7 @@ void SamSkipController::tick_dflash_round() {
 }
 
 bool df2_fast_enabled() {
-    const char* env = std::getenv("EXTENSA_DF2_FAST");
+    const char* env = EXTENSA_ENV("EXTENSA_DF2_FAST");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -719,7 +719,7 @@ bool df2_fast_enabled() {
 
 bool df2_nvfp4_all_enabled() {
     if (!df2_fast_enabled()) return false;
-    const char* env = std::getenv("EXTENSA_DF2_NVFP4_ALL");
+    const char* env = EXTENSA_ENV("EXTENSA_DF2_NVFP4_ALL");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -728,7 +728,7 @@ bool df2_nvfp4_all_enabled() {
 
 bool df2_hi4_lmhead_enabled() {
     if (!df2_fast_enabled()) return false;
-    const char* env = std::getenv("EXTENSA_DF2_HI4_LMHEAD");
+    const char* env = EXTENSA_ENV("EXTENSA_DF2_HI4_LMHEAD");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -736,7 +736,7 @@ bool df2_hi4_lmhead_enabled() {
 }
 
 bool df2_specvocab_enabled() {
-    const char* env = std::getenv("EXTENSA_DF2_SPECVOCAB");
+    const char* env = EXTENSA_ENV("EXTENSA_DF2_SPECVOCAB");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -744,7 +744,7 @@ bool df2_specvocab_enabled() {
 }
 
 bool decode_fuse_v2_enabled() {
-    const char* env = std::getenv("EXTENSA_DECODE_FUSE_V2");
+    const char* env = EXTENSA_ENV("EXTENSA_DECODE_FUSE_V2");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -752,7 +752,7 @@ bool decode_fuse_v2_enabled() {
 }
 
 bool causal_alpha_fix_enabled() {
-    const char* env = std::getenv("EXTENSA_CAUSAL_ALPHA_FIX");
+    const char* env = EXTENSA_ENV("EXTENSA_CAUSAL_ALPHA_FIX");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -760,7 +760,7 @@ bool causal_alpha_fix_enabled() {
 }
 
 bool no_det_branch_b_stoch_enabled() {
-    const char* env = std::getenv("EXTENSA_NO_DET_BRANCH_B_STOCH");
+    const char* env = EXTENSA_ENV("EXTENSA_NO_DET_BRANCH_B_STOCH");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -768,7 +768,7 @@ bool no_det_branch_b_stoch_enabled() {
 }
 
 bool dual_shaping_ema_enabled() {
-    const char* env = std::getenv("EXTENSA_DUAL_SHAPING_EMA");
+    const char* env = EXTENSA_ENV("EXTENSA_DUAL_SHAPING_EMA");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -776,7 +776,7 @@ bool dual_shaping_ema_enabled() {
 }
 
 bool suffix_stoch_guard_enabled() {
-    const char* env = std::getenv("EXTENSA_SUFFIX_STOCH_GUARD");
+    const char* env = EXTENSA_ENV("EXTENSA_SUFFIX_STOCH_GUARD");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -784,7 +784,7 @@ bool suffix_stoch_guard_enabled() {
 }
 
 bool ple_early_submit_enabled() {
-    const char* env = std::getenv("EXTENSA_PLE_EARLY_SUBMIT");
+    const char* env = EXTENSA_ENV("EXTENSA_PLE_EARLY_SUBMIT");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -827,6 +827,8 @@ struct DraftKTrace {
 DraftKTrace g_dk{};
 }  // namespace
 
+void round_trace_xmark(int i);  // engine_decode.cpp (EXTENSA_ROUND_TRACE X line)
+
 void dflash2_draft_ktrace_dump(FILE* f, void* base_ev) {
     if (f == nullptr || g_dk.last == nullptr) return;
     std::fputs("\nJ", f);
@@ -864,6 +866,10 @@ void DFlash2Drafter::release() {
         if (g.exec) cuda_graph_exec_destroy(g.exec);
     }
     draft_graphs_.clear();
+    if (ev_graph_done_ != nullptr) {
+        cuda_event_destroy(ev_graph_done_);
+        ev_graph_done_ = nullptr;
+    }
     mask_init_emb_key_ = nullptr;
     d_sp_logits_ = nullptr;
     if (h_pinned_) {
@@ -2121,13 +2127,26 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         graph_exec = exec;
     }
 
+    round_trace_xmark(6);
     if (!cuda_graph_launch(graph_exec, stream, err)) return false;
+    round_trace_xmark(7);
     if (g_dk.enabled()) {
         for (const auto& pe : g_dk.per_exec) {
             if (pe.first == graph_exec) g_dk.last = &pe.second;
         }
     }
-    if (!cuda_stream_sync(stream, err)) return false;
+    if (wait_hook_fn_ != nullptr) {
+        // Wait for the draft graph itself, not for what the hook queues on the stream after it (the expert-map
+        // upload): that work runs while the host prepares the verify, ahead of the verify kernels as before.
+        if (ev_graph_done_ == nullptr && !cuda_event_create_disable_timing(ev_graph_done_, err)) return false;
+        if (!cuda_event_record(ev_graph_done_, stream, err)) return false;
+        wait_hook_fn_(wait_hook_ctx_);
+        round_trace_xmark(19);
+        if (!cuda_event_sync(ev_graph_done_, err)) return false;
+    } else if (!cuda_stream_sync(stream, err)) {
+        return false;
+    }
+    round_trace_xmark(8);
     if (ops::debug_exact_check_enabled()) {
         static uint32_t n_chk = 0u;
         if ((++n_chk & 63u) == 0u) {
