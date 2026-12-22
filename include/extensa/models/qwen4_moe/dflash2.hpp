@@ -463,6 +463,7 @@ private:
     DFlash2Config cfg_{};
     WaitHookFn wait_hook_fn_{nullptr};
     void* wait_hook_ctx_{nullptr};
+    void* ev_graph_done_{nullptr};  // draft() with a wait hook: recorded after the graph, synced instead of the stream
     bool loaded_{false};
     bool nvfp4_all_active_{false};
     double load_sec_{0.0};

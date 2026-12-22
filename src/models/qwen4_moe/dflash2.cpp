@@ -866,6 +866,10 @@ void DFlash2Drafter::release() {
         if (g.exec) cuda_graph_exec_destroy(g.exec);
     }
     draft_graphs_.clear();
+    if (ev_graph_done_ != nullptr) {
+        cuda_event_destroy(ev_graph_done_);
+        ev_graph_done_ = nullptr;
+    }
     mask_init_emb_key_ = nullptr;
     d_sp_logits_ = nullptr;
     if (h_pinned_) {
@@ -2132,10 +2136,16 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         }
     }
     if (wait_hook_fn_ != nullptr) {
+        // Wait for the draft graph itself, not for what the hook queues on the stream after it (the expert-map
+        // upload): that work runs while the host prepares the verify, ahead of the verify kernels as before.
+        if (ev_graph_done_ == nullptr && !cuda_event_create_disable_timing(ev_graph_done_, err)) return false;
+        if (!cuda_event_record(ev_graph_done_, stream, err)) return false;
         wait_hook_fn_(wait_hook_ctx_);
         round_trace_xmark(19);
+        if (!cuda_event_sync(ev_graph_done_, err)) return false;
+    } else if (!cuda_stream_sync(stream, err)) {
+        return false;
     }
-    if (!cuda_stream_sync(stream, err)) return false;
     round_trace_xmark(8);
     if (ops::debug_exact_check_enabled()) {
         static uint32_t n_chk = 0u;
