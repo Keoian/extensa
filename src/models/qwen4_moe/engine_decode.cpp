@@ -72,6 +72,16 @@ struct PendingMoeCombine {
 
 thread_local PendingMoeCombine tl_pending_moe_combine{};
 
+// EXTENSA_FUSED_COMBINE=0: keep the two-launch MoE combine (add_gated_shared_batch + post-residual RMSNorm) even
+// under EXTENSA_DECODE_FUSE_V2. Both forms give byte-identical R / xn (unit check phase14b_decode_fuse_v2).
+bool fused_moe_combine_enabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_FUSED_COMBINE");
+        return !(env != nullptr && env[0] == '0');
+    }();
+    return on;
+}
+
 // EXTENSA_SPLIT_TRACE=<file>: per verify layer, host timings + routing (hit/miss experts), and per round the
 // GPU-side gaps from three events per layer (A = router D2H done, B = GPU hits enqueued, C = CPU result ready).
 struct SplitTrace {
@@ -3174,8 +3184,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
 
         // Batched MoE (grouped GPU hits + grouped CPU misses)
-        const bool defer_combine = (fuse_v2 && !(profile_ && verify_mode));
-        tl_pending_moe_combine = PendingMoeCombine{this, 0u, 0u, defer_combine, false};
+        const bool defer_combine = (fuse_v2 && fused_moe_combine_enabled() && !(profile_ && verify_mode));
+        tl_pending_moe_combine = PendingMoeCombine{};
+        tl_pending_moe_combine.owner = this;
+        tl_pending_moe_combine.defer_combine = defer_combine;
         prof_start();
         if (!resolve_and_run_moe_batch(l, batch, err, verify_mode, use_decode_graph, (!blas_.is_sm61() && batch <= 8u))) return false;
         prof_end(stats_.prof_moe_gpu_ms);
@@ -3202,6 +3214,47 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             } else {
                 attn_xn_ready = false;
             }
+            // EXTENSA_EXACT_CHECK=1: the two-launch combine (as with EXTENSA_FUSED_COMBINE=0) on copies of R and the
+            // routed sum; R and xn compared word by word with the fused kernel's output below.
+            float* sh_R = nullptr;
+            float* sh_xn = nullptr;
+            if (ops::debug_exact_check_enabled() && batch <= 8u) {
+                static uint8_t* sh = nullptr;
+                static bool sh_tried = false;
+                if (!sh_tried) {
+                    sh_tried = true;
+                    sh = static_cast<uint8_t*>(ops::debug_pool_alloc(576u << 10));
+                }
+                if (sh != nullptr) {
+                    sh_R = reinterpret_cast<float*>(sh);
+                    float* sh_bo = reinterpret_cast<float*>(sh + (256u << 10));
+                    sh_xn = reinterpret_cast<float*>(sh + (320u << 10));
+                    const uint64_t r_bytes = static_cast<uint64_t>(batch) * S::kHcCount * S::kHiddenSize * sizeof(float);
+                    const uint64_t b_bytes = static_cast<uint64_t>(batch) * S::kHiddenSize * sizeof(float);
+                    if (!cuda_copy_d2d_async(sh_R, d_b_R_, r_bytes, stream_, err)) return false;
+                    if (!cuda_copy_d2d_async(sh_bo, d_b_block_out_, b_bytes, stream_, err)) return false;
+                    if (comb.has_cpu_mask != 0u && comb.cpu_out_f16) {
+                        if (!kernels::add_gated_shared_batch_f16_cpu(sh_bo, d_b_tmp2048_, d_b_small_b_,
+                                                                     reinterpret_cast<const uint16_t*>(d_b_tmp8192_),
+                                                                     comb.has_gpu_mask, comb.has_cpu_mask, S::kHiddenSize,
+                                                                     batch, stream_, err))
+                            return false;
+                    } else if (!kernels::add_gated_shared_batch(sh_bo, d_b_tmp2048_, d_b_small_b_,
+                                                                comb.has_cpu_mask ? d_b_tmp8192_ : nullptr,
+                                                                comb.has_gpu_mask, comb.has_cpu_mask, S::kHiddenSize,
+                                                                batch, stream_, err)) {
+                        return false;
+                    }
+                    if (next_gamma != nullptr) {
+                        if (!kernels::gr_post_residual_rmsnorm(sh_R, sh_bo, d_b_hc_inject_, next_gamma, sh_xn,
+                                                               S::kHiddenSize, S::kHcCount, eps, stream_, err, batch))
+                            return false;
+                    } else if (!kernels::gr_post_residual(sh_R, sh_bo, d_b_hc_inject_, S::kHiddenSize, S::kHcCount,
+                                                          stream_, err, batch)) {
+                        return false;
+                    }
+                }
+            }
             if (!dflash2_kernels::moe_combine_post_residual_rmsnorm(
                     d_b_R_, d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
                     comb.has_cpu_mask ? static_cast<const void*>(d_b_tmp8192_) : nullptr,
@@ -3209,6 +3262,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                     next_gamma, next_gamma ? d_b_xn_ : nullptr,
                     S::kHiddenSize, S::kHcCount, eps, batch, stream_, err, comb.cpu_out_f16)) {
                 return false;
+            }
+            if (sh_R != nullptr) {
+                const uint32_t r_words = batch * S::kHcCount * S::kHiddenSize;
+                ops::debug_cmp_words(sh_R, d_b_R_, r_words, stream_);
+                if (next_gamma != nullptr) ops::debug_cmp_words(sh_xn, d_b_xn_, r_words, stream_);
             }
         } else if (l + 1u < S::kNumLayers && (l + 1u) != S::kPleLayerIndex) {
             if (!kernels::gr_post_residual_rmsnorm(d_b_R_, d_b_block_out_, d_b_hc_inject_,
