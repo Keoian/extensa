@@ -1168,11 +1168,11 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     const bool overlap_q8 = (!q8_folded && !pre_moe_graphed && overlap_q8_router_enabled() && !all_vram && use_gpu_q8_f16 &&
                              verify_mode && !join_prof && copy_stream_ != nullptr &&
                              ev_pre_h2d_ != nullptr && ev_pcie_dma_done_ != nullptr);
-    // EXTENSA_Q8_STREAM (default on): the overlapped quantize + D2H go to q8_stream_, so they never queue behind
-    // promotion copies on copy_stream_ (one copy engine per direction; the D2H no longer waits for H2D promotions).
+    // EXTENSA_Q8_STREAM=1 (opt-in): the overlapped quantize + D2H go to q8_stream_, so they never queue behind
+    // promotion copies on copy_stream_. Off by default: live A/B step +1.4-1.9% at 1K-128K with the promo stream.
     static const bool q8_stream_on = []() {
         const char* e = std::getenv("EXTENSA_Q8_STREAM");
-        return !(e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
+        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
     }();
     const bool use_q8_stream = q8_stream_on && q8_stream_ != nullptr && ev_q8_done_ != nullptr;
     void* const q8s = use_q8_stream ? q8_stream_ : copy_stream_;

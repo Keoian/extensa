@@ -950,11 +950,11 @@ private:
     void* stream_{nullptr};
     void* copy_stream_{nullptr};
     void* commit_stream_{nullptr};
-    // EXTENSA_Q8_STREAM: the CPU-expert activation quantize + D2H on their own stream (not behind promotion copies on
+    // EXTENSA_Q8_STREAM=1 (opt-in): the CPU-expert activation quantize + D2H on their own stream (not behind promotion copies on
     // copy_stream_), completion in ev_q8_done_.
     void* q8_stream_{nullptr};
     void* ev_q8_done_{nullptr};
-    // EXTENSA_PROMO_STREAM: background LRFU promotion copies (planner, head and layer-gated) on their own stream, so the
+    // EXTENSA_PROMO_STREAM=1 (opt-in): background LRFU promotion copies (planner, head and layer-gated) on their own stream, so the
     // PCIe-split miss copies on copy_stream_ do not queue behind them. promo_cs() is the stream they use.
     void* promo_stream_{nullptr};
     void* promo_cs() const { return promo_stream_ != nullptr ? promo_stream_ : copy_stream_; }

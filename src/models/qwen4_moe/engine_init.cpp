@@ -315,8 +315,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (!cuda_stream_create(q8_stream_, err)) return false;
     if (!cuda_event_create_disable_timing(ev_q8_done_, err)) return false;
     {
-        const char* e = std::getenv("EXTENSA_PROMO_STREAM");
-        if (!(e != nullptr && e[0] != '\0' && std::atoi(e) == 0)) {
+        const char* e = std::getenv("EXTENSA_PROMO_STREAM");  // opt-in (see EXTENSA_Q8_STREAM)
+        if (e != nullptr && e[0] != '\0' && std::atoi(e) != 0) {
             if (!cuda_stream_create(promo_stream_, err)) return false;
         }
     }
