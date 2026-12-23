@@ -192,6 +192,7 @@ struct RoundTrace {
     double ple_io0{0.0};
     uint32_t umiss{0}, lmiss{0};
     std::string pend;
+    std::string cline;   // window diagnostic "C" line (see EXTENSA_SPEC_W_CYCLE), emitted before the X line
     bool active{false};  // inside a speculative round
     // X line (host sub-marks, us from round entry; -1 = not reached): x[0] = previous round end -> this call,
     // x[1] = call entry -> round start (trace harvest), x[2..] = marks inside the round (see xmark calls).
@@ -258,6 +259,8 @@ struct RoundTrace {
             for (auto& r : recK) r = 0u;
             return;
         }
+        if (!cline.empty()) std::fputs(cline.c_str(), f);
+        cline.clear();
         std::fputs(pend.c_str(), f);
         if (recf[kD0]) {
             for (int i = 1; i < kNumFixed; ++i) {
@@ -297,6 +300,43 @@ struct RoundTrace {
     }
 };
 RoundTrace g_round_trace{};
+
+// EXTENSA_SPEC_W_CYCLE=<w1,w2,...> (diagnostic, off by default): from DFlash2 round EXTENSA_SPEC_W_CYCLE_START (engine
+// round counter, default 0) on, every plain DFlash2 round verifies exactly the next window of the list (capped at the
+// block), without Branch B or a tree, so one run measures the round cost of each W at one context. Rounds in
+// [EXTENSA_SPEC_W_FULL_START, EXTENSA_SPEC_W_CYCLE_START) verify the full block (acceptance labels for replay).
+// Output stays exact (only the window changes); acceptance and speed are not representative. Pair with
+// EXTENSA_ROUND_TRACE (C lines) and EXTENSA_SPEC_TRACE (per-slot draft probabilities) for an offline replay.
+struct SpecWCycle {
+    uint32_t w[16]{};
+    uint32_t n{0u};
+    uint64_t start{0u};
+    uint64_t full_start{~0ull};
+};
+const SpecWCycle& spec_w_cycle() {
+    static const SpecWCycle c = [] {
+        SpecWCycle r{};
+        const char* e = std::getenv("EXTENSA_SPEC_W_CYCLE");
+        if (e == nullptr || e[0] == '\0') return r;
+        const char* q = e;
+        while (*q != '\0' && r.n < 16u) {
+            char* end = nullptr;
+            const long v = std::strtol(q, &end, 10);
+            if (end == q) break;
+            if (v >= 2 && v <= 16) r.w[r.n++] = static_cast<uint32_t>(v);
+            q = (*end == ',') ? end + 1 : end;
+            if (*end != ',') break;
+        }
+        if (const char* s0 = std::getenv("EXTENSA_SPEC_W_CYCLE_START"); s0 != nullptr && s0[0] != '\0') {
+            r.start = static_cast<uint64_t>(std::max(0L, std::strtol(s0, nullptr, 10)));
+        }
+        if (const char* s1 = std::getenv("EXTENSA_SPEC_W_FULL_START"); s1 != nullptr && s1[0] != '\0') {
+            r.full_start = static_cast<uint64_t>(std::max(0L, std::strtol(s1, nullptr, 10)));
+        }
+        return r;
+    }();
+    return c;
+}
 
 // EXTENSA_TAIL_TRACE=<file> (diagnostic, off by default): a background thread writes, every 2 s, the time (us since the
 // round trace base), resident 4 KiB pages of the pageable expert-arena tail (QueryWorkingSetEx), tail pages, process
@@ -3688,6 +3728,9 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     uint32_t sam_alt_len = 0u;
     uint32_t V = max_V;
     uint32_t trace_v_rule = 0u;  // EXTENSA_SPEC_TRACE: window the active rule chose
+    bool w_cycle_round = false;  // EXTENSA_SPEC_W_CYCLE forced this round's window
+    int w_cycle_kind = 0;        // 1 = cycle window, 2 = full window (EXTENSA_SPEC_W_FULL_START)
+    float diag_lin_t2 = -1.0f, diag_lin_t8 = -1.0f;  // EXTENSA_ROUND_TRACE C line: cost model t(2), t(8) at decision
     float trace_calq[kSpecTraceSlots]{};
     float trace_cm[3]{};
     SpecTraceRound trace_x{};  // EXTENSA_SPEC_TRACE: draft-time extras (tok, ml, top1, ent)
@@ -4157,9 +4200,25 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             V = compute_moe_tail_mask_window(causal_surv_p, V, moe_tail_mask_tau(), /*min_tail_p=*/4u);
         }
         trace_v_rule = V;
+        if (g_round_trace.get() != nullptr) {
+            const auto& cmc = drafter_->cost_model(has_stochastic_draft);
+            diag_lin_t2 = cmc.step_ms_linear(2u);
+            diag_lin_t8 = cmc.step_ms_linear(8u);
+        }
+        if (const SpecWCycle& cyc = spec_w_cycle(); cyc.n > 0u && !constrained_active) {
+            if (stats_.spec_rounds >= cyc.start) {
+                V = std::min<uint32_t>(max_V, cyc.w[(stats_.spec_rounds - cyc.start) % cyc.n]);
+                w_cycle_round = true;
+                w_cycle_kind = 1;
+            } else if (stats_.spec_rounds >= cyc.full_start) {
+                V = max_V;
+                w_cycle_round = true;
+                w_cycle_kind = 2;
+            }
+        }
         g_round_trace.xm(9);
         // EXTENSA_SPEC_TRACE_FULLV=1 (trace collection only): verify the whole block so every slot gets a label.
-        if (SpecTrace::get().full_v() && !constrained_active) V = max_V;
+        if (SpecTrace::get().full_v() && !constrained_active && !w_cycle_round) V = max_V;
         // When JSON grammar is active on free-value spans, pre-prune invalid DFlash2 drafts AND fuse
         // any deterministic schema-forced suffix (e.g. `,"next_key":`) onto the tail of the SAME window!
         if (grammar_active) {
@@ -4215,7 +4274,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const SpecRelaxedConfig spec_rel = spec_relaxed();
     const bool use_stoch_tree = (has_stochastic_draft && gpu_stoch_used &&
                                  (stoch_tree_cfg.tree_enabled != 0u || stoch_tree_cfg.causal_6p2_enabled != 0u) &&
-                                 stoch_tree.n_nodes >= 2u && !ngram_hit && !constrained_active && !has_rep_pen);
+                                 stoch_tree.n_nodes >= 2u && !ngram_hit && !constrained_active && !has_rep_pen &&
+                                 !w_cycle_round);
     TreeSpecDesc active_tree{};
     uint32_t V_A = V;
     int32_t branch_b_ids[kMaxVerifyWindow]{};
@@ -4227,7 +4287,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         }
         V_A = active_tree.n_nodes;
         V_B = 0u;
-    } else if (tree_spec_enabled && !ngram_hit && !has_rep_pen && max_new_tokens >= 2u) {
+    } else if (tree_spec_enabled && !ngram_hit && !has_rep_pen && max_new_tokens >= 2u && !w_cycle_round) {
         const uint32_t max_total_V = std::min<uint32_t>({kMaxLogitsRows, rem_ctx, max_V});
         if (is_greedy && sam_alt_len >= 2u && sam_alt_ids[0] != draft_ids[0] && max_total_V >= 5u) {
             // Hybrid SAM + DFlash2: trim Branch A tail by 1..2 if needed so V_A + V_B <= max_total_V!
@@ -5442,6 +5502,19 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             xl += xb;
         }
         xl += "\n";
+        {
+            // C line: cycle flag, rule window, verified rows (V, V_A, V_B), cost model t(2)/t(8) at decision time,
+            // draft+rollback+commit ms, verify ms, CPU-expert ms, matched drafts, accepted, ngram, stochastic draft,
+            // winning branch (0 = A), tree round. First field: 1 = forced cycle window, 2 = forced full window.
+            char cb[256];
+            const int cn = std::snprintf(cb, sizeof(cb), "C %d %u %u %u %u %.2f %.2f %.3f %.3f %.3f %u %u %d %d %u %d\n",
+                                         w_cycle_kind, trace_v_rule, V, V_A, V_B, diag_lin_t2, diag_lin_t8,
+                                         round_draft_ms + round_rollback_ms + round_commit_ms, round_verify_ms,
+                                         round_cpu_ms, matched_drafts, accepted, ngram_hit ? 1 : 0,
+                                         has_stochastic_draft ? 1 : 0, win_branch,
+                                         active_tree.has_branch() ? 1 : 0);
+            rt.cline.assign(cb, cn > 0 ? static_cast<size_t>(cn) : 0u);
+        }
         rt.pend = xl;
         rt.pend.append(buf, n > 0 ? static_cast<size_t>(n) : 0u);
         rt.pend += " |";
