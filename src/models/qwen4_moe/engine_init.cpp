@@ -193,6 +193,15 @@ void Qwen4Engine::release() {
     if (ev_combine_done_) { cuda_event_destroy(ev_combine_done_); ev_combine_done_ = nullptr; }
     if (ev_promo_wait_) { cuda_event_destroy(ev_promo_wait_); ev_promo_wait_ = nullptr; }
     if (ev_promo_batch_done_) { cuda_event_destroy(ev_promo_batch_done_); ev_promo_batch_done_ = nullptr; }
+    if (ev_promo_gate_) { cuda_event_destroy(ev_promo_gate_); ev_promo_gate_ = nullptr; }
+    if (ev_promo_tail_done_) { cuda_event_destroy(ev_promo_tail_done_); ev_promo_tail_done_ = nullptr; }
+    pending_tail_promos_.clear();
+    if (ev_promo_t0_) { cuda_event_destroy(ev_promo_t0_); ev_promo_t0_ = nullptr; }
+    if (ev_promo_t1_) { cuda_event_destroy(ev_promo_t1_); ev_promo_t1_ = nullptr; }
+    promo_deferred_.clear();
+    promo_deferred_pos_ = 0u;
+    promo_batch_event_pending_ = false;
+    promo_t_pending_ = false;
     if (ev_pcie_dma_done_) { cuda_event_destroy(ev_pcie_dma_done_); ev_pcie_dma_done_ = nullptr; }
     if (ev_commit_fork_) { cuda_event_destroy(ev_commit_fork_); ev_commit_fork_ = nullptr; }
     if (ev_commit_done_) { cuda_event_destroy(ev_commit_done_); ev_commit_done_ = nullptr; }
@@ -308,6 +317,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (!cuda_event_create(ev_combine_done_, err)) return false;
     if (!cuda_event_create(ev_promo_wait_, err)) return false;
     if (!cuda_event_create(ev_promo_batch_done_, err)) return false;
+    if (!cuda_event_create_disable_timing(ev_promo_gate_, err)) return false;
+    if (!cuda_event_create(ev_promo_tail_done_, err)) return false;
+    if (!cuda_event_create(ev_promo_t0_, err)) return false;
+    if (!cuda_event_create(ev_promo_t1_, err)) return false;
     if (!cuda_event_create_disable_timing(ev_pcie_dma_done_, err)) return false;
     if (!cuda_event_create_disable_timing(ev_commit_fork_, err)) return false;
     if (!cuda_event_create_disable_timing(ev_commit_done_, err)) return false;
@@ -951,6 +964,47 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     }
     pending_round_promos_.clear();
     in_place_round_promos_.clear();
+    pending_tail_promos_.clear();
+    promo_deferred_.clear();
+    promo_deferred_pos_ = 0u;
+    promo_batch_event_pending_ = false;
+    // EXTENSA_PROMO_GATE=<k>: layer-gated promotion DMA, at least k copies (default 2) after each verify layer's MoE
+    // combine (0 = off: all copies at the round-end flush, as before). EXTENSA_PROMO_GATE_HEAD=<n> copies still go at
+    // the flush (default 16, run during the draft); the rest are spread evenly up to layer EXTENSA_PROMO_GATE_LAST (31).
+    promo_gate_k_ = 2u;
+    if (const char* v = std::getenv("EXTENSA_PROMO_GATE"); v != nullptr && v[0] != '\0') {
+        const int k = std::atoi(v);
+        if (k >= 0 && k <= 64) promo_gate_k_ = static_cast<uint32_t>(k);
+    }
+    promo_gate_head_ = 16u;
+    if (const char* v = std::getenv("EXTENSA_PROMO_GATE_HEAD"); v != nullptr && v[0] != '\0') {
+        const int k = std::atoi(v);
+        if (k >= 0 && k <= 256) promo_gate_head_ = static_cast<uint32_t>(k);
+    }
+    promo_gate_last_layer_ = 31u;
+    if (const char* v = std::getenv("EXTENSA_PROMO_GATE_LAST"); v != nullptr && v[0] != '\0') {
+        const int k = std::atoi(v);
+        if (k >= 0 && k < static_cast<int>(S::kNumLayers)) promo_gate_last_layer_ = static_cast<uint32_t>(k);
+    }
+    promo_dummy_n_ = 0u;
+    if (const char* v = std::getenv("EXTENSA_PROMO_DUMMY"); v != nullptr && v[0] != '\0') {
+        const int k = std::atoi(v);
+        if (k > 0 && k <= 256) promo_dummy_n_ = static_cast<uint32_t>(k);
+    }
+    promo_dummy_every_ = 1u;
+    if (const char* v = std::getenv("EXTENSA_PROMO_DUMMY_EVERY"); v != nullptr && v[0] != '\0') {
+        const int k = std::atoi(v);
+        if (k >= 1 && k <= 64) promo_dummy_every_ = static_cast<uint32_t>(k);
+    }
+    if (promo_dummy_n_ > 0u && d_promo_dummy_ == nullptr) {
+        void* p = nullptr;
+        std::string derr;
+        if (cuda_malloc_dev(&p, slot_bytes, derr)) {
+            d_promo_dummy_ = static_cast<uint8_t*>(p);
+        } else {
+            promo_dummy_n_ = 0u;
+        }
+    }
     in_place_round_promos_.reserve(64);
 
     if (w_->expert_cache_slots >= S::kTotalExperts && w_->pinned_experts.host_base() != nullptr) {

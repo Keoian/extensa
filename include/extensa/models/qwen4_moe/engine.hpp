@@ -1367,6 +1367,39 @@ private:
     void publish_in_place_promos();
     bool drain_round_promotions(bool blocking, std::string& err);
     bool flush_round_promotions(std::string& err);
+    bool flush_round_promotions_plan(std::string& err);
+
+    // Layer-gated promotion DMA (EXTENSA_PROMO_GATE=<min copies per layer>, default 2, 0 = off): flush issues the first
+    // promo_gate_head_ copies at once (they run during the draft); the rest wait in promo_deferred_ and the verify
+    // issues them (at least promo_gate_k_ per layer) after each layer's MoE combine, when the CPU expert pool has
+    // finished reading DRAM for that layer and the next layer's pre-MoE GPU work runs. Promotions copied at the flush are published when
+    // ev_promo_batch_done_ completes, the deferred ones (pending_tail_promos_) when ev_promo_tail_done_ does.
+    std::vector<PinnedArena::H2DBatchCopy> promo_batch_;     // copies planned by the flush, not yet issued
+    std::vector<PinnedArena::H2DBatchCopy> promo_deferred_;  // copies waiting for a layer gate
+    size_t promo_deferred_pos_{0};
+    std::vector<PendingPromo> pending_tail_promos_;  // promotions whose copy is in promo_deferred_
+    bool promo_batch_event_pending_{false};  // ev_promo_tail_done_ must be recorded after the last deferred copy
+    void* ev_promo_tail_done_{nullptr};
+    uint32_t promo_gate_k_{2u};
+    uint32_t promo_gate_head_{16u};
+    uint32_t promo_gate_last_layer_{31u};
+    void* ev_promo_gate_{nullptr};
+    // EXTENSA_PROMO_DUMMY=<n> (diagnostic): n extra expert copies per round into a scratch VRAM slot, issued like
+    // promotions (same timing and gating); output unchanged. Measures what a promotion costs.
+    uint32_t promo_dummy_n_{0u};
+    uint32_t promo_dummy_seq_{0u};
+    uint32_t promo_dummy_every_{1u};  // EXTENSA_PROMO_DUMMY_EVERY=<m>: dummies on every m-th flush only
+    uint32_t promo_dummy_flush_{0u};
+    uint8_t* d_promo_dummy_{nullptr};
+    // Promotion DMA timing for EXTENSA_ROUND_TRACE (X line: x[28] span us, x[29] real, x[30] dummy copies of the
+    // previous batch, x[31] deferred copies left at the flush, x[18] dummies issued at this flush).
+    void* ev_promo_t0_{nullptr};
+    void* ev_promo_t1_{nullptr};
+    bool promo_t_pending_{false};
+    uint32_t promo_t_real_{0u};
+    uint32_t promo_t_dummy_{0u};
+    uint64_t promo_skip_busy_{0u};  // flushes that found the previous batch still in flight
+    bool promo_submit_gated(uint32_t layer_idx, bool all, std::string& err);
 
     // Direct-mapped in-RAM PLE row cache (default 8 MiB = 65,536 rows x 128 B, runtime power-of-2 1..256 MiB)
     PleCacheLayout ple_cache_layout_{};

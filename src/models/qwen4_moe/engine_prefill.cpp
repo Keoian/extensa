@@ -449,6 +449,7 @@ PrefillMoeSplit plan_prefill_moe_split(const uint32_t* sorted_miss_cnts,
 // Safety net for >4K chunked prefill: streams any deferred low-water tail slots back from host
 // so cancellation / error / fallback / reset exits never leave scratch-overwritten "resident" slots.
 bool Qwen4Engine::flush_deferred_borrowed_slots(std::string& err) {
+    if (promo_deferred_pos_ < promo_deferred_.size() && !promo_submit_gated(0u, /*all=*/true, err)) return false;
     if (deferred_active_slots_ == 0xFFFFFFFFu) return true;
     if (deferred_active_slots_ >= active_expert_slots_) {
         deferred_active_slots_ = 0xFFFFFFFFu;
@@ -3808,6 +3809,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
                                 bool* out_cancelled) {
     if (out_cancelled) *out_cancelled = false;
     if (!ple_anchor_prefetch_wait(err)) return false;
+    if (promo_deferred_pos_ < promo_deferred_.size() && !promo_submit_gated(0u, /*all=*/true, err)) return false;
     auto check_cancelled = [&]() -> bool {
         if (cancel.is_cancelled()) {
             if (out_cancelled) *out_cancelled = true;
@@ -4164,6 +4166,7 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
                                 bool allow_npu) {
     out = VisionEmbeddingBatch{};
     if (images.empty()) return true;
+    if (promo_deferred_pos_ < promo_deferred_.size() && !promo_submit_gated(0u, /*all=*/true, err)) return false;
     if (!vision_.is_available()) {
         err = "this checkpoint does not include Qwen4 vision weights";
         return false;
@@ -4297,6 +4300,7 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
                                            bool* out_cancelled) {
     if (out_cancelled) *out_cancelled = false;
     if (!ple_anchor_prefetch_wait(err)) return false;
+    if (promo_deferred_pos_ < promo_deferred_.size() && !promo_submit_gated(0u, /*all=*/true, err)) return false;
     auto check_cancelled = [&]() -> bool {
         if (cancel.is_cancelled()) {
             if (out_cancelled) *out_cancelled = true;

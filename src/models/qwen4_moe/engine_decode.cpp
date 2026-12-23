@@ -83,16 +83,17 @@ bool fused_moe_combine_enabled() {
 }
 
 // Per-round LRFU decay of the expert residency score, opt-in fast mode (EXTENSA_LRFU_FAST_DECAY=1, default off):
-// 0.97 per round in both states while fewer than EXTENSA_LRFU_FAST_DECAY_SLOTS (default 2048) expert slots are
-// active, i.e. at long context. It raises the VRAM hit rate 2-4 points at 250K-264K with ~1.7x the promotions; the
-// round was 2-5% faster in fixed generate runs but 2-3% slower in live server sessions, so it stays off.
+// 0.97 per round in both states while fewer than EXTENSA_LRFU_FAST_DECAY_SLOTS (default 2600, i.e. 64K+ context on
+// the reference system) expert slots are active. It raises the VRAM hit rate 2-4 points with ~2x the promotions.
+// With the layer-gated promotion DMA (EXTENSA_PROMO_GATE) fixed 128K generate runs were 3.3% faster, but live
+// sessions only 0.6% (64K/128K, ~1.5 se) and it changes which experts run on the CPU, so it stays opt-in (PROMO.md).
 // EXTENSA_LRFU_DECAY / EXTENSA_LRFU_SPIKE_DECAY (0.5, 1] override the fast steady / spike values.
 uint32_t lrfu_fast_decay_max_slots() {
     static const uint32_t v = [] {
         const char* on = std::getenv("EXTENSA_LRFU_FAST_DECAY");
         if (on == nullptr || on[0] != '1') return 0u;
         const char* env = std::getenv("EXTENSA_LRFU_FAST_DECAY_SLOTS");
-        return (env != nullptr && env[0] != '\0') ? static_cast<uint32_t>(std::strtoul(env, nullptr, 10)) : 2048u;
+        return (env != nullptr && env[0] != '\0') ? static_cast<uint32_t>(std::strtoul(env, nullptr, 10)) : 2600u;
     }();
     return v;
 }
@@ -372,6 +373,10 @@ struct ScopedPendingMoeCombineClear {
 }  // namespace
 
 void round_trace_xmark(int i) { g_round_trace.xm(i); }
+bool round_trace_on() { return g_round_trace.on(); }
+void round_trace_xset(int i, double v) {
+    if (g_round_trace.on() && i >= 0 && i < RoundTrace::kNumX) g_round_trace.x[i] = v;
+}
 
 bool Qwen4Engine::run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready) {
     using S = Qwen4A3BShape;
@@ -685,6 +690,7 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
 bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::string& err) {
     using S = Qwen4A3BShape;
     if (!ple_anchor_prefetch_wait(err)) return false;
+    if (promo_deferred_pos_ < promo_deferred_.size() && !promo_submit_gated(0u, /*all=*/true, err)) return false;
     if (pos_ < 0 || static_cast<uint32_t>(pos_) >= max_ctx_) {
         err = "context length exceeded (max_ctx=" + std::to_string(max_ctx_) + ")";
         return false;
@@ -2158,6 +2164,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                 TreeSpecDesc tree) {
     using S = Qwen4A3BShape;
     if (batch == 0) return true;
+    // Layer-gated promotion copies are issued by verify layers only; any other forward issues the rest first.
+    if (!verify_mode && promo_deferred_pos_ < promo_deferred_.size() && !promo_submit_gated(0u, /*all=*/true, err)) {
+        return false;
+    }
     if (batch == 1 && !verify_mode && vision_embs_bf16 == nullptr && d_mrope_pos3d_all == nullptr) {
         return forward_token(token_ids[0], compute_last_logits, err);
     }
@@ -3313,6 +3323,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             attn_xn_ready = false;
         }
         prof_end(stats_.prof_hc_ms);
+        // EXTENSA_PROMO_GATE: issue the next deferred promotion copies now that this layer's CPU experts are done.
+        if (verify_mode && promo_deferred_pos_ < promo_deferred_.size()) {
+            if (!promo_submit_gated(l, /*all=*/false, err)) return false;
+        }
 
         // Fallback tap if target_layer_ids includes the final layer
         if (drafter_ && l + 1u == S::kNumLayers) {
@@ -3323,6 +3337,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
     }
 
+    if (verify_mode && promo_deferred_pos_ < promo_deferred_.size()) {
+        if (!promo_submit_gated(S::kNumLayers - 1u, /*all=*/false, err)) return false;
+    }
     if (verify_mode) {
         // Compute exact Q6_32 lm_head for ALL `batch` verify rows in ONE weight read!
         // Phase 9A: Bit-exact screened lm_head reads ONLY hi4+gs (68% of bytes) and rescores survivors in exact FP16-TC order!
