@@ -3774,6 +3774,115 @@ static void test_phase13b_radix_and_rope() {
     cuda_stream_destroy(stream);
 }
 
+// FUSION (reports/FUSION.md): byte-identical checks of the sm_61 verify fusions against the launches they replace.
+static void test_fusion_sm61_exact() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    std::string err;
+    void* stream = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_stream_create(stream, err), err.c_str());
+    auto fill = [](std::vector<float>& v, uint32_t seed, float sc, float off = 0.0f) {
+        for (size_t i = 0; i < v.size(); ++i) {
+            const uint32_t h = static_cast<uint32_t>((i + 1u) * 2246822519u) ^ (seed * 2654435761u);
+            v[i] = off + (static_cast<float>((h >> 8) & 0xFFFFu) / 32768.0f - 1.0f) * sc;
+        }
+    };
+    auto time_us = [&](auto&& fn, int warmup, int iters) -> double {
+        for (int i = 0; i < warmup; ++i) fn();
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+        void* ev0 = nullptr;
+        void* ev1 = nullptr;
+        EXTENSA_ASSERT_MSG(cuda_event_create(ev0, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_event_create(ev1, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_event_record(ev0, stream, err), err.c_str());
+        for (int i = 0; i < iters; ++i) fn();
+        EXTENSA_ASSERT_MSG(cuda_event_record(ev1, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+        const double ms = cuda_event_elapsed_ms(ev0, ev1);
+        cuda_event_destroy(ev0);
+        cuda_event_destroy(ev1);
+        return (ms * 1000.0) / static_cast<double>(iters);
+    };
+    auto d2h_eq = [&](const void* a, const void* b, size_t bytes) -> bool {
+        std::vector<uint8_t> x(bytes), y(bytes);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(x.data(), a, bytes, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(y.data(), b, bytes, err), err.c_str());
+        return std::memcmp(x.data(), y.data(), bytes) == 0;
+    };
+
+    // 1. EXTENSA_Q8PKT_FOLD: the HC up/mix kernel's interleaved Q8_16 packet vs quantize_f32_to_q8_16_interleaved.
+    {
+        constexpr uint32_t H = 2048u, HC = 4u, LO = 256u;
+        VramArena arena;
+        EXTENSA_ASSERT_MSG(arena.init(64ull << 20, err), err.c_str());
+        auto f32_to_bf16 = [](float f) -> uint16_t {
+            uint32_t u = 0u;
+            std::memcpy(&u, &f, 4);
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            return static_cast<uint16_t>(u >> 16);
+        };
+        std::vector<float> fd(static_cast<size_t>(LO) * H * HC), fu(static_cast<size_t>(H) * HC * LO), h_xn(8u * H * HC);
+        fill(fd, 11u, 0.06f);
+        fill(fu, 12u, 0.06f);
+        fill(h_xn, 13u, 0.8f);
+        for (size_t i = 0; i < 2048u; ++i) h_xn[3u * H * HC + i] = 0.0f;  // an all-zero stream slice (zero groups)
+        std::vector<uint16_t> hd(fd.size()), hu(fu.size());
+        for (size_t i = 0; i < fd.size(); ++i) hd[i] = f32_to_bf16(fd[i]);
+        for (size_t i = 0; i < fu.size(); ++i) hu[i] = f32_to_bf16(fu[i]);
+        auto* d_down_bf16 = static_cast<uint16_t*>(arena.alloc(hd.size() * 2ull, 256));
+        auto* d_up_bf16 = static_cast<uint16_t*>(arena.alloc(hu.size() * 2ull, 256));
+        auto* d_xn = static_cast<float*>(arena.alloc(h_xn.size() * 4ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_down_bf16, hd.data(), hd.size() * 2ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_up_bf16, hu.data(), hu.size() * 2ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_xn, h_xn.data(), h_xn.size() * 4ull, err), err.c_str());
+        ops::Q6Matrix down_q6{};
+        down_q6.rows = LO;
+        down_q6.cols = H * HC;
+        down_q6.blocks = static_cast<uint8_t*>(arena.alloc(down_q6.data_bytes(), 256));
+        down_q6.row_scales = static_cast<float*>(arena.alloc(down_q6.row_scale_bytes(), 256));
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_q6_32(d_down_bf16, down_q6.blocks, down_q6.row_scales, LO, H * HC, err), err.c_str());
+        ops::Fp8Matrix up_fp8{};
+        up_fp8.rows = H * HC;
+        up_fp8.cols = LO;
+        up_fp8.data = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(up_fp8.rows) * up_fp8.cols, 256));
+        up_fp8.row_scales = static_cast<float*>(arena.alloc(up_fp8.rows * sizeof(float), 256));
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_up_bf16, up_fp8.data, up_fp8.row_scales, up_fp8.rows, up_fp8.cols, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        auto* d_partial = static_cast<float*>(arena.alloc(4u * 8u * LO * 4ull, 256));
+        auto* d_mix0 = static_cast<float*>(arena.alloc(8u * H * 4ull, 256));
+        auto* d_mix1 = static_cast<float*>(arena.alloc(8u * H * 4ull, 256));
+        constexpr size_t kPkt = 8u * 128u * 24u;
+        auto* d_pkt0 = static_cast<uint8_t*>(arena.alloc(kPkt, 256));
+        auto* d_pkt1 = static_cast<uint8_t*>(arena.alloc(kPkt, 256));
+        uint32_t n_written = 0u, n_diff = 0u;
+        for (uint32_t B = 1u; B <= 8u; ++B) {
+            const size_t even = static_cast<size_t>(B) * 128u * 8u;
+            const size_t pkt_bytes = even * 2u + static_cast<size_t>(B) * 128u * 8u;
+            EXTENSA_ASSERT_MSG(ops::hc_read_fused_q6_fp8_batch(down_q6, up_fp8, d_xn, d_partial, d_mix0, B, stream, err),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(kernels::quantize_f32_to_q8_16_interleaved(
+                                   d_mix0, reinterpret_cast<int8_t*>(d_pkt0), reinterpret_cast<int8_t*>(d_pkt0 + even),
+                                   reinterpret_cast<int32_t*>(d_pkt0 + 2u * even),
+                                   reinterpret_cast<float*>(d_pkt0 + 2u * even + static_cast<size_t>(B) * 128u * 4u), H, B,
+                                   stream, err), err.c_str());
+            bool written = false;
+            EXTENSA_ASSERT_MSG(ops::hc_read_fused_q6_fp8_batch(down_q6, up_fp8, d_xn, d_partial, d_mix1, B, stream, err,
+                                                               nullptr, nullptr, nullptr, false, d_pkt1, &written),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+            if (!written) continue;
+            ++n_written;
+            if (!d2h_eq(d_mix0, d_mix1, static_cast<size_t>(B) * H * 4ull) || !d2h_eq(d_pkt0, d_pkt1, pkt_bytes)) {
+                ++n_diff;
+                std::printf("[FAIL] q8 packet fold differs: B=%u\n", B);
+            }
+        }
+        EXTENSA_ASSERT(n_diff == 0u);
+        std::printf("[PASS] fusion_hc_upmix_q8pkt_bit_exact (%u of 8 batch sizes folded)\n", n_written);
+    }
+    cuda_stream_destroy(stream);
+}
+
 static void test_phase14b_spec_decode_fuse() {
     using namespace extensa;
     using namespace extensa::ops;
@@ -4642,6 +4751,7 @@ void test_phase3_decode_spec_promo_and_partial_pin() {
     test_phase10_cost_model_and_reanchor();
     test_phase13b_radix_and_rope();
     test_phase14b_spec_decode_fuse();
+    test_fusion_sm61_exact();
 }
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE

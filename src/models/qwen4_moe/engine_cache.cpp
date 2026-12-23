@@ -19,6 +19,9 @@
 
 namespace extensa::models::qwen4_moe {
 
+bool round_trace_on();                   // engine_decode.cpp (EXTENSA_ROUND_TRACE active round)
+void round_trace_xset(int i, double v);  // engine_decode.cpp (EXTENSA_ROUND_TRACE X line value)
+
 bool prefix_logit_cache_enabled() {
     if (const char* env = std::getenv("EXTENSA_PREFIX_LOGIT_CACHE"); env && env[0] != '\0') {
         return !(env[0] == '0' && env[1] == '\0');
@@ -959,7 +962,7 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
 
     // Drain any active promotions first
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
-    if (!cuda_stream_sync(copy_stream_, err)) return false;
+    if (!sync_copy_streams(err)) return false;
     for (auto& ps : promo_ring_) ps.active = false;
 
     lrfu_inv_decay_ = 1.0;
@@ -1262,9 +1265,16 @@ void Qwen4Engine::apply_deferred_round_bookkeeping() {
 
         const float min_victim_sc = cache_full ? heap_min_score() : -1.0f;
         const float legacy_thresh = min_victim_sc * (severe_spike ? 1.02f : 1.05f);
-        constexpr uint32_t kMaxLayerPromoCand = 2u;
-        uint32_t cand_gids[kMaxLayerPromoCand]{};
-        float cand_scores[kMaxLayerPromoCand]{};
+        // EXTENSA_PROMO_LAYER_CAND=<1..8>: promotion candidates queued per layer and round (default 2).
+        static const uint32_t kMaxLayerPromoCand = []() {
+            if (const char* v = std::getenv("EXTENSA_PROMO_LAYER_CAND"); v != nullptr && v[0] != '\0') {
+                const int k = std::atoi(v);
+                if (k >= 1 && k <= 8) return static_cast<uint32_t>(k);
+            }
+            return 2u;
+        }();
+        uint32_t cand_gids[8]{};
+        float cand_scores[8]{};
         uint32_t n_cand = 0u;
 
         for (uint32_t i = 0u; i < log.n_misses; ++i) {
@@ -1401,45 +1411,67 @@ void Qwen4Engine::publish_in_place_promos() {
     in_place_round_promos_.clear();
 }
 
+bool Qwen4Engine::sync_copy_streams(std::string& err) {
+    if (copy_stream_ != nullptr && !cuda_stream_sync(copy_stream_, err)) return false;
+    return promo_stream_ == nullptr || cuda_stream_sync(promo_stream_, err);
+}
+
 bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
     using S = Qwen4A3BShape;
     if (blocking && round_log_has_pending_) {
         apply_deferred_round_bookkeeping();
     }
+    // Layer-gated copies not issued yet (EXTENSA_PROMO_GATE): a blocking drain issues them now; a non-blocking one
+    // leaves their part of the batch (pending_tail_promos_) unpublished until ev_promo_tail_done_ is recorded.
+    if (blocking && promo_deferred_pos_ < promo_deferred_.size()) {
+        if (!promo_submit_gated(0u, /*all=*/true, err)) return false;
+    }
     if (!in_place_round_promos_.empty()) {
-        if (blocking && copy_stream_ != nullptr) {
-            if (!cuda_stream_sync(copy_stream_, err)) return false;
+        if (blocking && promo_cs() != nullptr) {
+            if (!sync_copy_streams(err)) return false;
         }
         publish_in_place_promos();
     }
-    if (pending_round_promos_.empty()) return true;
-    if (blocking) {
-        if (!cuda_event_sync(ev_promo_batch_done_, err)) return false;
-    } else if (!cuda_event_query_ready(ev_promo_batch_done_)) {
-        return true;
-    }
     const bool file_backed = (w_ != nullptr && w_->pinned_experts.is_file_backed());
     const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
-    for (const auto& pp : pending_round_promos_) {
-        if (pp.vram_slot < active_expert_slots_) {
-            slot_to_expert_[pp.vram_slot] = static_cast<int32_t>(pp.expert_gid);
-            expert_to_slot_[pp.expert_gid] = static_cast<int32_t>(pp.vram_slot);
-            if (pp.vram_slot < slot_last_hit_round_.size()) {
-                slot_last_hit_round_[pp.vram_slot] = round_bookkeep_counter_;
-            }
-            heap_push(pp.vram_slot);
-            device_expert_map_dirty_ = true;
-            if (file_backed) {
-                w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * slot_bytes,
-                                                   slot_bytes);
+    auto publish = [&](std::vector<PendingPromo>& list) {
+        for (const auto& pp : list) {
+            if (pp.vram_slot < active_expert_slots_) {
+                slot_to_expert_[pp.vram_slot] = static_cast<int32_t>(pp.expert_gid);
+                expert_to_slot_[pp.expert_gid] = static_cast<int32_t>(pp.vram_slot);
+                if (pp.vram_slot < slot_last_hit_round_.size()) {
+                    slot_last_hit_round_[pp.vram_slot] = round_bookkeep_counter_;
+                }
+                heap_push(pp.vram_slot);
+                device_expert_map_dirty_ = true;
+                if (file_backed) {
+                    w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * slot_bytes,
+                                                       slot_bytes);
+                }
             }
         }
+        list.clear();
+    };
+    if (!pending_round_promos_.empty()) {
+        if (blocking) {
+            if (!cuda_event_sync(ev_promo_batch_done_, err)) return false;
+            publish(pending_round_promos_);
+        } else if (cuda_event_query_ready(ev_promo_batch_done_)) {
+            publish(pending_round_promos_);
+        }
     }
-    pending_round_promos_.clear();
+    if (!pending_tail_promos_.empty() && !promo_batch_event_pending_) {
+        if (blocking) {
+            if (!cuda_event_sync(ev_promo_tail_done_, err)) return false;
+            publish(pending_tail_promos_);
+        } else if (cuda_event_query_ready(ev_promo_tail_done_)) {
+            publish(pending_tail_promos_);
+        }
+    }
     return true;
 }
 
-bool Qwen4Engine::flush_round_promotions(std::string& err) {
+bool Qwen4Engine::flush_round_promotions_plan(std::string& err) {
     using S = Qwen4A3BShape;
     ++rounds_since_prefill_;
     const bool pre_recorded_wait = promo_wait_recorded_;
@@ -1494,7 +1526,7 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         finalize_queue(/*clear_all=*/!cache_policy_v2_);
         return false;
     }
-    if (!pending_round_promos_.empty() || active_expert_slots_ < S::kTopK || !w_ ||
+    if (!pending_round_promos_.empty() || !pending_tail_promos_.empty() || active_expert_slots_ < S::kTopK || !w_ ||
         !w_->expert_cache_vram.base() || !w_->pinned_experts.host_base()) {
         finalize_queue(/*clear_all=*/!cache_policy_v2_);
         return true;
@@ -1633,7 +1665,7 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
             if (!pre_recorded_wait) {
                 if (!cuda_event_record(ev_promo_wait_, stream_, err)) { finalize_queue(true); return false; }
             }
-            if (!cuda_stream_wait_event(copy_stream_, ev_promo_wait_, err)) { finalize_queue(true); return false; }
+            if (!cuda_stream_wait_event(promo_cs(), ev_promo_wait_, err)) { finalize_queue(true); return false; }
             waited_stream = true;
         }
         uint8_t* dst_vram = cache_base + static_cast<uint64_t>(victim) * slot_bytes;
@@ -1646,11 +1678,11 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
                 if (!cuda_event_sync(ps.ev_done, err)) { finalize_queue(true); return false; }
             }
             std::memcpy(ps.h_bounce, host_base + exp_off, slot_bytes);
-            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, slot_bytes, copy_stream_, err)) {
+            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, slot_bytes, promo_cs(), err)) {
                 finalize_queue(true);
                 return false;
             }
-            if (!cuda_event_record(ps.ev_done, copy_stream_, err)) {
+            if (!cuda_event_record(ps.ev_done, promo_cs(), err)) {
                 finalize_queue(true);
                 return false;
             }
@@ -1661,17 +1693,154 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         pending_round_promos_.push_back(PendingPromo{static_cast<uint32_t>(victim), gid});
         ++launched;
     }
-    if (!pinned_batch.empty()) {
-        if (!w_->pinned_experts.copy_h2d_batch_async(pinned_batch.data(), pinned_batch.size(), copy_stream_, err)) {
-            finalize_queue(true);
-            return false;
+    // The pinned copies are issued by flush_round_promotions() (at once, or layer-gated); it also records
+    // ev_promo_batch_done_ after the last one.
+    promo_batch_.insert(promo_batch_.end(), pinned_batch.begin(), pinned_batch.end());
+    stats_.round_promos_launched += launched;
+    finalize_queue(/*clear_all=*/false);
+    return true;
+}
+
+// Issues the copies the planner put in promo_batch_ (plus EXTENSA_PROMO_DUMMY copies). Without EXTENSA_PROMO_GATE all
+// go to promo_cs() now, as before. With it, the first promo_gate_head_ go now (they run during the draft, when the
+// CPU expert pool is idle) and the rest wait in promo_deferred_ for promo_submit_gated() in the next verify.
+bool Qwen4Engine::flush_round_promotions(std::string& err) {
+    promo_batch_.clear();
+    const bool tr = round_trace_on();
+    if (tr) {
+        round_trace_xset(31, static_cast<double>(promo_deferred_.size() - promo_deferred_pos_));
+        if (promo_t_pending_ && cuda_event_query_ready(ev_promo_t1_)) {
+            round_trace_xset(28, static_cast<double>(cuda_event_elapsed_ms(ev_promo_t0_, ev_promo_t1_)) * 1000.0);
+            round_trace_xset(29, static_cast<double>(promo_t_real_));
+            round_trace_xset(30, static_cast<double>(promo_t_dummy_));
+            promo_t_pending_ = false;
         }
     }
-    stats_.round_promos_launched += launched;
-    if (!pending_round_promos_.empty()) {
-        if (!cuda_event_record(ev_promo_batch_done_, copy_stream_, err)) { finalize_queue(true); return false; }
+    const bool deferred_busy = (promo_deferred_pos_ < promo_deferred_.size());
+    const uint64_t launched0 = stats_.round_promos_launched;
+    if (!flush_round_promotions_plan(err)) {
+        promo_batch_.clear();
+        return false;
     }
-    finalize_queue(/*clear_all=*/false);
+    const bool new_batch = (stats_.round_promos_launched != launched0);
+    if (!new_batch && (!pending_round_promos_.empty() || !pending_tail_promos_.empty())) ++promo_skip_busy_;
+    const uint32_t n_real = static_cast<uint32_t>(promo_batch_.size());
+    uint32_t n_dummy = 0u;
+    const bool dummy_round = (promo_dummy_every_ <= 1u) || ((promo_dummy_flush_++ % promo_dummy_every_) == 0u);
+    if (promo_dummy_n_ > 0u && dummy_round && d_promo_dummy_ != nullptr && !deferred_busy && w_ != nullptr &&
+        w_->pinned_experts.host_base() != nullptr) {
+        using S = Qwen4A3BShape;
+        const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
+        for (uint32_t tries = 0u; n_dummy < promo_dummy_n_ && tries < 4u * promo_dummy_n_; ++tries) {
+            const uint32_t gid = static_cast<uint32_t>((static_cast<uint64_t>(promo_dummy_seq_++) * 7919u) % S::kTotalExperts);
+            const uint64_t off = static_cast<uint64_t>(gid) * slot_bytes;
+            if (!w_->pinned_experts.is_range_fully_pinned(off, slot_bytes)) continue;
+            promo_batch_.push_back(PinnedArena::H2DBatchCopy{d_promo_dummy_, off, slot_bytes});
+            ++n_dummy;
+        }
+    }
+    if (tr) round_trace_xset(18, static_cast<double>(n_dummy));
+    const size_t n_all = promo_batch_.size();
+    if (n_all == 0u) {
+        // Only bounce-buffer (pageable tail) promotions, issued by the planner: mark the batch as before.
+        if (new_batch && !pending_round_promos_.empty()) {
+            if (!cuda_event_record(ev_promo_batch_done_, promo_cs(), err)) return false;
+        }
+        return true;
+    }
+    const bool gate_now = (promo_gate_k_ > 0u && static_cast<uint32_t>(std::max<int32_t>(pos_, 0)) >= promo_gate_min_ctx_);
+    const size_t head = gate_now ? std::min<size_t>(promo_gate_head_, n_all) : n_all;
+    if (tr && !promo_t_pending_ && ev_promo_t0_ != nullptr) {
+        if (!cuda_event_record(ev_promo_t0_, promo_cs(), err)) return false;
+        promo_t_pending_ = true;
+        promo_t_real_ = n_real;
+        promo_t_dummy_ = n_dummy;
+    } else {
+        promo_t_pending_ = promo_t_pending_ && tr;
+    }
+    if (head > 0u && !w_->pinned_experts.copy_h2d_batch_async(promo_batch_.data(), head, promo_cs(), err)) {
+        promo_batch_.clear();
+        return false;
+    }
+    if (head < n_all) {
+        promo_deferred_.assign(promo_batch_.begin() + static_cast<std::ptrdiff_t>(head), promo_batch_.end());
+        promo_deferred_pos_ = 0u;
+        if (new_batch && !pending_round_promos_.empty()) {
+            // Promotions whose copy is deferred move to pending_tail_promos_ (published after the last deferred copy);
+            // the rest are published when the copies issued now are done.
+            uint8_t* cache_base = w_->expert_cache_vram.base();
+            const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
+            std::vector<uint8_t> deferred_slot(active_expert_slots_, 0u);
+            for (const auto& c : promo_deferred_) {
+                if (static_cast<uint8_t*>(c.dst_dev) == d_promo_dummy_) continue;
+                const uint64_t slot = static_cast<uint64_t>(static_cast<uint8_t*>(c.dst_dev) - cache_base) / slot_bytes;
+                if (slot < deferred_slot.size()) deferred_slot[slot] = 1u;
+            }
+            size_t wr = 0u;
+            for (size_t i = 0u; i < pending_round_promos_.size(); ++i) {
+                const PendingPromo pp = pending_round_promos_[i];
+                if (pp.vram_slot < deferred_slot.size() && deferred_slot[pp.vram_slot] != 0u) {
+                    pending_tail_promos_.push_back(pp);
+                } else {
+                    pending_round_promos_[wr++] = pp;
+                }
+            }
+            pending_round_promos_.resize(wr);
+            if (!pending_round_promos_.empty()) {
+                if (!cuda_event_record(ev_promo_batch_done_, promo_cs(), err)) return false;
+            }
+            promo_batch_event_pending_ = !pending_tail_promos_.empty();
+        }
+    } else {
+        if (promo_t_pending_ && tr) {
+            if (!cuda_event_record(ev_promo_t1_, promo_cs(), err)) return false;
+        }
+        if (new_batch && !pending_round_promos_.empty()) {
+            if (!cuda_event_record(ev_promo_batch_done_, promo_cs(), err)) return false;
+        }
+    }
+    promo_batch_.clear();
+    return true;
+}
+
+// Issues max(promo_gate_k_, rest spread evenly) deferred promotion copies on promo_cs() after the work queued so far on stream_
+// (called after layer layer_idx's MoE combine, which waits for that layer's CPU experts), or all of them when `all`
+// is set or from layer promo_gate_last_layer_ on. Records ev_promo_tail_done_ after the last one.
+bool Qwen4Engine::promo_submit_gated(uint32_t layer_idx, bool all, std::string& err) {
+    if (promo_deferred_pos_ >= promo_deferred_.size()) return true;
+    const size_t left = promo_deferred_.size() - promo_deferred_pos_;
+    const bool take_all = all || layer_idx >= promo_gate_last_layer_;
+    // At least k per layer, more when needed to spread the rest evenly over the layers up to the last gate layer.
+    const size_t layers_left = (layer_idx < promo_gate_last_layer_) ? (promo_gate_last_layer_ - layer_idx) : 1u;
+    const size_t even = (left + layers_left - 1u) / layers_left;
+    const size_t n = take_all ? left : std::min<size_t>(std::max<size_t>(promo_gate_k_, even), left);
+    if (n == 0u) return true;
+    if (!all) {
+        if (!cuda_event_record(ev_promo_gate_, stream_, err)) return false;
+        if (!cuda_stream_wait_event(promo_cs(), ev_promo_gate_, err)) return false;
+    }
+    if (!w_->pinned_experts.copy_h2d_batch_async(promo_deferred_.data() + promo_deferred_pos_, n, promo_cs(), err)) {
+        return false;
+    }
+    promo_deferred_pos_ += n;
+    // WDDM queues launches in user mode until something submits them; EXTENSA_PROMO_GATE_KICK=0 leaves that to the
+    // next sync on promo_cs().
+    static const bool kick = []() {
+        const char* e = std::getenv("EXTENSA_PROMO_GATE_KICK");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    if (kick && !all) (void) cuda_stream_query_ready(promo_cs());
+    if (promo_deferred_pos_ >= promo_deferred_.size()) {
+        promo_deferred_.clear();
+        promo_deferred_pos_ = 0u;
+        if (promo_t_pending_ && ev_promo_t1_ != nullptr) {
+            if (!cuda_event_record(ev_promo_t1_, promo_cs(), err)) return false;
+        }
+        if (promo_batch_event_pending_) {
+            if (!cuda_event_record(ev_promo_tail_done_, promo_cs(), err)) return false;
+            promo_batch_event_pending_ = false;
+        }
+    }
     return true;
 }
 

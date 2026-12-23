@@ -645,7 +645,9 @@ bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
                                      std::string& err,
                                      const uint16_t* block_inject_bf16,
                                      float* inject_out_dev,
-                                     bool inject_std_order = false);
+                                     bool inject_std_order = false,
+                                     uint8_t* q8pkt16_dev = nullptr,
+                                     bool* q8pkt16_written = nullptr);
 
 // Phase 14A: Composable NVFP4 HC down/up kernel launchers (shared by hc_read_fused_q6_fp8_batch & hc_read_fused_nvfp4_batch).
 bool launch_hc_down_splitk_nvfp4(const Nvfp4Matrix& down,

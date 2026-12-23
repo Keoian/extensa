@@ -25,6 +25,31 @@ namespace extensa::models::qwen4_moe {
 
 namespace {
 
+// EXTENSA_RESIDENCY_DUMP=<file> (diagnostic, off by default): after each prompt-seeded restore of the borrowed
+// expert slots, append "P batch n_slots active_slots" and one "gid prompt_hits pre_blend post_blend resident" line
+// per expert with any nonzero value.
+FILE* residency_dump_file() {
+    static FILE* f = []() -> FILE* {
+        const char* p = std::getenv("EXTENSA_RESIDENCY_DUMP");
+        return (p && p[0]) ? std::fopen(p, "a") : nullptr;
+    }();
+    return f;
+}
+
+void residency_dump(uint32_t batch, uint32_t n_slots, uint32_t active_slots, const std::vector<float>& prompt_hits,
+                    const std::vector<float>& pre, const std::vector<float>& post, const std::vector<int32_t>& e2s) {
+    FILE* f = residency_dump_file();
+    if (f == nullptr) return;
+    std::fprintf(f, "P %u %u %u\n", batch, n_slots, active_slots);
+    for (size_t g = 0; g < post.size(); ++g) {
+        const float pre_g = g < pre.size() ? pre[g] : 0.0f;
+        if (prompt_hits[g] != 0.0f || pre_g != 0.0f || post[g] != 0.0f || e2s[g] >= 0) {
+            std::fprintf(f, "%zu %.0f %.4g %.4g %d\n", g, prompt_hits[g], pre_g, post[g], e2s[g] >= 0 ? 1 : 0);
+        }
+    }
+    std::fflush(f);
+}
+
 // C++20 zero-overhead hook for Phase 13A NVMe cold-KV staging: compiles cleanly standalone on feat/p13b
 // and binds directly to Qwen4Engine::has_nvme_spilled_kv() / stage_nvme_kv_pages() when merged with feat/p13a.
 template <typename EngineT>
@@ -424,6 +449,7 @@ PrefillMoeSplit plan_prefill_moe_split(const uint32_t* sorted_miss_cnts,
 // Safety net for >4K chunked prefill: streams any deferred low-water tail slots back from host
 // so cancellation / error / fallback / reset exits never leave scratch-overwritten "resident" slots.
 bool Qwen4Engine::flush_deferred_borrowed_slots(std::string& err) {
+    if (promo_deferred_pos_ < promo_deferred_.size() && !promo_submit_gated(0u, /*all=*/true, err)) return false;
     if (deferred_active_slots_ == 0xFFFFFFFFu) return true;
     if (deferred_active_slots_ >= active_expert_slots_) {
         deferred_active_slots_ = 0xFFFFFFFFu;
@@ -439,7 +465,7 @@ bool Qwen4Engine::flush_deferred_borrowed_slots(std::string& err) {
     }
     if (!cuda_stream_sync(stream_, err)) return false;
     arm_probe_pending_ = false;  // stream_ synced; ev_arm_start_/end_ free for Stage 57 prefill pacing
-    if (!cuda_stream_sync(copy_stream_, err)) return false;
+    if (!sync_copy_streams(err)) return false;
     for (uint32_t s = deferred_active_slots_; s < active_expert_slots_; ++s) {
         const int32_t gid = slot_to_expert_[s];
         if (gid < 0) continue;
@@ -868,6 +894,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         }
 
         // Normalize prompt hits and blend with normalized warm/prior LRFU scores (bounded, scale-free!)
+        std::vector<float> dump_pre;
+        if (residency_dump_file() != nullptr) dump_pre = expert_lrfu_;
         float p_max = 0.0f;
         float w_max = 0.0f;
         for (uint32_t g = 0; g < S::kTotalExperts; ++g) {
@@ -972,6 +1000,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     return false;
             }
             (void) borrowed_occupied;
+        }
+        if (residency_dump_file() != nullptr) {
+            residency_dump(batch, n_slots, active_slots, prompt_hits, dump_pre, expert_lrfu_, expert_to_slot_);
         }
 
         device_expert_map_dirty_ = true;
@@ -3549,6 +3580,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         if (!blas_.set_workspace(nullptr, 0, err)) return fail();
 
         // Plan prompt-seeded tail slots on host while GPU finishes Layer 39 tail.
+        std::vector<float> dump_pre;
+        if (residency_dump_file() != nullptr) dump_pre = expert_lrfu_;
         float p_max = 0.0f;
         float w_max = 0.0f;
         for (uint32_t g = 0; g < S::kTotalExperts; ++g) {
@@ -3630,6 +3663,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             for (uint32_t i = 0u; i < want_top && active_slots + i < n_slots; ++i) {
                 push_slot_copy(active_slots + i, cand_nonres[i]);
             }
+        }
+        if (residency_dump_file() != nullptr) {
+            residency_dump(batch, n_slots, active_slots, prompt_hits, dump_pre, expert_lrfu_, expert_to_slot_);
         }
         deferred_active_slots_ = 0xFFFFFFFFu;
         device_expert_map_dirty_ = true;
@@ -3773,6 +3809,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
                                 bool* out_cancelled) {
     if (out_cancelled) *out_cancelled = false;
     if (!ple_anchor_prefetch_wait(err)) return false;
+    if (promo_deferred_pos_ < promo_deferred_.size() && !promo_submit_gated(0u, /*all=*/true, err)) return false;
     auto check_cancelled = [&]() -> bool {
         if (cancel.is_cancelled()) {
             if (out_cancelled) *out_cancelled = true;
@@ -3786,6 +3823,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         err = "KV cache context limit (" + std::to_string(max_ctx_) + ") exceeded";
         return false;
     }
+    shadow_presync_start(token_ids, count);
 
     // Auto-select full 248K draft vocab for non-ASCII / multilingual prompts, 40960 + dynamic 1024-token supplement otherwise!
     if (drafter_) {
@@ -3879,6 +3917,32 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         off += chunk;
     }
     return true;
+}
+
+void Qwen4Engine::shadow_presync_start(const int32_t* token_ids, uint32_t count) {
+    shadow_presync_join();
+    static const bool on = [] {
+        const char* env = std::getenv("EXTENSA_SHADOW_PRESYNC");
+        return !(env != nullptr && env[0] == '0');
+    }();
+    if (!on || drafter_ == nullptr || w_ == nullptr || w_->model_dir.empty() || !sam_shadow_view_enabled()) return;
+    if (count < 4096u) return;  // short batches: the first-round sync is already cheap
+    const auto* tok = drafter_->ensure_shadow_tokenizer(w_->model_dir);
+    if (tok == nullptr) return;
+    ShadowViewSam* sam = &drafter_->shadow_sam();
+    // The history as it will be after this batch (forward_prefill_gpu appends the tokens at its end).
+    std::vector<int32_t> ids;
+    ids.reserve(history_tokens_.size() + count);
+    ids.assign(history_tokens_.begin(), history_tokens_.end());
+    ids.insert(ids.end(), token_ids, token_ids + count);
+    shadow_presync_thread_ = std::thread([sam, tok, ids = std::move(ids)]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        sam->sync_tokens(ids.data(), ids.size(), [tok](int32_t id) { return tok->decode_token(id); });
+        if (std::getenv("EXTENSA_ROUND_TRACE")) {
+            std::fprintf(stderr, "[extensa] shadow presync %zu tok in %.1f ms\n", ids.size(),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+    });
 }
 
 bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
@@ -4102,6 +4166,7 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
                                 bool allow_npu) {
     out = VisionEmbeddingBatch{};
     if (images.empty()) return true;
+    if (promo_deferred_pos_ < promo_deferred_.size() && !promo_submit_gated(0u, /*all=*/true, err)) return false;
     if (!vision_.is_available()) {
         err = "this checkpoint does not include Qwen4 vision weights";
         return false;
@@ -4235,6 +4300,7 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
                                            bool* out_cancelled) {
     if (out_cancelled) *out_cancelled = false;
     if (!ple_anchor_prefetch_wait(err)) return false;
+    if (promo_deferred_pos_ < promo_deferred_.size() && !promo_submit_gated(0u, /*all=*/true, err)) return false;
     auto check_cancelled = [&]() -> bool {
         if (cancel.is_cancelled()) {
             if (out_cancelled) *out_cancelled = true;
