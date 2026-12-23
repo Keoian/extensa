@@ -809,7 +809,8 @@ private:
     bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready = false);
     bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready = false,
                                    uint16_t* mixed_f16_out = nullptr, bool inject_ready = false,
-                                   bool inject_std_order = false);
+                                   bool inject_std_order = false, uint8_t* q8pkt16_dev = nullptr,
+                                   bool* q8pkt16_written = nullptr);
     bool resolve_and_run_moe(uint32_t layer_idx, std::string& err);
     bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode = false,
                                    bool pre_moe_graphed = false, bool mlp_x_f16_ready = false);
@@ -949,6 +950,15 @@ private:
     void* stream_{nullptr};
     void* copy_stream_{nullptr};
     void* commit_stream_{nullptr};
+    // EXTENSA_Q8_STREAM: the CPU-expert activation quantize + D2H on their own stream (not behind promotion copies on
+    // copy_stream_), completion in ev_q8_done_.
+    void* q8_stream_{nullptr};
+    void* ev_q8_done_{nullptr};
+    // EXTENSA_PROMO_STREAM: background LRFU promotion copies (planner, head and layer-gated) on their own stream, so the
+    // PCIe-split miss copies on copy_stream_ do not queue behind them. promo_cs() is the stream they use.
+    void* promo_stream_{nullptr};
+    void* promo_cs() const { return promo_stream_ != nullptr ? promo_stream_ : copy_stream_; }
+    bool sync_copy_streams(std::string& err);
     void* ev_router_{nullptr};
     void* ev_a_{nullptr};
     void* ev_b_{nullptr};
@@ -1245,6 +1255,9 @@ private:
     const uint8_t** d_b_slot_ptrs_{nullptr}; // 32 x 8
     float* d_b_hit_weights_{nullptr};        // 32 x 8
     uint8_t* d_b_q8_pkt_{nullptr};           // B7: 16 x (128 * 24B) contiguous GPU-quantized Q8_16 D2H packet (48 KB)
+    // EXTENSA_Q8PKT_FOLD: this layer's MLP HC up/mix kernel wrote the Q8_16 packet straight into h_b_q8_pkt_ (mapped),
+    // so resolve_and_run_moe_batch skips the copy_stream_ quantize + D2H (consumed and cleared there).
+    bool q8pkt_folded_{false};
 
     // Persistent pinned host batch buffers (for safe async H2D/D2H during forward_batch)
     int32_t* h_b_ids_{nullptr};            // 32 x 8

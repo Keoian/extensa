@@ -1723,7 +1723,8 @@ hc_up_mix_fp8_sm61_b_kernel(const uint8_t* __restrict__ up_data,
                             const float* __restrict__ up_scales,
                             const float* __restrict__ partial,
                             const float* __restrict__ xn,
-                            float* __restrict__ mixed) {
+                            float* __restrict__ mixed,
+                            uint8_t* __restrict__ q8pkt) {
     constexpr uint32_t kLo = 256u;
     constexpr uint32_t kHidden = 2048u;
     constexpr uint32_t kHc = 4u;
@@ -1804,11 +1805,65 @@ hc_up_mix_fp8_sm61_b_kernel(const uint8_t* __restrict__ up_data,
     }
     __syncthreads();
 
-    if (tid < static_cast<uint32_t>(B) * 16u) {
+    constexpr uint32_t kAct = static_cast<uint32_t>(B) * 16u;
+    if (q8pkt == nullptr) {
+        if (tid < kAct) {
+            const uint32_t b = tid >> 4;
+            const uint32_t loc_d = tid & 15u;
+            mixed[static_cast<size_t>(b) * kHidden + d_tile + loc_d] =
+                0.25f * (s_mix[0][loc_d][b] + s_mix[1][loc_d][b] + s_mix[2][loc_d][b] + s_mix[3][loc_d][b]);
+        }
+        return;
+    }
+    // EXTENSA_Q8PKT_FOLD: also write the CPU-expert activation packet (interleaved Q8_16, the
+    // quantize_f32_to_q8_16_interleaved_kernel layout and arithmetic) for this CTA's 16 columns = group blockIdx.x.
+    // Whole warps run the shuffles (a half-warp = one token's group); the dummy half-warp of odd B writes nothing.
+    if (tid < ((kAct + 31u) & ~31u)) {
         const uint32_t b = tid >> 4;
         const uint32_t loc_d = tid & 15u;
-        mixed[static_cast<size_t>(b) * kHidden + d_tile + loc_d] =
-            0.25f * (s_mix[0][loc_d][b] + s_mix[1][loc_d][b] + s_mix[2][loc_d][b] + s_mix[3][loc_d][b]);
+        const bool act = tid < kAct;
+        float v = 0.0f;
+        if (act) {
+            v = 0.25f * (s_mix[0][loc_d][b] + s_mix[1][loc_d][b] + s_mix[2][loc_d][b] + s_mix[3][loc_d][b]);
+            mixed[static_cast<size_t>(b) * kHidden + d_tile + loc_d] = v;
+        }
+        float amax = fabsf(v);
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 16));
+        }
+        const bool nz = (amax > 1e-30f);
+        const float sc = nz ? (amax / 127.0f) : 0.0f;
+        const float inv = nz ? (127.0f / amax) : 0.0f;
+        const float scaled = fminf(127.0f, fmaxf(-127.0f, v * inv));
+        const int32_t q = __float2int_rn(scaled);
+        int32_t sum_q = q;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            sum_q += __shfl_xor_sync(0xffffffffu, sum_q, off, 16);
+        }
+        if (act) {
+            constexpr uint32_t ng = kHidden >> 4;  // 128 groups; this CTA is group g
+            const uint32_t g = blockIdx.x;
+            const size_t even_bytes = static_cast<size_t>(B) * ng * 8u;
+            int8_t* q_even = reinterpret_cast<int8_t*>(q8pkt);
+            int8_t* q_odd = reinterpret_cast<int8_t*>(q8pkt + even_bytes);
+            int32_t* bias12 = reinterpret_cast<int32_t*>(q8pkt + 2u * even_bytes);
+            float* scales = reinterpret_cast<float*>(q8pkt + 2u * even_bytes + static_cast<size_t>(B) * ng * 4u);
+            const size_t bg = static_cast<size_t>(b) * ng + g;
+            if ((loc_d & 1u) == 0u) {
+                q_even[bg * 8u + (loc_d >> 1)] = static_cast<int8_t>(q);
+            } else {
+                q_odd[bg * 8u + (loc_d >> 1)] = static_cast<int8_t>(q);
+            }
+            if (loc_d == 0u) {
+                const uint32_t base = g & ~7u;
+                const uint32_t slot = (base + 8u > ng) ? g : (base | ((g & 3u) << 1) | ((g >> 2) & 1u));
+                const size_t bs = static_cast<size_t>(b) * ng + slot;
+                bias12[bs] = sum_q * 12;
+                scales[bs] = sc * 0.5f;
+            }
+        }
     }
 }
 
@@ -1821,18 +1876,22 @@ static bool hc_upmix_b_enabled() {
     return on;
 }
 
-static void launch_hc_up_mix_sm61(const uint8_t* up_data, const float* up_scales, const float* partial,
-                                  const float* xn, float* mixed, uint32_t batch, cudaStream_t cs) {
+// q8pkt != nullptr: also write the interleaved Q8_16 packet of `mixed` (returns false when this path cannot, i.e.
+// the runtime-batch kernel is selected; the caller then quantizes as before).
+static bool launch_hc_up_mix_sm61(const uint8_t* up_data, const float* up_scales, const float* partial,
+                                  const float* xn, float* mixed, uint32_t batch, cudaStream_t cs,
+                                  uint8_t* q8pkt = nullptr) {
     if (!hc_upmix_b_enabled() || batch == 0u || batch > 8u) {
         hc_up_mix_fp8_sm61_kernel<<<128u, 128u, 0, cs>>>(up_data, up_scales, partial, xn, mixed, batch);
-        return;
+        return false;
     }
     switch (batch) {
-#define SM61_UPMIX(n) case n: hc_up_mix_fp8_sm61_b_kernel<n><<<128u, 128u, 0, cs>>>(up_data, up_scales, partial, xn, mixed); break;
+#define SM61_UPMIX(n) case n: hc_up_mix_fp8_sm61_b_kernel<n><<<128u, 128u, 0, cs>>>(up_data, up_scales, partial, xn, mixed, q8pkt); break;
         SM61_UPMIX(1) SM61_UPMIX(2) SM61_UPMIX(3) SM61_UPMIX(4) SM61_UPMIX(5) SM61_UPMIX(6) SM61_UPMIX(7) SM61_UPMIX(8)
 #undef SM61_UPMIX
         default: break;
     }
+    return q8pkt != nullptr;
 }
 
 template <int B>
@@ -5502,7 +5561,10 @@ bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
                                      std::string& err,
                                      const uint16_t* block_inject_bf16,
                                      float* inject_out_dev,
-                                     bool inject_std_order) {
+                                     bool inject_std_order,
+                                     uint8_t* q8pkt16_dev,
+                                     bool* q8pkt16_written) {
+    if (q8pkt16_written != nullptr) *q8pkt16_written = false;
     const uint32_t grid_down = (block_inject_bf16 != nullptr && inject_out_dev != nullptr) ? 260u : 256u;
     const uint32_t inj_std = inject_std_order ? 1u : 0u;
     uint8_t* xq8 = nullptr;
@@ -5570,12 +5632,13 @@ bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
         err = std::string("hc_down_q6_sm61 launch: ") + cudaGetErrorString(e);
         return false;
     }
-    launch_hc_up_mix_sm61(up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, batch, cs);
+    const bool q8w = launch_hc_up_mix_sm61(up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, batch, cs, q8pkt16_dev);
     e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("hc_up_mix_fp8_sm61 launch: ") + cudaGetErrorString(e);
         return false;
     }
+    if (q8pkt16_written != nullptr) *q8pkt16_written = q8w;
     return true;
 }
 

@@ -465,7 +465,7 @@ bool Qwen4Engine::flush_deferred_borrowed_slots(std::string& err) {
     }
     if (!cuda_stream_sync(stream_, err)) return false;
     arm_probe_pending_ = false;  // stream_ synced; ev_arm_start_/end_ free for Stage 57 prefill pacing
-    if (!cuda_stream_sync(copy_stream_, err)) return false;
+    if (!sync_copy_streams(err)) return false;
     for (uint32_t s = deferred_active_slots_; s < active_expert_slots_; ++s) {
         const int32_t gid = slot_to_expert_[s];
         if (gid < 0) continue;

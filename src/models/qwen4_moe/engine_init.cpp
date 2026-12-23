@@ -217,6 +217,9 @@ void Qwen4Engine::release() {
     }
     if (commit_stream_) { cuda_stream_destroy(commit_stream_); commit_stream_ = nullptr; }
     if (copy_stream_) { cuda_stream_destroy(copy_stream_); copy_stream_ = nullptr; }
+    if (q8_stream_) { cuda_stream_destroy(q8_stream_); q8_stream_ = nullptr; }
+    if (promo_stream_) { cuda_stream_destroy(promo_stream_); promo_stream_ = nullptr; }
+    if (ev_q8_done_) { cuda_event_destroy(ev_q8_done_); ev_q8_done_ = nullptr; }
     if (stream_) {
         std::string ignore_err;
         (void) reset_stream_l2_persist_window(stream_, ignore_err);
@@ -309,6 +312,14 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (!cuda_stream_create(stream_, err)) return false;
     if (!cuda_stream_create(copy_stream_, err)) return false;
     if (!cuda_stream_create(commit_stream_, err)) return false;
+    if (!cuda_stream_create(q8_stream_, err)) return false;
+    if (!cuda_event_create_disable_timing(ev_q8_done_, err)) return false;
+    {
+        const char* e = std::getenv("EXTENSA_PROMO_STREAM");
+        if (!(e != nullptr && e[0] != '\0' && std::atoi(e) == 0)) {
+            if (!cuda_stream_create(promo_stream_, err)) return false;
+        }
+    }
     if (!cuda_event_create(ev_router_, err)) return false;
     if (!cuda_event_create(ev_a_, err)) return false;
     if (!cuda_event_create(ev_b_, err)) return false;
@@ -1676,7 +1687,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
     // Drain any in-flight overlapped state commit & LRFU promotions before mutating KV pages or tail expert slots!
     if (!sync_commit_stream(err)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
-    if (!cuda_stream_sync(copy_stream_, err)) return false;
+    if (!sync_copy_streams(err)) return false;
     for (auto& ps : promo_ring_) {
         if (ps.active) {
             if (ps.vram_slot < active_expert_slots_) {

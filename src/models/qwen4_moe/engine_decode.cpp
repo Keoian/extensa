@@ -979,7 +979,10 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
 }
 
 bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready,
-                                            uint16_t* mixed_f16_out, bool inject_ready, bool inject_std_order) {
+                                            uint16_t* mixed_f16_out, bool inject_ready, bool inject_std_order,
+                                            uint8_t* q8pkt16_dev, bool* q8pkt16_written) {
+    if (q8pkt16_written != nullptr) *q8pkt16_written = false;
+    if (batch > 8u) q8pkt16_dev = nullptr;
     using S = Qwen4A3BShape;
     const float eps = w_->config.rms_norm_eps;
     if (!xn_ready) {
@@ -1000,7 +1003,7 @@ bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t
                                              do_inject ? hc.block_inject : nullptr,
                                              do_inject ? (d_b_hc_inject_ + static_cast<size_t>(off) * S::kHcCount) : nullptr,
                                              (mixed_f16_out != nullptr) ? (mixed_f16_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
-                                             do_inject && inject_std_order)) {
+                                             do_inject && inject_std_order, q8pkt16_dev, q8pkt16_written)) {
             return false;
         }
     }
@@ -1158,10 +1161,23 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     const size_t inter_q8_bytes = ((static_cast<size_t>(batch) * S::kTopK * S::kMoeInter) + 255ull) & ~255ull;
     auto* d_inter_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_b_moe_inter_) + inter_q8_bytes);
 
-    const bool overlap_q8 = (!pre_moe_graphed && overlap_q8_router_enabled() && !all_vram && use_gpu_q8_f16 &&
+    // EXTENSA_Q8PKT_FOLD: the packet is already in h_b_q8_pkt_ (written by this layer's HC up/mix kernel on stream_,
+    // complete once ev_router_ is), so neither the copy_stream_ quantize + D2H nor the stream_ fallback runs.
+    const bool q8_folded = q8pkt_folded_ && !pre_moe_graphed && !all_vram && use_gpu_q8_f16;
+    q8pkt_folded_ = false;
+    const bool overlap_q8 = (!q8_folded && !pre_moe_graphed && overlap_q8_router_enabled() && !all_vram && use_gpu_q8_f16 &&
                              verify_mode && !join_prof && copy_stream_ != nullptr &&
                              ev_pre_h2d_ != nullptr && ev_pcie_dma_done_ != nullptr);
-    const bool fuse_router_q8 = (!pre_moe_graphed && !overlap_q8 && fused_router_plan && !all_vram &&
+    // EXTENSA_Q8_STREAM (default on): the overlapped quantize + D2H go to q8_stream_, so they never queue behind
+    // promotion copies on copy_stream_ (one copy engine per direction; the D2H no longer waits for H2D promotions).
+    static const bool q8_stream_on = []() {
+        const char* e = std::getenv("EXTENSA_Q8_STREAM");
+        return !(e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
+    }();
+    const bool use_q8_stream = q8_stream_on && q8_stream_ != nullptr && ev_q8_done_ != nullptr;
+    void* const q8s = use_q8_stream ? q8_stream_ : copy_stream_;
+    void* const ev_q8 = use_q8_stream ? ev_q8_done_ : ev_pcie_dma_done_;
+    const bool fuse_router_q8 = (!q8_folded && !pre_moe_graphed && !overlap_q8 && fused_router_plan && !all_vram &&
                                  use_gpu_q8_f16 && batch <= 8u && kernels::fuse_router_hc_enabled());
     const bool pack_router_d2h = (!pre_moe_graphed && !fuse_router_q8 && fused_router_plan && batch <= 8u);
     // EXTENSA_ROUTER_MIRROR=0: copy the packed router result to the mapped host buffer with its own kernel (as before).
@@ -1175,18 +1191,18 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         // Wave 2 Raid 2: Overlap Q8 activation quantize + 20 KB D2H on copy_stream_ with router_gate + top8_plan!
         if (overlap_q8) {
             if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
-            if (!cuda_stream_wait_event(copy_stream_, ev_pre_h2d_, err)) return false;
+            if (!cuda_stream_wait_event(q8s, ev_pre_h2d_, err)) return false;
             if (!kernels::quantize_f32_to_q8_16_interleaved(
                     d_b_mixed_,
                     reinterpret_cast<int8_t*>(d_b_q8_pkt_),
                     reinterpret_cast<int8_t*>(d_b_q8_pkt_ + q8_odd_off),
                     reinterpret_cast<int32_t*>(d_b_q8_pkt_ + q8_bias_off),
                     reinterpret_cast<float*>(d_b_q8_pkt_ + q8_scale_off),
-                    S::kHiddenSize, batch, copy_stream_, err)) {
+                    S::kHiddenSize, batch, q8s, err)) {
                 return false;
             }
-            if (!cuda_copy_d2h_async(h_b_q8_pkt_, d_b_q8_pkt_, q8_total_bytes, copy_stream_, err)) return false;
-            if (!cuda_event_record(ev_pcie_dma_done_, copy_stream_, err)) return false;
+            if (!cuda_copy_d2h_async(h_b_q8_pkt_, d_b_q8_pkt_, q8_total_bytes, q8s, err)) return false;
+            if (!cuda_event_record(ev_q8, q8s, err)) return false;
         }
         // 1. Batched Router + top-8 (+ fused device route plan under EXTENSA_DECODE_FUSE_V2=1!) + ONE packed 512 B D2H!
         const uint16_t* router_x_f16 = (mlp_x_f16_ready && !use_sm61_q8) ? d_x_bf16_scratch_ : nullptr;
@@ -1288,7 +1304,22 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             if (!cuda_copy_d2h_async(h_b_ids_, d_b_router_ids_, batch * S::kTopK * sizeof(int32_t), stream_, err)) return false;
             if (!cuda_copy_d2h_async(h_b_weights_, d_b_router_weights_, batch * S::kTopK * sizeof(float), stream_, err)) return false;
         }
-        if (!all_vram && !overlap_q8) {
+        if (q8_folded) {
+            if (ops::debug_exact_check_enabled()) {
+                // EXTENSA_EXACT_CHECK=1: the skipped quantize into d_b_q8_pkt_, compared with the folded host packet.
+                if (!kernels::quantize_f32_to_q8_16_interleaved(
+                        d_b_mixed_,
+                        reinterpret_cast<int8_t*>(d_b_q8_pkt_),
+                        reinterpret_cast<int8_t*>(d_b_q8_pkt_ + q8_odd_off),
+                        reinterpret_cast<int32_t*>(d_b_q8_pkt_ + q8_bias_off),
+                        reinterpret_cast<float*>(d_b_q8_pkt_ + q8_scale_off),
+                        S::kHiddenSize, batch, stream_, err)) {
+                    return false;
+                }
+                ops::debug_cmp_words(d_b_q8_pkt_, pinned_dev(h_b_q8_pkt_), static_cast<uint32_t>(q8_total_bytes / 4u),
+                                     stream_);
+            }
+        } else if (!all_vram && !overlap_q8) {
             if (use_gpu_q8_f16) {
                 if (!fuse_router_q8) {
                     if (!kernels::quantize_f32_to_q8_16_interleaved(
@@ -1632,10 +1663,10 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     if (overlap_q8) {
         if (num_unique_misses > 0) {
             const auto rt_q0 = g_round_trace.on() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            if (!cuda_event_sync(ev_pcie_dma_done_, err)) return false;
+            if (!cuda_event_sync(ev_q8, err)) return false;
             if (g_round_trace.on()) g_round_trace.q8w_us += g_round_trace.since(rt_q0);
         } else {
-            if (!cuda_stream_wait_event(stream_, ev_pcie_dma_done_, err)) return false;
+            if (!cuda_stream_wait_event(stream_, ev_q8, err)) return false;
         }
     }
     if (num_unique_misses > 0) {
@@ -2195,7 +2226,7 @@ bool Qwen4Engine::sync_expert_map_for_verify(bool verify_mode, std::string& err,
         }
         if (any_ring && !allow_block) return true;
         if (any_ring) {
-            if (!cuda_stream_sync(copy_stream_, err)) return false;
+            if (!sync_copy_streams(err)) return false;
             for (auto& ps : promo_ring_) {
                 if (ps.active) {
                     if (ps.vram_slot < active_expert_slots_) {
@@ -3303,9 +3334,23 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (hq8 != nullptr) ops::sm61_q8_prequant_mark(d_b_xn_, batch, S::kHcCount * S::kHiddenSize, 1u);
         }
         if (verify_mode) g_round_trace.kmark(l, 13, stream_);
+        // sm_61 (EXTENSA_Q8PKT_FOLD=1, opt-in): the HC up/mix kernel also writes the CPU-expert Q8_16 activation
+        // packet into the mapped host buffer, so the MoE step needs no copy_stream_ quantize + D2H (same bytes).
+        static const bool q8pkt_fold_on = []() {  // opt-in: +1.8% round time at W6 in the fixed-window A/B
+            const char* e = std::getenv("EXTENSA_Q8PKT_FOLD");
+            return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+        }();
+        uint8_t* q8pkt_dev = (q8pkt_fold_on && verify_mode && blas_.is_sm61() && batch >= 1u && batch <= 8u &&
+                              cache_policy_v2_ && d_pinned_map_ != nullptr && h_b_q8_pkt_ != nullptr &&
+                              d_b_q8_pkt_ != nullptr && overlap_q8_router_enabled())
+                                 ? static_cast<uint8_t*>(pinned_dev(h_b_q8_pkt_))
+                                 : nullptr;
+        bool q8pkt_written = false;
         if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, err, /*xn_ready=*/true, mlp_mixed_f16,
-                                       /*inject_ready=*/fuse_mlp_inj && !mlp_inj_down, /*inject_std_order=*/mlp_inj_down))
+                                       /*inject_ready=*/fuse_mlp_inj && !mlp_inj_down, /*inject_std_order=*/mlp_inj_down,
+                                       q8pkt_dev, &q8pkt_written))
             return false;
+        q8pkt_folded_ = q8pkt_written;
         prof_end(stats_.prof_hc_ms);
         if (verify_mode) g_round_trace.kmark(l, 14, stream_);
 
