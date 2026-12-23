@@ -370,6 +370,44 @@ struct ScopedPendingMoeCombineClear {
     ~ScopedPendingMoeCombineClear() { tl_pending_moe_combine = {}; }
 };
 
+// EXTENSA_LOOKAHEAD_TRACE=<file> (diagnostic, off by default; it synchronizes the stream every verify layer, so the
+// timing of a traced run is not representative): router lookahead study. Per verify layer L, one binary record with
+// the actual top-8 per token and their residency, then the top-16 of four predictors with their residency:
+//   p0 router(L) on layer L's attention input, p1 router(L+1) on layer L's attention input,
+//   p2 router(L+1) on layer L's MoE input, p3 router(L+2) on layer L's MoE input.
+struct LookaheadTrace {
+    static constexpr uint32_t kMaxB = 16u;
+    static constexpr uint32_t kNumPred = 4u;
+    static constexpr uint32_t kTop = 16u;
+    FILE* f = nullptr;
+    bool tried = false;
+    float* d_attn = nullptr;    // [kNumLayers][kMaxB][kHiddenSize]
+    float* d_logits = nullptr;  // [kNumPred][kMaxB][kNumExperts]
+    std::vector<float> h_logits;
+    uint32_t round = 0u;
+    bool on() {
+        if (!tried) {
+            tried = true;
+            const char* p = std::getenv("EXTENSA_LOOKAHEAD_TRACE");
+            if (p != nullptr && p[0] != '\0') f = std::fopen(p, "wb");
+        }
+        return f != nullptr;
+    }
+    bool alloc(std::string& err) {
+        using S = Qwen4A3BShape;
+        if (d_attn != nullptr) return true;
+        if (!cuda_malloc_dev(reinterpret_cast<void**>(&d_attn),
+                             static_cast<uint64_t>(S::kNumLayers) * kMaxB * S::kHiddenSize * sizeof(float), err))
+            return false;
+        if (!cuda_malloc_dev(reinterpret_cast<void**>(&d_logits),
+                             static_cast<uint64_t>(kNumPred) * kMaxB * S::kNumExperts * sizeof(float), err))
+            return false;
+        h_logits.assign(static_cast<size_t>(kNumPred) * kMaxB * S::kNumExperts, 0.0f);
+        return true;
+    }
+};
+LookaheadTrace g_la_trace{};
+
 }  // namespace
 
 void round_trace_xmark(int i) { g_round_trace.xm(i); }
@@ -1456,6 +1494,58 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     if (verify_mode) {
         round_decode_hits_ += layer_hit_pairs;
         round_decode_misses_ += layer_miss_pairs;
+    }
+    if (verify_mode && batch <= LookaheadTrace::kMaxB && g_la_trace.on() && g_la_trace.d_attn != nullptr) {
+        // EXTENSA_LOOKAHEAD_TRACE: score the lookahead predictors on this layer's inputs (diagnostic only).
+        using LT = LookaheadTrace;
+        if (layer_idx == 0u) ++g_la_trace.round;
+        const float* xa = g_la_trace.d_attn + static_cast<size_t>(layer_idx) * LT::kMaxB * S::kHiddenSize;
+        const float* px[LT::kNumPred] = {xa, xa, d_b_mixed_, d_b_mixed_};
+        const uint32_t pd[LT::kNumPred] = {0u, 1u, 1u, 2u};
+        for (uint32_t p = 0; p < LT::kNumPred; ++p) {
+            const uint32_t tl = layer_idx + pd[p];
+            if (tl >= S::kNumLayers) continue;
+            const auto& tw = w_->layers[tl];
+            float* out = g_la_trace.d_logits + static_cast<size_t>(p) * LT::kMaxB * S::kNumExperts;
+            if (tw.router_gate_q6.blocks != nullptr) {
+                if (!ops::gemv_q6_batch(tw.router_gate_q6, px[p], out, batch, stream_, err)) return false;
+            } else {
+                if (!ops::gemv_bf16_batch(tw.router_gate, px[p], out, batch, S::kNumExperts, S::kHiddenSize, stream_, err))
+                    return false;
+            }
+        }
+        if (!cuda_stream_sync(stream_, err)) return false;
+        if (!cuda_copy_d2h(g_la_trace.h_logits.data(), g_la_trace.d_logits,
+                           static_cast<uint64_t>(LT::kNumPred) * LT::kMaxB * S::kNumExperts * sizeof(float), err))
+            return false;
+        uint8_t rec[16u + LT::kMaxB * 16u + LT::kNumPred * LT::kMaxB * LT::kTop * 2u];
+        uint32_t hdr[4] = {g_la_trace.round, layer_idx, batch, static_cast<uint32_t>(rounds_since_prefill_)};
+        std::memcpy(rec, hdr, sizeof(hdr));
+        size_t n = 16u;
+        for (uint32_t t = 0; t < batch; ++t) {
+            for (uint32_t k = 0; k < S::kTopK; ++k) rec[n++] = static_cast<uint8_t>(h_b_ids_[t * S::kTopK + k]);
+            for (uint32_t k = 0; k < S::kTopK; ++k)
+                rec[n++] = expert_to_slot_[layer_idx * S::kNumExperts + static_cast<uint32_t>(h_b_ids_[t * S::kTopK + k])] >= 0
+                               ? 1u : 0u;
+        }
+        for (uint32_t p = 0; p < LT::kNumPred; ++p) {
+            const uint32_t tl = layer_idx + pd[p];
+            for (uint32_t t = 0; t < batch; ++t) {
+                if (tl >= S::kNumLayers) {
+                    for (uint32_t k = 0; k < 2u * LT::kTop; ++k) rec[n++] = 0xFFu;
+                    continue;
+                }
+                const float* lg = g_la_trace.h_logits.data() + (static_cast<size_t>(p) * LT::kMaxB + t) * S::kNumExperts;
+                uint32_t idx[S::kNumExperts];
+                for (uint32_t e = 0; e < S::kNumExperts; ++e) idx[e] = e;
+                std::partial_sort(idx, idx + LT::kTop, idx + S::kNumExperts,
+                                  [lg](uint32_t a, uint32_t b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
+                for (uint32_t k = 0; k < LT::kTop; ++k) rec[n++] = static_cast<uint8_t>(idx[k]);
+                for (uint32_t k = 0; k < LT::kTop; ++k) rec[n++] = expert_to_slot_[tl * S::kNumExperts + idx[k]] >= 0 ? 1u : 0u;
+            }
+        }
+        std::fwrite(rec, 1, n, g_la_trace.f);
+        if (layer_idx + 1u == S::kNumLayers) std::fflush(g_la_trace.f);
     }
     // --expert-store mmap: queue async readahead for cold missed slots up front (overlaps with GPU hits);
     // B5 mincore gate skips redundant page-table walks on page-cache-hot misses.
@@ -2910,6 +3000,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         uint16_t* attn_mixed_f16 = (!blas_.is_sm61() && batch <= 8u) ? d_x_bf16_scratch_ : nullptr;
         prof_start();
         if (!run_hyper_conn_read_batch(lw.attn_hc, batch, /*has_inject=*/true, err, attn_xn_ready, attn_mixed_f16)) return false;
+        if (verify_mode && batch <= LookaheadTrace::kMaxB && g_la_trace.on()) {
+            if (!g_la_trace.alloc(err)) return false;
+            if (!cuda_copy_d2d_async(g_la_trace.d_attn + static_cast<size_t>(l) * LookaheadTrace::kMaxB * S::kHiddenSize,
+                                     d_b_mixed_, static_cast<uint64_t>(batch) * S::kHiddenSize * sizeof(float), stream_, err))
+                return false;
+        }
         attn_xn_ready = false;
         prof_end(stats_.prof_hc_ms);
         if (verify_mode) g_round_trace.kmark(l, 1, stream_);
