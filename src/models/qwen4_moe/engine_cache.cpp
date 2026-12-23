@@ -1743,7 +1743,8 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         }
         return true;
     }
-    const size_t head = (promo_gate_k_ > 0u) ? std::min<size_t>(promo_gate_head_, n_all) : n_all;
+    const bool gate_now = (promo_gate_k_ > 0u && static_cast<uint32_t>(std::max<int32_t>(pos_, 0)) >= promo_gate_min_ctx_);
+    const size_t head = gate_now ? std::min<size_t>(promo_gate_head_, n_all) : n_all;
     if (tr && !promo_t_pending_ && ev_promo_t0_ != nullptr) {
         if (!cuda_event_record(ev_promo_t0_, copy_stream_, err)) return false;
         promo_t_pending_ = true;

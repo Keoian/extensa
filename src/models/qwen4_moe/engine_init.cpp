@@ -986,6 +986,15 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         const int k = std::atoi(v);
         if (k >= 0 && k < static_cast<int>(S::kNumLayers)) promo_gate_last_layer_ = static_cast<uint32_t>(k);
     }
+    // EXTENSA_PROMO_GATE_MIN_CTX=<tokens>: gate only once the context holds at least this many tokens (default 98304;
+    // 0 = always). Gate-active rounds were 4.2% slower at 64K and 2.6-4.6% faster at 128K-max; probably the next
+    // layer's pre-MoE work is too short at small contexts to hide the gated copies queued ahead of its activation D2H
+    // on copy_stream_ (reports/LOOKAHEAD.md).
+    promo_gate_min_ctx_ = 98304u;
+    if (const char* v = std::getenv("EXTENSA_PROMO_GATE_MIN_CTX"); v != nullptr && v[0] != '\0') {
+        const long k = std::atol(v);
+        if (k >= 0) promo_gate_min_ctx_ = static_cast<uint32_t>(k);
+    }
     promo_dummy_n_ = 0u;
     if (const char* v = std::getenv("EXTENSA_PROMO_DUMMY"); v != nullptr && v[0] != '\0') {
         const int k = std::atoi(v);

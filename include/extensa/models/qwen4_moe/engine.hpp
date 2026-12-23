@@ -1383,6 +1383,8 @@ private:
     uint32_t promo_gate_k_{2u};
     uint32_t promo_gate_head_{16u};
     uint32_t promo_gate_last_layer_{31u};
+    // Gate only from this context length on (EXTENSA_PROMO_GATE_MIN_CTX, default 98304; 0 = at every length).
+    uint32_t promo_gate_min_ctx_{98304u};
     void* ev_promo_gate_{nullptr};
     // EXTENSA_PROMO_DUMMY=<n> (diagnostic): n extra expert copies per round into a scratch VRAM slot, issued like
     // promotions (same timing and gating); output unchanged. Measures what a promotion costs.
