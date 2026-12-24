@@ -1306,11 +1306,13 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 return false;
             }
             if (!cuda_stream_wait_event(q8s, ev_pre_h2d_, err)) return false;
-            // EXTENSA_Q8_ZC (default on; =0 copies with a D2H as before): the quantize kernel writes the packet straight
-            // into the mapped pinned host buffer, so no copy-engine D2H (~15 us on WDDM) sits before the CPU experts.
+            // EXTENSA_Q8_ZC=1 (opt-in): the quantize kernel writes the packet straight into the mapped pinned host
+            // buffer, so no copy-engine D2H (~15 us on WDDM) sits before the CPU experts. The host reaches the CPU
+            // dispatch ~20 us earlier per layer, but the round is slower (64K step +2.5% vs the D2H with graphs on;
+            // the PCIe-writing kernel shares the GPU with the router and shared expert), so it stays off.
             static const bool q8_zc_on = []() {
                 const char* e = std::getenv("EXTENSA_Q8_ZC");
-                return !(e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
+                return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
             }();
             const bool q8_zc = (q8_zc_override_ >= 0 ? q8_zc_override_ == 1 : q8_zc_on) && d_pinned_map_ != nullptr;
             uint8_t* const q8_dst = q8_zc ? static_cast<uint8_t*>(pinned_dev(h_b_q8_pkt_)) : d_b_q8_pkt_;
