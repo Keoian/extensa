@@ -1376,7 +1376,21 @@ void cuda_event_destroy(void* event) {
     if (event != nullptr) cudaEventDestroy(static_cast<cudaEvent_t>(event));
 }
 
+namespace {
+// EXTENSA_LAYER_GRAPH: while a verify layer segment is being captured, cuda_event_record() records host-visible
+// (external) event nodes, so events the host or other streams wait on keep working inside the graph.
+bool g_capture_ext_events = false;
+}  // namespace
+
+void cuda_capture_external_events(bool on) { g_capture_ext_events = on; }
+
 bool cuda_event_record(void* event, void* stream, std::string& err) {
+    if (g_capture_ext_events) return cuda_event_record_external(event, stream, err);
+    return check_cuda(cudaEventRecord(static_cast<cudaEvent_t>(event), static_cast<cudaStream_t>(stream)),
+                      "cudaEventRecord", err);
+}
+
+bool cuda_event_record_internal(void* event, void* stream, std::string& err) {
     return check_cuda(cudaEventRecord(static_cast<cudaEvent_t>(event), static_cast<cudaStream_t>(stream)),
                       "cudaEventRecord", err);
 }
@@ -1653,6 +1667,36 @@ bool cuda_graph_add_if_node(void* graph,
     err = "CUDA conditional graph nodes require CUDA >= 12.8";
     return false;
 #endif
+}
+
+bool cuda_stream_end_capture_graph(void* stream, void*& out_graph, std::string& err) {
+    out_graph = nullptr;
+    cudaGraph_t graph = nullptr;
+    if (!check_cuda(cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &graph), "cudaStreamEndCapture", err)) {
+        if (graph != nullptr) cudaGraphDestroy(graph);
+        return false;
+    }
+    out_graph = static_cast<void*>(graph);
+    return true;
+}
+
+bool cuda_graph_exec_update(void* graph_exec, void* graph) {
+    cudaGraphExecUpdateResultInfo info{};
+    const cudaError_t st = cudaGraphExecUpdate(static_cast<cudaGraphExec_t>(graph_exec), static_cast<cudaGraph_t>(graph), &info);
+    if (st != cudaSuccess) {
+        (void) cudaGetLastError();  // a refused update is not a launch error
+        return false;
+    }
+    return true;
+}
+
+size_t cuda_graph_node_count(void* graph) {
+    size_t n = 0;
+    if (cudaGraphGetNodes(static_cast<cudaGraph_t>(graph), nullptr, &n) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    return n;
 }
 
 bool cuda_graph_launch(void* graph_exec, void* stream, std::string& err) {

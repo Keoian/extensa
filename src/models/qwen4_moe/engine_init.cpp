@@ -182,6 +182,7 @@ void Qwen4Engine::release() {
     }
     commit_pending_ = false;
     decode_graphs_.release();
+    layer_graph_release();
     vision_.release();
     cpu_pool_.shutdown();
     blas_.release();
