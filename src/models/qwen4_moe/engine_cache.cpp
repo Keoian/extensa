@@ -908,6 +908,138 @@ bool Qwen4Engine::restore_checkpoint(std::string& err) {
     return restore_checkpoint_entry(*newest, err);
 }
 
+bool Qwen4Engine::fork_save(std::string& err) {
+    if (!sync_commit_stream(err)) return false;
+    if (!flush_deferred_borrowed_slots(err)) return false;
+    if (!drain_round_promotions(/*blocking=*/true, err)) return false;
+    if (!sync_copy_streams(err)) return false;
+    if (!drain_round_promotions(/*blocking=*/true, err)) return false;
+    if (!cuda_stream_sync(stream_, err)) return false;
+    auto& f = fork_;
+    f.state_bytes.resize(state_zero_bytes_);
+    if (!cuda_copy_d2h_async(f.state_bytes.data(), d_state_base_, state_zero_bytes_, stream_, err)) return false;
+    f.ring_bytes.clear();
+    if (drafter_) {
+        if (!drafter_->flush_pending_commit(stream_, err)) return false;
+        if (!drafter_->save_ring_checkpoint(f.ring_bytes, stream_, err)) return false;
+    }
+    if (!cuda_stream_sync(stream_, err)) return false;
+    f.tokens = history_tokens_;
+    f.pos = pos_;
+    f.rope_delta = rope_delta_;
+    f.prev1 = prev_tok1_;
+    f.prev2 = prev_tok2_;
+    f.active_slots = active_expert_slots_;
+    f.free_cursor = free_slot_cursor_;
+    f.slot_to_expert = slot_to_expert_;
+    f.expert_to_slot = expert_to_slot_;
+    f.lrfu = expert_lrfu_;
+    f.inv_decay = lrfu_inv_decay_;
+    f.step = lrfu_step_counter_;
+    f.miss_seen = miss_seen_bit_;
+    f.slot_last_hit = slot_last_hit_round_;
+    f.promo_queue = promo_queue_;
+    f.promo_backlog = promo_backlog_;
+    f.promo_queued = promo_queued_bit_;
+    f.last_miss_step = expert_last_miss_step_;
+    f.rounds_since_prefill = rounds_since_prefill_;
+    f.bookkeep_counter = round_bookkeep_counter_;
+    f.miss_ema = decode_miss_ema_;
+    f.valid = true;
+    return true;
+}
+
+bool Qwen4Engine::fork_restore(std::string& err, uint32_t* out_reloaded_slots) {
+    using S = Qwen4A3BShape;
+    if (out_reloaded_slots) *out_reloaded_slots = 0u;
+    auto& f = fork_;
+    if (!f.valid) {
+        err = "fork_restore: no fork point";
+        return false;
+    }
+    if (!sync_commit_stream(err)) return false;
+    if (!drain_round_promotions(/*blocking=*/true, err)) return false;
+    if (!sync_copy_streams(err)) return false;
+    if (!drain_round_promotions(/*blocking=*/true, err)) return false;
+    if (!cuda_stream_sync(stream_, err)) return false;
+    if (static_cast<uint64_t>(f.pos) > static_cast<uint64_t>(allocated_kv_pages_) * kernels::QsaKvView::kPageTokens) {
+        err = "fork_restore: KV pages were released";
+        return false;
+    }
+    // Residency: slots that still exist get their fork-time expert back.
+    uint8_t* cache_base = w_->expert_cache_vram.base();
+    const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
+    const uint32_t n_act = std::min<uint32_t>(active_expert_slots_, f.active_slots);
+    if (active_expert_slots_ != f.active_slots) {
+        std::fprintf(stderr, "[extensa] fork_restore: active expert slots %u (fork %u)\n", active_expert_slots_,
+                     f.active_slots);
+    }
+    uint32_t reloaded = 0u;
+    for (uint32_t sl = 0u; sl < n_act && sl < f.slot_to_expert.size(); ++sl) {
+        const int32_t want = f.slot_to_expert[sl];
+        if (want < 0 || (sl < slot_to_expert_.size() && slot_to_expert_[sl] == want)) continue;
+        const uint64_t off = static_cast<uint64_t>(want) * slot_bytes;
+        const uint8_t* src = w_->pinned_experts.host_base() + off;
+        if (h_promo_bounce_ != nullptr) {
+            std::memcpy(h_promo_bounce_, src, slot_bytes);
+            src = h_promo_bounce_;
+        }
+        if (!cuda_copy_h2d(cache_base + static_cast<uint64_t>(sl) * slot_bytes, src, slot_bytes, err)) return false;
+        ++reloaded;
+    }
+    slot_to_expert_ = f.slot_to_expert;
+    expert_to_slot_ = f.expert_to_slot;
+    for (uint32_t sl = n_act; sl < slot_to_expert_.size(); ++sl) {
+        const int32_t g = slot_to_expert_[sl];
+        if (sl >= active_expert_slots_ && g >= 0 && static_cast<uint32_t>(g) < expert_to_slot_.size() &&
+            expert_to_slot_[g] == static_cast<int32_t>(sl)) {
+            expert_to_slot_[g] = -1;
+            slot_to_expert_[sl] = -1;
+        }
+    }
+    free_slot_cursor_ = f.free_cursor;
+    expert_lrfu_ = f.lrfu;
+    lrfu_inv_decay_ = f.inv_decay;
+    lrfu_step_counter_ = f.step;
+    miss_seen_bit_ = f.miss_seen;
+    slot_last_hit_round_ = f.slot_last_hit;
+    promo_queue_ = f.promo_queue;
+    promo_backlog_ = f.promo_backlog;
+    promo_queued_bit_ = f.promo_queued;
+    expert_last_miss_step_ = f.last_miss_step;
+    rounds_since_prefill_ = f.rounds_since_prefill;
+    round_bookkeep_counter_ = f.bookkeep_counter;
+    decode_miss_ema_ = f.miss_ema;
+    pending_round_promos_.clear();
+    in_place_round_promos_.clear();
+    pending_tail_promos_.clear();
+    round_log_has_pending_ = false;
+    for (auto& lg : round_layer_log_) lg.valid = 0u;
+    heap_rebuild();
+    device_expert_map_dirty_ = true;
+    (void) S::kNumLayers;
+
+    // Sequence state.
+    if (!cuda_copy_h2d_async(d_state_base_, f.state_bytes.data(), state_zero_bytes_, stream_, err)) return false;
+    history_tokens_ = f.tokens;
+    ngram_rebuild();
+    pos_ = f.pos;
+    rope_delta_ = f.rope_delta;
+    prev_tok1_ = f.prev1;
+    prev_tok2_ = f.prev2;
+    if (drafter_) {
+        if (!drafter_->restore_ring_checkpoint(f.ring_bytes, stream_, err)) return false;
+        drafter_->reset_supplement();
+        drafter_->add_supplement_tokens(history_tokens_.data(), static_cast<uint32_t>(history_tokens_.size()));
+    }
+    draft_oov_rej_ = 0;
+    draft_oov_rounds_ = 0;
+    round_decode_hits_ = 0;
+    round_decode_misses_ = 0;
+    if (out_reloaded_slots) *out_reloaded_slots = reloaded;
+    return cuda_stream_sync(stream_, err);
+}
+
 bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, uint32_t* out_loaded) {
     using S = Qwen4A3BShape;
     if (out_loaded) *out_loaded = 0;
@@ -1706,6 +1838,7 @@ bool Qwen4Engine::flush_round_promotions_plan(std::string& err) {
 // CPU expert pool is idle) and the rest wait in promo_deferred_ for promo_submit_gated() in the next verify.
 bool Qwen4Engine::flush_round_promotions(std::string& err) {
     promo_batch_.clear();
+    if (freeze_residency_) return true;  // skip-eval: no promotions (residency fixed at the fork point)
     const bool tr = round_trace_on();
     if (tr) {
         round_trace_xset(31, static_cast<double>(promo_deferred_.size() - promo_deferred_pos_));

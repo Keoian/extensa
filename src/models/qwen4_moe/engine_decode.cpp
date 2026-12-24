@@ -1226,6 +1226,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         return !(e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
     }();
     const bool router_mirror = router_mirror_on && pack_router_d2h && d_pinned_map_ != nullptr && !fuse_router_q8;
+    // EXTENSA_MOE_SKIP (opt-in, lossy; moe_skip.hpp): CPU-miss experts of this layer may be dropped or substituted.
+    const bool skip_policy_on = moe_skip_.enabled() && verify_mode && !all_vram && batch <= kMaxVerifyWindow;
+    const bool skip_sub_logits = skip_policy_on && moe_skip_.subst && d_skip_logits_ != nullptr && !pre_moe_graphed;
 
     if (!pre_moe_graphed) {
         // Wave 2 Raid 2: Overlap Q8 activation quantize + 20 KB D2H on copy_stream_ with router_gate + top8_plan!
@@ -1376,6 +1379,12 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             } else {
                 if (!cuda_copy_d2h_async(h_b_mixed_, d_b_mixed_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
             }
+        }
+        if (skip_sub_logits) {
+            // EXTENSA_MOE_SKIP sub=1: router logits to mapped host memory for the substitute pick.
+            if (!dflash2_kernels::copy_bytes_kernel(d_skip_logits_, d_b_small_a_,
+                                                    static_cast<uint64_t>(batch) * S::kNumExperts * sizeof(float), stream_, err))
+                return false;
         }
         if (!cuda_event_record(ev_router_, stream_, err)) return false;
         if (trf && layer_idx < 64u) { (void) cuda_event_record(g_split_trace.evA[layer_idx], stream_, err); g_split_trace.rec[layer_idx] = 1u; }
@@ -1566,6 +1575,74 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         round_decode_hits_ += layer_hit_pairs;
         round_decode_misses_ += layer_miss_pairs;
     }
+    // EXTENSA_MOE_SKIP: choose the dropped CPU-miss experts (never VRAM hits or PCIe-split misses), optional VRAM-resident
+    // substitutes, and the per-token renormalisation. Off by default: skip_any stays false and nothing below changes.
+    uint8_t skip_exp[S::kNumExperts];
+    float skip_scale[kMaxVerifyWindow];
+    bool skip_any = false;
+    bool skip_scale_any = false;
+    uint32_t sub_u = 0u;
+    uint32_t sub_exps[kMaxVerifyWindow * S::kTopK];
+    uint8_t sub_cnt[S::kNumExperts];
+    uint32_t sub_tok[S::kNumExperts][kMaxVerifyWindow];
+    float sub_w[S::kNumExperts][kMaxVerifyWindow];
+    if (skip_policy_on && num_unique_misses > 0u) {
+        uint8_t cpu_cand[S::kNumExperts]{};
+        const bool can_split = (decode_pcie_min_cnt_ > 0u && d_decode_pcie_stage_ != nullptr && d_p_unique_slots_ != nullptr &&
+                                cache_base != nullptr && host_base != nullptr);
+        for (uint32_t u = 0; u < num_unique_misses; ++u) {
+            const uint32_t e = active_miss_exps[u];
+            const uint32_t gid = layer_idx * S::kNumExperts + e;
+            const uint64_t eo = static_cast<uint64_t>(gid) * el.slot_bytes;
+            const bool to_pcie = can_split && !w_->is_expert_cpu_only(gid) &&
+                                 should_pcie_split_decode_miss(miss_cnt[e], decode_pcie_min_cnt_,
+                                                               w_->pinned_experts.is_range_fully_pinned(eo, el.slot_bytes),
+                                                               /*has_target_slot=*/true);
+            cpu_cand[e] = to_pcie ? 0u : 1u;
+        }
+        uint8_t drop_pair[kMaxVerifyWindow * S::kTopK];
+        float drop_w[kMaxVerifyWindow];
+        const uint32_t nd = moe_skip_decide(moe_skip_, batch, h_b_ids_, h_b_weights_, cpu_cand, drop_pair, drop_w, skip_exp);
+        if (nd > 0u) {
+            skip_any = true;
+            stats_.skip_dropped_experts += nd;
+            float add_w[kMaxVerifyWindow]{};
+            if (moe_skip_.subst && skip_sub_logits) {
+                std::memset(sub_cnt, 0, sizeof(sub_cnt));
+                uint8_t resident[S::kNumExperts];
+                for (uint32_t e = 0; e < S::kNumExperts; ++e) {
+                    const int32_t sl = expert_to_slot_[layer_idx * S::kNumExperts + e];
+                    resident[e] = (sl >= 0 && static_cast<uint32_t>(sl) < n_slots) ? 1u : 0u;
+                }
+                for (uint32_t t = 0; t < batch; ++t) {
+                    uint32_t n_want = 0u;
+                    for (uint32_t k = 0; k < S::kTopK; ++k) n_want += drop_pair[t * S::kTopK + k];
+                    if (n_want == 0u) continue;
+                    int32_t ids_s[S::kTopK];
+                    float ws[S::kTopK];
+                    const uint32_t got = moe_skip_pick_subst(h_skip_logits_ + static_cast<size_t>(t) * S::kNumExperts,
+                                                             h_b_ids_ + t * S::kTopK, resident, n_want,
+                                                             moe_skip_.subst_depth, ids_s, ws);
+                    for (uint32_t j = 0; j < got; ++j) {
+                        const uint32_t e = static_cast<uint32_t>(ids_s[j]);
+                        if (sub_cnt[e] == 0u) sub_exps[sub_u++] = e;
+                        sub_tok[e][sub_cnt[e]] = t;
+                        sub_w[e][sub_cnt[e]] = ws[j];
+                        ++sub_cnt[e];
+                        add_w[t] += ws[j];
+                        ++stats_.skip_subst_pairs;
+                    }
+                }
+            }
+            for (uint32_t t = 0; t < batch; ++t) {
+                for (uint32_t k = 0; k < S::kTopK; ++k) stats_.skip_dropped_pairs += drop_pair[t * S::kTopK + k];
+                const float kept = 1.0f - drop_w[t] + add_w[t];
+                skip_scale[t] = (moe_skip_.renorm && (drop_w[t] > 0.0f || add_w[t] > 0.0f) && kept > 1e-6f) ? 1.0f / kept
+                                                                                                             : 1.0f;
+                if (skip_scale[t] != 1.0f) skip_scale_any = true;
+            }
+        }
+    }
     if (verify_mode && batch <= LookaheadTrace::kMaxB && g_la_trace.on() && g_la_trace.d_attn != nullptr) {
         // EXTENSA_LOOKAHEAD_TRACE: score the lookahead predictors on this layer's inputs (diagnostic only).
         using LT = LookaheadTrace;
@@ -1744,6 +1821,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
 
         for (uint32_t u = 0; u < num_unique_misses; ++u) {
             const uint32_t e = active_miss_exps[u];
+            if (skip_any && skip_exp[e] != 0u) continue;  // EXTENSA_MOE_SKIP: dropped
             const uint32_t gid = layer_idx * S::kNumExperts + e;
             const uint32_t cnt = miss_cnt[e];
             const uint64_t exp_off = static_cast<uint64_t>(gid) * el.slot_bytes;
@@ -1757,7 +1835,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 should_pcie_split_decode_miss(cnt, decode_pcie_min_cnt_, exp_pinned, /*has_target_slot=*/true)) {
                 // Promote-in-place first: if this multi-token miss qualifies for VRAM promotion, DMA straight into
                 // a race-free victim slot (empty or earlier layer < layer_idx) to eliminate a second PCIe copy!
-                if (n_slots >= S::kTopK && !force_midround && promo_queued_bit_[gid] == 0) {
+                if (n_slots >= S::kTopK && !force_midround && !freeze_residency_ && promo_queued_bit_[gid] == 0) {
                     const float proj_sc =
                         expert_lrfu_[gid] + static_cast<float>(static_cast<double>(cnt) * lrfu_inv_decay_);
                     const int32_t victim = try_claim_inplace_victim(layer_idx, proj_sc, inplace_hyst);
@@ -1797,7 +1875,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 for (uint32_t i = 0; i < cnt; ++i) {
                     const uint32_t tok = miss_tok[e][i];
                     m_ptok[total_cpu_pairs] = tok;
-                    m_pw[total_cpu_pairs] = miss_w[e][i];
+                    m_pw[total_cpu_pairs] = skip_scale_any ? miss_w[e][i] * skip_scale[tok] : miss_w[e][i];
                     tok_has_cpu_miss[tok] = 1u;
                     ++total_cpu_pairs;
                 }
@@ -1805,10 +1883,30 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
         }
 
+        if (verify_mode) stats_.decode_cpu_experts += u_cpu_total;
+        // EXTENSA_MOE_SKIP sub=1: substitute experts (VRAM-resident) join the PCIe-split launch after its copies.
+        uint32_t u_sub = 0u;
+        for (uint32_t j = 0; j < sub_u; ++j) {
+            const uint32_t e = sub_exps[j];
+            const int32_t sl = expert_to_slot_[layer_idx * S::kNumExperts + e];
+            if (sl < 0) continue;
+            const uint32_t ui = u_pcie + u_sub;
+            h_p_unique_slots_[ui] = cache_base + static_cast<uint64_t>(sl) * el.slot_bytes;
+            h_p_unique_off_[ui] = total_pcie_pairs;
+            h_p_unique_cnt_[ui] = sub_cnt[e];
+            for (uint32_t i = 0; i < sub_cnt[e]; ++i) {
+                const uint32_t tok = sub_tok[e][i];
+                h_p_pair_tok_[total_pcie_pairs] = tok;
+                h_p_pair_w_[total_pcie_pairs] = sub_w[e][i];
+                tok_has_pcie_miss[tok] = 1u;
+                ++total_pcie_pairs;
+            }
+            ++u_sub;
+        }
         // Async CPU experts start before the PCIe-split launches below (their host API calls are then off the CPU
         // job's critical path). Same job and GPU-side order as starting it in the CPU block.
         bool cpu_async_layer = false;
-        if (u_cpu_total > 0u && u_pcie > 0u && use_gpu_q8_f16 && verify_mode && cpu_async_ && cpu_check_mode_ == 0u &&
+        if (u_cpu_total > 0u && (u_pcie + u_sub) > 0u && use_gpu_q8_f16 && verify_mode && cpu_async_ && cpu_check_mode_ == 0u &&
             !join_prof && d_pinned_map_ != nullptr && h_cpu_done_flag_ != nullptr &&
             !(igpu_enabled_ && vk_igpu_.is_ready() && u_cpu_total >= igpu_min_u_ && batch <= ops::VkIgpuNvfp4::kMaxBatch)) {
             cpu_async_layer = cpu_pool_.start_grouped_misses_q8_f16_async(
@@ -1826,15 +1924,19 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             if (cpu_async_layer) ++cpu_async_seq_;
         }
         // Launch PCIe-split GPU misses IMMEDIATELY on stream_ (batched DMA on copy_stream_ overlaps Blackwell compute with cpu_pool_!)
-        if (u_pcie > 0u) {
-            if (!w_->pinned_experts.copy_h2d_batch_async(pcie_copies, u_pcie, copy_stream_, err)) return false;
-            if (!cuda_event_record(ev_pcie_dma_done_, copy_stream_, err)) return false;
+        if (u_pcie + u_sub > 0u) {
+            if (u_pcie > 0u) {
+                if (!w_->pinned_experts.copy_h2d_batch_async(pcie_copies, u_pcie, copy_stream_, err)) return false;
+                if (!cuda_event_record(ev_pcie_dma_done_, copy_stream_, err)) return false;
+            }
             if (!cuda_copy_h2d_async(d_p_unique_slots_, h_p_unique_slots_, 6144u, stream_, err)) return false;
-            if (!cuda_stream_wait_event(stream_, ev_pcie_dma_done_, err)) return false;
+            if (u_pcie > 0u) {
+                if (!cuda_stream_wait_event(stream_, ev_pcie_dma_done_, err)) return false;
+            }
             bool ok_pcie = false;
             if (use_sm61_q8) {
                 ok_pcie = ops::nvfp4_experts_batch_grouped_q8(
-                    d_p_unique_slots_, d_p_unique_off_, d_p_unique_cnt_, u_pcie,
+                    d_p_unique_slots_, d_p_unique_off_, d_p_unique_cnt_, u_pcie + u_sub,
                     d_p_pair_tok_, d_p_pair_w_,
                     d_b_mixed_, d_x_q8, d_x_sc, d_inter_q8, d_inter_sc, d_b_block_out_,
                     batch, S::kHiddenSize, S::kMoeInter,
@@ -1845,7 +1947,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                     /*x_q8_ready=*/gpu_out_zeroed);
             } else {
                 ok_pcie = ops::nvfp4_experts_batch_grouped(
-                    d_p_unique_slots_, d_p_unique_off_, d_p_unique_cnt_, u_pcie,
+                    d_p_unique_slots_, d_p_unique_off_, d_p_unique_cnt_, u_pcie + u_sub,
                     d_p_pair_tok_, d_p_pair_w_, d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
                     batch, S::kHiddenSize, S::kMoeInter,
                     el.gate_data_off, el.gate_scale_off,
@@ -1866,6 +1968,10 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
         }
 
+        if (skip_scale_any) {
+            // EXTENSA_MOE_SKIP renormalisation of the GPU part (hits + PCIe split + substitutes); CPU weights are prescaled.
+            if (!dflash2_kernels::scale_rows16(d_b_block_out_, S::kHiddenSize, skip_scale, batch, stream_, err)) return false;
+        }
         tr_u_pcie = u_pcie;
         if (trf && layer_idx < 64u) { (void) cuda_event_record(g_split_trace.evB[layer_idx], stream_, err); g_split_trace.rec[layer_idx] |= 2u; tr_b_done = true; }
         // Concurrently compute remaining cnt < threshold (or unpinned) misses on AVX-VNNI CPU pool!
@@ -3622,6 +3728,64 @@ bool Qwen4Engine::rollback_verify_state(uint32_t accepted,
         prev_tok1_ = verify_ids[t];
     }
     return true;
+}
+
+// skip-eval teacher forcing: verify-mode forward of `batch` given tokens, then the linear full-accept commit that
+// speculative_step() runs after a verify (GDN states, conv and PLE histories). Logits of every row stay in d_logits_.
+bool Qwen4Engine::verify_forward_rows(const int32_t* token_ids, uint32_t batch, std::string& err) {
+    using S = Qwen4A3BShape;
+    if (batch < 2u || batch > kMaxLogitsRows) {
+        err = "verify_forward_rows: batch must be 2..8";
+        return false;
+    }
+    if (!forward_chunk(token_ids, batch, /*compute_last_logits=*/true, err, /*verify_mode=*/true)) return false;
+    const uint32_t accepted = batch;
+    if (!cuda_event_record(ev_commit_fork_, stream_, err)) return false;
+    if (!cuda_stream_wait_event(commit_stream_, ev_commit_fork_, err)) return false;
+    if (gdn_state_fp16_) {
+        if (d_verify_gdn_qkv_ == nullptr && d_gdn_conv_w_ptrs_ != nullptr) {
+            if (!kernels::gdn_commit_all_layers_f16_inline(
+                    reinterpret_cast<uint16_t*>(d_state_base_), gdn_state_layer_stride_elems_, d_verify_gdn_conv_in_,
+                    d_gdn_conv_hist_[0], gdn_conv_layer_stride_floats_, d_gdn_conv_w_ptrs_, d_verify_gdn_gate_,
+                    d_verify_gdn_beta_, S::kNumGdnLayers, kMaxVerifyWindow, accepted, S::kGdnQkvDim, S::kGdnKeyDim,
+                    S::kGdnKeyHeads, S::kGdnValHeads, w_->config.rms_norm_eps, commit_stream_, err, 0u, 0ull)) {
+                return false;
+            }
+        } else if (!kernels::gdn_commit_all_layers_f16(reinterpret_cast<uint16_t*>(d_state_base_),
+                                                       gdn_state_layer_stride_elems_, d_verify_gdn_qkv_,
+                                                       d_verify_gdn_gate_, d_verify_gdn_beta_, S::kNumGdnLayers,
+                                                       kMaxVerifyWindow, accepted, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                       S::kGdnKeyHeads, S::kGdnValHeads, commit_stream_, err, 0u, 0ull)) {
+            return false;
+        }
+    } else {
+        if (d_verify_gdn_qkv_ == nullptr && d_gdn_conv_w_ptrs_ != nullptr) {
+            if (!kernels::gdn_commit_all_layers_inline(
+                    reinterpret_cast<float*>(d_state_base_), gdn_state_layer_stride_elems_, d_verify_gdn_conv_in_,
+                    d_gdn_conv_hist_[0], gdn_conv_layer_stride_floats_, d_gdn_conv_w_ptrs_, d_verify_gdn_gate_,
+                    d_verify_gdn_beta_, S::kNumGdnLayers, kMaxVerifyWindow, accepted, S::kGdnQkvDim, S::kGdnKeyDim,
+                    S::kGdnKeyHeads, S::kGdnValHeads, w_->config.rms_norm_eps, commit_stream_, err, 0u, 0ull)) {
+                return false;
+            }
+        } else if (!kernels::gdn_commit_all_layers(reinterpret_cast<float*>(d_state_base_), gdn_state_layer_stride_elems_,
+                                                   d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
+                                                   S::kNumGdnLayers, kMaxVerifyWindow, accepted, S::kGdnQkvDim,
+                                                   S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads, commit_stream_, err,
+                                                   0u, 0ull)) {
+            return false;
+        }
+    }
+    if (!kernels::gdn_commit_conv_hist_all_layers(d_gdn_conv_hist_[0], gdn_conv_layer_stride_floats_,
+                                                  d_verify_gdn_conv_in_, S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                                                  S::kGdnQkvDim, commit_stream_, err, 0u, 0ull)) {
+        return false;
+    }
+    if (!kernels::ple_commit_hist_window(d_ple_hist_, d_verify_ple_norm_, accepted, S::kHcStreamDim, commit_stream_, err,
+                                         0u, 0ull)) {
+        return false;
+    }
+    if (!cuda_stream_sync(commit_stream_, err)) return false;
+    return cuda_stream_sync(stream_, err);
 }
 
 bool Qwen4Engine::speculative_step(int32_t anchor_tok,

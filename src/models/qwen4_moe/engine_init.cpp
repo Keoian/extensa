@@ -231,6 +231,11 @@ void Qwen4Engine::release() {
         h_pinned_block_ = nullptr;
         d_pinned_map_ = nullptr;
     }
+    if (h_skip_logits_) {
+        cuda_free_pinned_small(h_skip_logits_);
+        h_skip_logits_ = nullptr;
+        d_skip_logits_ = nullptr;
+    }
     if (h_mega_pinned_) {
         cuda_free_pinned_small(h_mega_pinned_);
         h_mega_pinned_ = nullptr;
@@ -424,6 +429,24 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         return true;
     }();
     cache_policy_v2_ = cache_policy_v2_enabled();
+    {
+        // EXTENSA_MOE_SKIP (opt-in, lossy): skip low-weight CPU-miss experts (moe_skip.hpp). Default off.
+        MoeSkipPolicy sp;
+        std::string serr;
+        if (!parse_moe_skip(std::getenv("EXTENSA_MOE_SKIP"), sp, &serr)) {
+            std::fprintf(stderr, "[extensa] warning: %s (MoE skip stays off)\n", serr.c_str());
+            sp = MoeSkipPolicy{};
+        }
+        moe_skip_ = MoeSkipPolicy{};
+        if (sp.enabled()) {
+            if (!set_moe_skip(sp, serr)) {
+                std::fprintf(stderr, "[extensa] warning: EXTENSA_MOE_SKIP: %s (MoE skip stays off)\n", serr.c_str());
+            } else {
+                std::fprintf(stderr, "[extensa] EXTENSA_MOE_SKIP: lossy expert skip ON (%s)\n",
+                             moe_skip_describe(moe_skip_).c_str());
+            }
+        }
+    }
     decode_pcie_min_cnt_ = 4u;
     if (const char* env_pm = std::getenv("EXTENSA_DECODE_PCIE_MIN_CNT"); env_pm && env_pm[0] != '\0') {
         const int v = std::atoi(env_pm);
@@ -1214,6 +1237,18 @@ bool Qwen4Engine::alloc_pinned_mapped_dyn(void*& host, void*& dev, uint64_t byte
         if (cuda_alloc_pinned_mapped(host, dev, bytes, err)) return true;
         if (!unpin_one_expert_slab()) return false;
     }
+}
+
+bool Qwen4Engine::set_moe_skip(const MoeSkipPolicy& p, std::string& err) {
+    if (p.enabled() && p.subst && h_skip_logits_ == nullptr) {
+        void* h = nullptr;
+        void* d = nullptr;
+        if (!alloc_pinned_mapped_dyn(h, d, static_cast<uint64_t>(kMaxVerifyWindow) * 256u * sizeof(float), err)) return false;
+        h_skip_logits_ = static_cast<float*>(h);
+        d_skip_logits_ = d;
+    }
+    moe_skip_ = p;
+    return true;
 }
 
 bool Qwen4Engine::alloc_pinned_small_dyn(void*& host, uint64_t bytes, std::string& err) {
@@ -2351,6 +2386,16 @@ bool Qwen4Engine::reset(std::string& err) {
 
 bool Qwen4Engine::copy_logits_to_host(std::vector<float>& out_logits, std::string& err) {
     out_logits.resize(Qwen4A3BShape::kVocabSize);
+    if (!cuda_copy_d2h_async(out_logits.data(), d_logits_, out_logits.size() * sizeof(float), stream_, err)) return false;
+    return cuda_stream_sync(stream_, err);
+}
+
+bool Qwen4Engine::copy_logits_rows_to_host(std::vector<float>& out_logits, uint32_t rows, std::string& err) {
+    if (rows == 0u || rows > kMaxLogitsRows || (rows > 1u && drafter_ == nullptr)) {
+        err = "copy_logits_rows_to_host: bad row count";
+        return false;
+    }
+    out_logits.resize(static_cast<size_t>(rows) * Qwen4A3BShape::kVocabSize);
     if (!cuda_copy_d2h_async(out_logits.data(), d_logits_, out_logits.size() * sizeof(float), stream_, err)) return false;
     return cuda_stream_sync(stream_, err);
 }

@@ -4,6 +4,7 @@
 #include "test_w2_sc6.hpp"
 #include "test_w2_spec.hpp"
 #include "test_spec_iso.hpp"
+#include "test_moe_skip.hpp"
 #include "test_w2_lmhead.hpp"
 #include "test_w2_prefill.hpp"
 #endif
@@ -36,6 +37,7 @@ int main(int argc, char** argv) {
     extensa::tests::test_spec_cost_linear();
     extensa::tests::test_spec_defx();
     extensa::tests::test_spec_acc();
+    extensa::tests::test_moe_skip_policy();
 #endif
     test_stop_sequence_filter_and_host_mem();
     test_top3_radix_prefix_cache();
