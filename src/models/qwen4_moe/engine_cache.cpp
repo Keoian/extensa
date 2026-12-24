@@ -962,6 +962,10 @@ bool Qwen4Engine::fork_restore(std::string& err, uint32_t* out_reloaded_slots) {
     if (!sync_copy_streams(err)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
     if (!cuda_stream_sync(stream_, err)) return false;
+    // Legacy-ring promotions still marked active would be published into the restored maps by the next MoE layer
+    // (resolve_and_run_moe_batch drains promo_ring_ when the device map is dirty): their copies have landed (synced
+    // above), and the slot reload below decides the contents, so drop them.
+    for (auto& ps : promo_ring_) ps.active = false;
     if (static_cast<uint64_t>(f.pos) > static_cast<uint64_t>(allocated_kv_pages_) * kernels::QsaKvView::kPageTokens) {
         err = "fork_restore: KV pages were released";
         return false;

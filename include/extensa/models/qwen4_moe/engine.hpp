@@ -517,6 +517,8 @@ private:
     }
 };
 
+void det_trace_mark(const char* s);  // EXTENSA_DET_TRACE: section marker (engine_decode.cpp)
+
 class Qwen4Engine {
 public:
     Qwen4Engine() = default;
@@ -698,6 +700,12 @@ public:
     bool verify_forward_rows(const int32_t* token_ids, uint32_t batch, std::string& err);
     // skip-eval: no expert promotions while set (residency stays as restored), so arms differ only by the policy.
     void set_freeze_residency(bool on) { freeze_residency_ = on; }
+    bool det_hash_dev(const void* d, size_t bytes, uint64_t& h, std::string& err);  // EXTENSA_DET_TRACE helper
+    // skip-eval arms chk1 / chk2: EXTENSA_CPU_CHECK mode for one arm (2 = GPU results replace the CPU experts' results).
+    void set_cpu_check_mode(uint32_t m) { cpu_check_mode_ = m; }
+    // skip-eval arms det0 / det1: EXTENSA_MOE_DET for one arm (on only if the accumulator was allocated at init).
+    void set_moe_det(bool on) { moe_det_ = on && d_moe_det_acc_ != nullptr; }
+    bool moe_det() const { return moe_det_; }
 
     // Optional NVMe-backed disk persistence for Radix Prefix Cache checkpoints (>= 2,048 tokens).
     bool configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts,
@@ -1238,6 +1246,10 @@ private:
     // on h_cpu_done_flag_ and the host joins the job before it waits for the next router result.
     void finish_cpu_async();
     bool cpu_async_{true};
+    // EXTENSA_MOE_DET (default on, =0 off): grouped MoE down sums in an int64 fixed-point accumulator (16 x 2048),
+    // so the order of the atomics no longer changes the result; flushed to d_b_block_out_ before each combine.
+    bool moe_det_{true};
+    unsigned long long* d_moe_det_acc_{nullptr};
     uint32_t cpu_async_seq_{0u};
     volatile uint32_t* h_cpu_done_flag_{nullptr};  // [0] = last completed sequence, [1] = GPU wait timeout marker
     bool cpu_check_batch(const uint8_t* const* m_slots, const uint32_t* m_off, const uint32_t* m_cnt, uint32_t n,

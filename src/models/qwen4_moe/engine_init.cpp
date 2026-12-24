@@ -364,6 +364,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     cpu_check_mode_ = 0u;
     cpu_async_ = true;
     if (const char* env_ca = std::getenv("EXTENSA_CPU_ASYNC"); env_ca && env_ca[0] == '0' && env_ca[1] == '\0') cpu_async_ = false;
+    moe_det_ = true;
+    if (const char* env_md = std::getenv("EXTENSA_MOE_DET"); env_md && env_md[0] == '0' && env_md[1] == '\0') moe_det_ = false;
     if (const char* env_chk = std::getenv("EXTENSA_CPU_CHECK"); env_chk && env_chk[0] != '\0') {
         const int v = std::atoi(env_chk);
         cpu_check_mode_ = (v >= 2) ? 2u : (v == 1 ? 1u : 0u);
@@ -502,7 +504,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         verify_misc_bytes) : logits_bytes;
     // Stage 4 R2+R3+R5 + Reclaim V2: Exact scratch sizing (~4.68 MiB non-verify scratch used -> 4.875 MiB cap with >=240 KiB margin).
     const uint64_t base_scratch_bytes = vram_reclaim_v2 ? (4992ull << 10) : (6656ull << 10);
-    const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes;
+    // EXTENSA_MOE_DET: int64 accumulator of the grouped MoE down (16 x 2048 x 8 B = 256 KiB).
+    const uint64_t moe_det_bytes =
+        moe_det_ ? align_up(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize * sizeof(unsigned long long), 256) : 0ull;
+    const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes + moe_det_bytes;
     const uint64_t total_runtime = total_state_bytes + scratch_bytes;
 
     if (!runtime_vram_.init(total_runtime, err)) return false;
@@ -834,6 +839,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_b_hc_inject_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcCount);
     d_b_mixed_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
     d_b_block_out_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
+    if (moe_det_) {
+        const uint64_t acc_bytes = static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize * sizeof(unsigned long long);
+        d_moe_det_acc_ = static_cast<unsigned long long*>(runtime_vram_.alloc(acc_bytes, 256));
+        if (!cuda_memset_zero_async(d_moe_det_acc_, acc_bytes, nullptr, err) || !cuda_sync(err)) return false;
+    }
     // Keep >= 1 MiB for gemv_q6_lmhead_argmax_batch (970 KB) and topk_batch_f32 (256 KB)!
     d_b_tmp8192_ = alloc_f32(std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim, 262144ull));
     d_b_tmp4096_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kGdnValDim);

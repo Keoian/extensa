@@ -798,6 +798,60 @@ void test_phase4_dflash2_kernels() {
         std::printf("[PASS] nvfp4_experts_batch_grouped_q8 dp4a (B=%u, max_diff=%.2e, rel=%.4f)\n",
                     B, max_diff, max_diff / max_ref);
         EXTENSA_ASSERT(max_diff / max_ref < 0.06f);
+
+        // EXTENSA_MOE_DET: the same expert three times (weights x1, x0.5, x0.25 of h_pw) through the int64 accumulator.
+        // Result must be bitwise equal for two orders of the unique list and match 1.75 x the float path.
+        {
+            // The 32 MiB test arena is full here: one scratch allocation outside it, carved up (32 KiB, freed never).
+            void* scratch = nullptr;
+            EXTENSA_ASSERT_MSG(cuda_malloc_dev(&scratch, 32u << 10, err), err.c_str());
+            auto* sb = static_cast<uint8_t*>(scratch);
+            auto* d_acc = reinterpret_cast<unsigned long long*>(sb);                 // 12 KiB
+            auto* d_out_det = reinterpret_cast<float*>(sb + (12u << 10));            // 6 KiB
+            auto* d_uslots3 = reinterpret_cast<const uint8_t**>(sb + (18u << 10));
+            auto* d_uoff3 = reinterpret_cast<uint32_t*>(sb + (19u << 10));
+            auto* d_ucnt3 = reinterpret_cast<uint32_t*>(sb + (20u << 10));
+            auto* d_ptok3 = reinterpret_cast<uint32_t*>(sb + (21u << 10));
+            auto* d_pw3 = reinterpret_cast<float*>(sb + (22u << 10));
+            auto* d_iq8_3 = sb + (24u << 10);                                        // 18 pairs x INTER
+            auto* d_isc_3 = reinterpret_cast<float*>(sb + (28u << 10));              // 18 pairs x INTER / 16
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_acc, B * H * 8, nullptr, err), err.c_str());
+            const float scale[3] = {1.0f, 0.5f, 0.25f};
+            std::vector<std::vector<float>> outs;
+            const uint32_t orders[2][3] = {{0u, 1u, 2u}, {2u, 0u, 1u}};
+            for (const auto& ord : orders) {
+                const uint8_t* us[3] = {d_slot, d_slot, d_slot};
+                uint32_t uo[3], uc[3] = {B, B, B}, pt[3 * B];
+                float pw[3 * B];
+                for (uint32_t u = 0; u < 3u; ++u) {
+                    uo[u] = u * B;
+                    for (uint32_t b = 0; b < B; ++b) {
+                        pt[u * B + b] = b;
+                        pw[u * B + b] = h_pw[b] * scale[ord[u]];
+                    }
+                }
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_uslots3, us, sizeof(us), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_uoff3, uo, sizeof(uo), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ucnt3, uc, sizeof(uc), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ptok3, pt, sizeof(pt), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pw3, pw, sizeof(pw), err), err.c_str());
+                EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped_q8(
+                    d_uslots3, d_uoff3, d_ucnt3, 3, d_ptok3, d_pw3, d_x, d_x_q8, d_x_sc, d_iq8_3, d_isc_3,
+                    d_out_det, B, H, INTER,
+                    g_data_off, g_scale_off, u_data_off, u_scale_off, d_data_off, d_scale_off, meta_off,
+                    nullptr, err, true, false, nullptr, 0.0f, 0.0f, d_acc), err.c_str());
+                EXTENSA_ASSERT_MSG(ops::moe_det_flush(d_acc, d_out_det, B * H, nullptr, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+                outs.emplace_back(B * H);
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(outs.back().data(), d_out_det, B * H * 4, err), err.c_str());
+            }
+            EXTENSA_ASSERT(std::memcmp(outs[0].data(), outs[1].data(), B * H * 4) == 0);
+            float det_diff = 0.0f;
+            for (size_t i = 0; i < h_og.size(); ++i) det_diff = std::max(det_diff, std::fabs(outs[0][i] - 1.75f * h_og[i]));
+            std::printf("[PASS] nvfp4_experts_batch_grouped_q8 det accumulator (order-independent, max_diff vs float %.2e)\n",
+                        det_diff);
+            EXTENSA_ASSERT(det_diff / max_ref < 1e-5f);
+        }
     }
 }
 

@@ -448,7 +448,42 @@ struct LookaheadTrace {
 };
 LookaheadTrace g_la_trace{};
 
+// EXTENSA_DET_TRACE=<file> (diagnostic, off by default): per verify MoE layer, FNV-1a hashes of the MoE input, the
+// router result, the GPU part (hits, then hits + PCIe split) and the CPU part, with stream syncs between the stages.
+struct DetTrace {
+    bool init{false};
+    FILE* f{nullptr};
+    uint64_t call{0};
+    FILE* get() {
+        if (!init) {
+            init = true;
+            const char* p = std::getenv("EXTENSA_DET_TRACE");
+            if (p != nullptr && p[0] != '\0') f = std::fopen(p, "ab");
+        }
+        return f;
+    }
+};
+DetTrace g_det_trace{};
+
+uint64_t det_fnv(const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
 }  // namespace
+
+void det_trace_mark(const char* s) {
+    if (FILE* f = g_det_trace.get()) {
+        std::fprintf(f, "# %s\n", s);
+        std::fflush(f);
+        g_det_trace.call = 0;
+    }
+}
 
 void round_trace_xmark(int i) { g_round_trace.xm(i); }
 bool round_trace_on() { return g_round_trace.on(); }
@@ -1077,6 +1112,17 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     static const bool force_midround = (std::getenv("EXTENSA_MIDROUND_PROMO") != nullptr &&
                                         std::atoi(std::getenv("EXTENSA_MIDROUND_PROMO")) != 0);
     const bool fuse_v2 = decode_fuse_v2_enabled();
+    // EXTENSA_MOE_DET: grouped down launches accumulate in d_moe_det_acc_ (zeroed at init); moe_det_flush adds it to
+    // d_b_block_out_ and re-zeroes it once per layer before the combine. Flushing an untouched accumulator adds zeros.
+    unsigned long long* const det = (moe_det_ && d_moe_det_acc_ != nullptr && batch <= kMaxPrefillBatch) ? d_moe_det_acc_ : nullptr;
+    // Hits recorded in a decode graph (EXTENSA_DECODE_GRAPH=1) keep the accumulator pointer of their capture, so with
+    // pre-MoE graphs the flush always runs when the accumulator exists.
+    bool det_flushed = (det == nullptr) && !(pre_moe_graphed && d_moe_det_acc_ != nullptr);
+    auto det_flush = [&]() -> bool {
+        if (det_flushed) return true;
+        det_flushed = true;
+        return ops::moe_det_flush(d_moe_det_acc_, d_b_block_out_, batch * S::kHiddenSize, stream_, err);
+    };
 
     // B3: Dedicated zero-sync all_vram path for 24-96 GB GPUs where all 10,240 experts fit in VRAM!
     // Uses moe_router_top8_and_plan_batch directly on d_expert_to_slot_ (identity gid -> gid) with
@@ -1148,7 +1194,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 el.up_data_off, el.up_scale_off,
                 el.down_data_off, el.down_scale_off,
                 el.meta_off, stream_, err, /*zero_out=*/true,
-                /*x_q8_ready=*/false, /*num_unique_dev=*/d_num_unique_hits_);
+                /*x_q8_ready=*/false, /*num_unique_dev=*/d_num_unique_hits_, 0.0f, 0.0f, det);
         } else {
             ok_hits = ops::nvfp4_experts_batch_grouped(
                 d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
@@ -1164,6 +1210,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 /*num_unique_dev=*/d_num_unique_hits_);
         }
         if (!ok_hits) return false;
+        if (!det_flush()) return false;
         const uint32_t all_gpu_mask = (batch >= 32u) ? 0xFFFFFFFFu : ((1u << batch) - 1u);
         stats_.expert_cache_hits += static_cast<uint64_t>(batch) * S::kTopK;
         if (verify_mode) stats_.decode_expert_hits += static_cast<uint64_t>(batch) * S::kTopK;
@@ -1429,7 +1476,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                     el.up_data_off, el.up_scale_off,
                     el.down_data_off, el.down_scale_off,
                     el.meta_off, stream_, err, /*zero_out=*/true,
-                    /*x_q8_ready=*/false, /*num_unique_dev=*/d_num_unique_hits_);
+                    /*x_q8_ready=*/false, /*num_unique_dev=*/d_num_unique_hits_, 0.0f, 0.0f, det);
             } else {
                 ok_hits = ops::nvfp4_experts_batch_grouped(
                     d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
@@ -1474,6 +1521,25 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                     static_cast<size_t>(batch) * S::kTopK * sizeof(float));
     }
     const auto t_rtr_ready = join_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    FILE* const dtf = verify_mode ? g_det_trace.get() : nullptr;
+    if (dtf) {
+        if (layer_idx == 0u) ++g_det_trace.call;
+        uint64_t hx = 0, hb = 0;
+        if (!det_hash_dev(d_b_mixed_, static_cast<size_t>(batch) * S::kHiddenSize * sizeof(float), hx, err)) return false;
+        if (use_device_plan && !det_hash_dev(d_b_block_out_, static_cast<size_t>(batch) * S::kHiddenSize * sizeof(float), hb, err))
+            return false;
+        std::fprintf(dtf, "R %llu %u map %016llx all %016llx\n", static_cast<unsigned long long>(g_det_trace.call), layer_idx,
+                     static_cast<unsigned long long>(det_fnv(expert_to_slot_.data() + static_cast<size_t>(layer_idx) * S::kNumExperts,
+                                                             S::kNumExperts * sizeof(int32_t))),
+                     static_cast<unsigned long long>(layer_idx == 0u ? det_fnv(slot_to_expert_.data(), slot_to_expert_.size() * sizeof(int32_t)) : 0ull));
+        // (with EXTENSA_MOE_DET the hits sit in the accumulator until the flush, so "hits" is the zeroed buffer)
+        std::fprintf(dtf, "E %llu %u %u x %016llx ids %016llx w %016llx hits %016llx\n",
+                     static_cast<unsigned long long>(g_det_trace.call), layer_idx, batch,
+                     static_cast<unsigned long long>(hx),
+                     static_cast<unsigned long long>(det_fnv(h_b_ids_, static_cast<size_t>(batch) * S::kTopK * sizeof(int32_t))),
+                     static_cast<unsigned long long>(det_fnv(h_b_weights_, static_cast<size_t>(batch) * S::kTopK * sizeof(float))),
+                     static_cast<unsigned long long>(hb));
+    }
 
     // Drain completed inter-round and legacy ring promotions (when not frozen by use_device_plan)
     if (!use_device_plan) {
@@ -1737,7 +1803,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                     el.up_data_off, el.up_scale_off,
                     el.down_data_off, el.down_scale_off,
                     el.meta_off, stream_, err, /*zero_out=*/true,
-                    /*x_q8_ready=*/false);
+                    /*x_q8_ready=*/false, nullptr, 0.0f, 0.0f, det);
             } else {
                 ok_hits = ops::nvfp4_experts_batch_grouped(
                     d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_, num_unique_hits,
@@ -1944,7 +2010,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                     el.up_data_off, el.up_scale_off,
                     el.down_data_off, el.down_scale_off,
                     el.meta_off, stream_, err, /*zero_out=*/!gpu_out_zeroed,
-                    /*x_q8_ready=*/gpu_out_zeroed);
+                    /*x_q8_ready=*/gpu_out_zeroed, nullptr, 0.0f, 0.0f, det);
             } else {
                 ok_pcie = ops::nvfp4_experts_batch_grouped(
                     d_p_unique_slots_, d_p_unique_off_, d_p_unique_cnt_, u_pcie + u_sub,
@@ -1968,6 +2034,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
         }
 
+        if (!det_flush()) return false;
         if (skip_scale_any) {
             // EXTENSA_MOE_SKIP renormalisation of the GPU part (hits + PCIe split + substitutes); CPU weights are prescaled.
             if (!dflash2_kernels::scale_rows16(d_b_block_out_, S::kHiddenSize, skip_scale, batch, stream_, err)) return false;
@@ -2160,6 +2227,18 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         if (tok_has_cpu_miss[t] != 0u) has_cpu_mask |= (1u << t);
     }
     const bool cpu_ret_f16 = (has_cpu_mask != 0u && use_gpu_q8_f16);
+    if (!det_flush()) return false;
+    if (dtf) {
+        uint64_t hg = 0, hc = 0;
+        if (!det_hash_dev(d_b_block_out_, static_cast<size_t>(batch) * S::kHiddenSize * sizeof(float), hg, err)) return false;
+        if (has_cpu_mask != 0u &&
+            !det_hash_dev(d_b_tmp8192_, static_cast<size_t>(batch) * S::kHiddenSize * (cpu_ret_f16 ? 2u : 4u), hc, err))
+            return false;
+        std::fprintf(dtf, "M %llu %u gpu %016llx cpu %016llx uh %u um %u up %u gm %x cm %x\n",
+                     static_cast<unsigned long long>(g_det_trace.call), layer_idx, static_cast<unsigned long long>(hg),
+                     static_cast<unsigned long long>(hc), num_unique_hits, num_unique_misses, tr_u_pcie, has_gpu_mask,
+                     has_cpu_mask);
+    }
     if (tl_pending_moe_combine.owner == this && tl_pending_moe_combine.defer_combine) {
         tl_pending_moe_combine.has_gpu_mask = has_gpu_mask;
         tl_pending_moe_combine.has_cpu_mask = has_cpu_mask;
@@ -2978,7 +3057,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 el.up_data_off, el.up_scale_off,
                 el.down_data_off, el.down_scale_off,
                 el.meta_off, stream_, rerr, /*zero_out=*/true,
-                /*x_q8_ready=*/false, /*num_unique_dev=*/d_num_unique_hits_);
+                /*x_q8_ready=*/false, /*num_unique_dev=*/d_num_unique_hits_, 0.0f, 0.0f,
+                (all_vram_g && fuse_v2) ? nullptr : (moe_det_ ? d_moe_det_acc_ : nullptr));
         }
         return ops::nvfp4_experts_batch_grouped(
             d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
@@ -3727,6 +3807,17 @@ bool Qwen4Engine::rollback_verify_state(uint32_t accepted,
         prev_tok2_ = prev_tok1_;
         prev_tok1_ = verify_ids[t];
     }
+    return true;
+}
+
+// EXTENSA_DET_TRACE helper: FNV-1a of a device buffer after a stream sync.
+bool Qwen4Engine::det_hash_dev(const void* d, size_t bytes, uint64_t& h, std::string& err) {
+    static std::vector<uint8_t> buf;
+    buf.resize(bytes);
+    if (!cuda_stream_sync(stream_, err)) return false;
+    if (!cuda_copy_d2h_async(buf.data(), d, bytes, stream_, err)) return false;
+    if (!cuda_stream_sync(stream_, err)) return false;
+    h = det_fnv(buf.data(), bytes);
     return true;
 }
 

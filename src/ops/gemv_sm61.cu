@@ -768,6 +768,25 @@ nvfp4_grouped_gate_up_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ uni
     }
 }
 
+// EXTENSA_MOE_DET: deterministic MoE down accumulation. With det != nullptr each weighted partial is rounded to a
+// 2^-36 fixed-point int64 and added with an integer atomic (exact and order-independent), and moe_det_flush() adds
+// the sum to the float output afterwards. det == nullptr keeps the float atomicAdd (order-dependent rounding).
+__device__ __forceinline__ void moe_down_acc(float* out, unsigned long long* det, size_t idx, float v) {
+    if (det != nullptr) {
+        atomicAdd(det + idx, static_cast<unsigned long long>(__float2ll_rn(v * 68719476736.0f)));
+    } else {
+        atomicAdd(out + idx, v);
+    }
+}
+
+__global__ void moe_det_flush_kernel(unsigned long long* __restrict__ acc, float* __restrict__ out, uint32_t n) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const long long v = static_cast<long long>(acc[i]);
+    acc[i] = 0ull;
+    out[i] += static_cast<float>(static_cast<double>(v) * (1.0 / 68719476736.0));
+}
+
 // sm_61 B2 grouped Down + weighted atomic accumulate: 16 hidden rows/CTA, inter q8 staged per tile.
 // ShiftLoad = shift/mask smem loads (needs every g-tile full: inter % 512 == 0, host-guarded);
 // MinBlocks lets the prefill <32>-token instantiation use __launch_bounds__(256,1) (measured on a GTX 1070: 32 tok +
@@ -789,7 +808,8 @@ nvfp4_grouped_down_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ unique
                                        uint64_t down_data_off,
                                        uint64_t down_scale_off,
                                        uint64_t meta_off,
-                                       const uint32_t* __restrict__ num_unique_dev) {
+                                       const uint32_t* __restrict__ num_unique_dev,
+                                       unsigned long long* __restrict__ det = nullptr) {
     const uint32_t u_idx = blockIdx.y;
     if (num_unique_dev && u_idx >= *num_unique_dev) return;
     const uint32_t off = unique_off[u_idx];
@@ -882,16 +902,16 @@ nvfp4_grouped_down_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ unique
             const float s1 = halving_sum<32>(acc1, lane);
             const uint32_t t = halving_idx<32>(lane);
             if (t < tc) {
-                atomicAdd(&out[static_cast<size_t>(s_tok[t]) * hidden_size + row0], s0 * s_w[t]);
-                atomicAdd(&out[static_cast<size_t>(s_tok[t]) * hidden_size + row1], s1 * s_w[t]);
+                moe_down_acc(out, det, static_cast<size_t>(s_tok[t]) * hidden_size + row0, s0 * s_w[t]);
+                moe_down_acc(out, det, static_cast<size_t>(s_tok[t]) * hidden_size + row1, s1 * s_w[t]);
             }
         } else
         for (uint32_t t = 0; t < tc; ++t) {
             const float red0 = warp_sum(acc0[t]) * s_w[t];
             const float red1 = warp_sum(acc1[t]) * s_w[t];
             if (lane == 0u) {
-                atomicAdd(&out[static_cast<size_t>(s_tok[t]) * hidden_size + row0], red0);
-                atomicAdd(&out[static_cast<size_t>(s_tok[t]) * hidden_size + row1], red1);
+                moe_down_acc(out, det, static_cast<size_t>(s_tok[t]) * hidden_size + row0, red0);
+                moe_down_acc(out, det, static_cast<size_t>(s_tok[t]) * hidden_size + row1, red1);
             }
         }
         if (t0 + TC_MAX < cnt) __syncthreads();
@@ -1119,7 +1139,8 @@ nvfp4_grouped_down_q8_pf_sm61_kernel(const uint8_t* const* __restrict__ unique_s
                                      uint64_t down_data_off,
                                      uint64_t down_scale_off,
                                      uint64_t meta_off,
-                                     const uint32_t* __restrict__ num_unique_dev) {
+                                     const uint32_t* __restrict__ num_unique_dev,
+                                     unsigned long long* __restrict__ det = nullptr) {
     constexpr uint32_t kInter = 512u;
     constexpr uint32_t kGroups = kInter >> 4;  // 32 = one tile, lane = group
     const uint32_t u_idx = blockIdx.y;
@@ -1193,7 +1214,7 @@ nvfp4_grouped_down_q8_pf_sm61_kernel(const uint8_t* const* __restrict__ unique_s
             const uint32_t k = halving_idx<NV>(lane);
             const uint32_t kt = k / RPW;
             if ((lane & (32u / NV - 1u)) == 0u && kt < tc) {
-                atomicAdd(&out[static_cast<size_t>(s_tok[kt]) * hidden_size + rbase + (k % RPW)], sv * s_w[kt]);
+                moe_down_acc(out, det, static_cast<size_t>(s_tok[kt]) * hidden_size + rbase + (k % RPW), sv * s_w[kt]);
             }
         } else {
 #pragma unroll
@@ -1219,7 +1240,7 @@ nvfp4_grouped_down_q8_pf_sm61_kernel(const uint8_t* const* __restrict__ unique_s
             for (uint32_t t = 0; t < TC_MAX; ++t) {
                 if (t < tc) {
                     const float red = warp_sum(acc[t]) * s_w[t];
-                    if (lane == 0u) atomicAdd(&out[static_cast<size_t>(s_tok[t]) * hidden_size + rbase + j], red);
+                    if (lane == 0u) moe_down_acc(out, det, static_cast<size_t>(s_tok[t]) * hidden_size + rbase + j, red);
                 }
             }
         }
@@ -4564,7 +4585,8 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
                                     bool x_q8_ready,
                                     const uint32_t* num_unique_dev,
                                     float gate_softcap,
-                                    float up_softcap) {
+                                    float up_softcap,
+                                    unsigned long long* det_acc) {
     auto cs = static_cast<cudaStream_t>(stream);
     cudaError_t e = cudaSuccess;
     // Zero the output inside the quantize kernel when it runs (same batch x hidden grid), else memset.
@@ -4624,11 +4646,11 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
         if (moe_dn_halve_enabled()) {
             nvfp4_grouped_down_q8_pf_sm61_kernel<8u, 1u, 4u, true><<<dim3(hidden_size / 64u, num_unique), 256u, 0, cs>>>(
                 unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev, inter_q8, inter_sc, out_dev,
-                hidden_size, down_data_off, down_scale_off, meta_off, num_unique_dev);
+                hidden_size, down_data_off, down_scale_off, meta_off, num_unique_dev, det_acc);
         } else {
             nvfp4_grouped_down_q8_pf_sm61_kernel<8u, 1u, 4u><<<dim3(hidden_size / 64u, num_unique), 256u, 0, cs>>>(
                 unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev, inter_q8, inter_sc, out_dev,
-                hidden_size, down_data_off, down_scale_off, meta_off, num_unique_dev);
+                hidden_size, down_data_off, down_scale_off, meta_off, num_unique_dev, det_acc);
         }
         e = cudaGetLastError();
         if (e != cudaSuccess) {
@@ -4687,7 +4709,7 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
     nvfp4_grouped_down_q8_dp4a_sm61_kernel<SL, TC, MB><<<grid_d, 256u, 0, cs>>>(                    \
         unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,                 \
         inter_q8, inter_sc, out_dev, hidden_size, inter_size,                                       \
-        down_data_off, down_scale_off, meta_off, num_unique_dev)
+        down_data_off, down_scale_off, meta_off, num_unique_dev, det_acc)
     if (batch <= 8u) {
         // Decode down TC_MAX 8->2. Real 16K decode shape is num_unique~11, cnt 1-4 (avg ~2.5,
         // logged with a temporary shape trace); TC=8 over-allocates acc regs/smem for 1-4 tokens. A
@@ -4699,7 +4721,7 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
         nvfp4_grouped_down_q8_dp4a_sm61_kernel<true, 32u, 1u, true><<<grid_d, 256u, 0, cs>>>(
             unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
             inter_q8, inter_sc, out_dev, hidden_size, inter_size,
-            down_data_off, down_scale_off, meta_off, num_unique_dev);
+            down_data_off, down_scale_off, meta_off, num_unique_dev, det_acc);
     } else if (dn_shift) {
         SM61_LAUNCH_DOWN(true, 32u, 1);
     } else {
@@ -4709,6 +4731,17 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
     e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("nvfp4_grouped_down_q8_dp4a_sm61 launch: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+bool moe_det_flush(unsigned long long* acc, float* out, uint32_t n, void* stream, std::string& err) {
+    if (n == 0u) return true;
+    moe_det_flush_kernel<<<(n + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(acc, out, n);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("moe_det_flush launch: ") + cudaGetErrorString(e);
         return false;
     }
     return true;

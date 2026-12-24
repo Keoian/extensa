@@ -120,6 +120,7 @@ void print_usage() {
         "  extensa skip-eval   <model_dir> --dflash <dflash_dir> (--prompt-file PATH | --prompt-list PATH) --out FILE.jsonl\n"
         "                      [--arms \"off;light;fast;tau=0.05\"] [--temps 0,0.7] [--max-tokens N] [--tf-tokens N] [--tf-file PATH]\n"
         "                      [--rot N] [--ctx N] [--raw] [--effort E]   (EXTENSA_MOE_SKIP evaluation; first arm = reference)\n"
+        "                      [--gen-frozen]   (arms det0/det1 = EXTENSA_MOE_DET off/on, chk1/chk2 = EXTENSA_CPU_CHECK 1/2)\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
@@ -1000,6 +1001,7 @@ struct SkipEvalOpts {
     bool no_gen{false};
     bool reprefill{false};  // diagnostic: re-prefill instead of fork_restore before each tf arm
     bool tf_live{false};    // tf with live expert promotions (default: residency frozen at the fork point)
+    bool gen_frozen{false}; // gen with residency frozen at the fork point (diagnostic; default: live promotions)
     uint32_t gen_arms{0};   // gen only the first N arms (0 = all)
     bool warmup{false};     // one discarded gen of the first arm before each temperature's arms
 };
@@ -1055,8 +1057,16 @@ int cmd_skip_eval_qwen4(const std::string& model_dir, const std::string& dflash_
         return 2;
     }
     std::vector<MoeSkipPolicy> pol;
+    std::vector<uint32_t> chk_mode;  // arms "chk1" / "chk2": policy off with EXTENSA_CPU_CHECK mode 1 / 2 for that arm
+    std::vector<int> det_mode;       // arms "det0" / "det1": policy off with EXTENSA_MOE_DET off / on for that arm
     for (const auto& a : o.arms) {
         MoeSkipPolicy p;
+        chk_mode.push_back(a == "chk1" ? 1u : (a == "chk2" ? 2u : 0u));
+        det_mode.push_back(a == "det0" ? 0 : (a == "det1" ? 1 : -1));
+        if (chk_mode.back() != 0u || det_mode.back() >= 0) {
+            pol.push_back(p);
+            continue;
+        }
         if (!parse_moe_skip(a.c_str(), p, &err)) {
             std::fprintf(stderr, "bad arm '%s': %s\n", a.c_str(), err.c_str());
             return 2;
@@ -1157,6 +1167,7 @@ int cmd_skip_eval_qwen4(const std::string& model_dir, const std::string& dflash_
         return 1;
     }
     const MoeSkipPolicy env_policy = eng.moe_skip();
+    const bool env_det = eng.moe_det();
     std::fprintf(stderr, "[skip-eval] %zu prompt(s), %zu arm(s), slots=%u, ctx=%u\n", prompts.size(), pol.size(),
                  w.expert_cache_slots, ctx_tokens);
     const size_t V = S::kVocabSize;
@@ -1219,6 +1230,8 @@ int cmd_skip_eval_qwen4(const std::string& model_dir, const std::string& dflash_
                     return 1;
                 }
                 if (!eng.set_moe_skip(pol[ai], err)) return 1;
+                eng.set_moe_det(det_mode[ai] >= 0 ? (det_mode[ai] == 1) : env_det);
+                eng.set_freeze_residency(o.gen_frozen);
                 eng.reset_stats();
                 SamplingParams sp;
                 sp.temperature = o.temps[ti];
@@ -1248,6 +1261,7 @@ int cmd_skip_eval_qwen4(const std::string& model_dir, const std::string& dflash_
                     if (step.empty()) break;
                 }
                 const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+                eng.set_freeze_residency(false);
                 const auto ds = eng.stats();
                 const double nr = std::max<double>(1.0, static_cast<double>(ds.spec_rounds));
                 const double hit = 100.0 * ds.decode_expert_hits /
@@ -1314,21 +1328,37 @@ int cmd_skip_eval_qwen4(const std::string& model_dir, const std::string& dflash_
                     return 1;
                 }
                 if (!eng.set_moe_skip(pol[ai], err)) return 1;
+                eng.set_cpu_check_mode(chk_mode[ai]);
+                eng.set_moe_det(det_mode[ai] >= 0 ? (det_mode[ai] == 1) : env_det);
                 eng.set_freeze_residency(!o.tf_live);
+                {
+                    char mk[96];
+                    std::snprintf(mk, sizeof(mk), "tf p%zu arm %zu oi %zu", pi, ai, oi);
+                    det_trace_mark(mk);
+                }
                 eng.reset_stats();
                 std::vector<double> kl;
                 std::vector<double> nll;
                 uint32_t agree = 0, npos = 0, agree_x = 0;
                 std::vector<float> cur_lp;
+                uint64_t lhash = 1469598103934665603ull;
+                double vsec = 0.0;  // verify_forward_rows time only (excludes the host KL work)
                 const auto t0 = Clock::now();
                 for (uint32_t off = 0; off < M; off += 8u) {
                     const uint32_t b = std::min<uint32_t>(8u, M - off);
                     if (b < 2u && off > 0u) break;  // the verify path needs >= 2 rows
+                    const auto tv0 = Clock::now();
                     if (!eng.verify_forward_rows(X.data() + off, b, err)) {
                         std::fprintf(stderr, "tf forward error: %s\n", err.c_str());
                         return 1;
                     }
+                    vsec += std::chrono::duration<double>(Clock::now() - tv0).count();
                     if (!eng.copy_logits_rows_to_host(rows, b, err)) return 1;
+                    for (size_t q = 0; q < static_cast<size_t>(b) * V; ++q) {  // FNV-1a over the logit bits
+                        uint32_t bits;
+                        std::memcpy(&bits, rows.data() + q, 4);
+                        lhash = (lhash ^ bits) * 1099511628211ull;
+                    }
                     for (uint32_t r = 0; r < b; ++r) {
                         const uint32_t i = off + r;  // logits after X[i] predict X[i+1]
                         if (i + 1u >= M) break;
@@ -1368,6 +1398,7 @@ int cmd_skip_eval_qwen4(const std::string& model_dir, const std::string& dflash_
                 }
                 const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
                 eng.set_freeze_residency(false);
+                eng.set_cpu_check_mode(0u);
                 const auto ds = eng.stats();
                 std::string kls, nlls;
                 for (size_t q = 0; q < kl.size(); ++q) {
@@ -1380,10 +1411,10 @@ int cmd_skip_eval_qwen4(const std::string& model_dir, const std::string& dflash_
                 const double calls = std::max<double>(1.0, (M + 7u) / 8u);
                 std::fprintf(out,
                              "{\"phase\":\"tf\",\"prompt\":%zu,\"arm\":\"%s\",\"arm_i\":%zu,\"rep\":%d,\"src\":\"%s\","
-                             "\"npos\":%u,\"agree\":%u,\"agree_x\":%u,\"sec\":%.3f,\"cpu_call\":%.3f,\"drop_call\":%.3f,\"kl\":[%s],"
+                             "\"lhash\":\"%016llx\",\"vsec\":%.4f,\"npos\":%u,\"agree\":%u,\"agree_x\":%u,\"sec\":%.3f,\"cpu_call\":%.3f,\"drop_call\":%.3f,\"kl\":[%s],"
                              "\"nll\":[%s]}\n",
                              pi, json_esc(o.arms[ai]).c_str(), ai, (oi + 1 == order.size()) ? 1 : 0,
-                             (tf_text_ids.empty() && tf_per_prompt[pi].empty()) ? "greedy" : "text", npos, agree, agree_x, sec, ds.decode_cpu_experts / calls,
+                             (tf_text_ids.empty() && tf_per_prompt[pi].empty()) ? "greedy" : "text", static_cast<unsigned long long>(lhash), vsec, npos, agree, agree_x, sec, ds.decode_cpu_experts / calls,
                              ds.skip_dropped_experts / calls, kls.c_str(), nlls.c_str());
                 std::fflush(out);
                 double mkl = 0.0;
@@ -2219,6 +2250,10 @@ int main(int argc, char** argv) {
         }
         if (a == "--tf-reprefill") {
             skip_eval.reprefill = true;
+            continue;
+        }
+        if (a == "--gen-frozen") {
+            skip_eval.gen_frozen = true;
             continue;
         }
         if (a == "--no-gen") {
