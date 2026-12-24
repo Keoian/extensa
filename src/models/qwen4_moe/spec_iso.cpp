@@ -4,6 +4,7 @@
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -133,6 +134,97 @@ uint32_t spec_iso_choose_window(const SpecCostModel& cm,
         exp_cur += cum;
     }
     return W;
+}
+
+// ---- EXTENSA_SPEC_ACC ----
+// Coefficients: logistic regression (L2 1.0) on all greedy FULLV rounds of the SPEC_PRED traces (tr0 + tr1,
+// 1K/16K/64K chat + code); fit script logs\accept\scripts\run3.py (orchestration). Feature order as in
+// spec_acc_slot_prob. Request-level 4-fold CV: log-loss 0.399 (ISO) -> 0.355, replayed greedy tok/s +1.1%.
+const float kSpecAccCoef[kSpecAccFeatures] = {
+    -0.985463f,                                                           // bias
+    0.050186f,  -0.091824f, -0.270636f, -0.166907f, -0.174406f, -0.107695f,  // slot 1..6
+    0.202772f,  -0.132853f,                                               // lg(dp), k lg(dp) / 6
+    0.219852f,                                                            // lg(ISO greedy estimate)
+    0.274591f,  0.274591f,                                                // lg(conf), lg(conf_exp)
+    0.108712f,  0.108712f,                                                // k lg(conf) / 6, k lg(conf_exp) / 6
+    -0.230640f,                                                           // lg(conf) lg(dp) / 10
+    0.100906f,  -0.068174f,                                               // lg(sigma), lg(sigma) - lg(draft_p_ema)
+    0.699565f,  0.138336f,  -0.030168f,                                   // min(ml,16)/16, copy-continues, cont lg(dp)/4
+    0.624588f,                                                            // log(pos) / 12
+};
+
+namespace {
+inline float acc_logit_of(float p) {
+    const float c = std::clamp(p, 1e-4f, 1.0f - 1e-4f);
+    return std::log(c / (1.0f - c));
+}
+}  // namespace
+
+bool spec_acc_enabled_from_env(const char* raw) {
+    // Default off: offline replay +1.1% (se 0.2), but live A/B on the GTX 1070 was within noise (reports/ACCEPT.md).
+    if (raw == nullptr || raw[0] == '\0') return false;
+    const std::string s(raw);
+    return s == "1" || s == "on" || s == "true";
+}
+
+bool spec_acc_enabled() {
+    static const bool on = spec_acc_enabled_from_env(std::getenv("EXTENSA_SPEC_ACC"));
+    return on;
+}
+
+float spec_acc_slot_prob(const SpecCostModel& cm, uint32_t k, float dp, float conf, float conf_exp, uint32_t ml_prev,
+                         uint32_t ml_k, int32_t pos) {
+    const float* c = kSpecAccCoef;
+    const uint32_t ks = std::min<uint32_t>(k, 6u);
+    const float kf = static_cast<float>(ks) / 6.0f;
+    const float ldp = acc_logit_of(dp);
+    const float lc = acc_logit_of(conf);
+    const float lce = acc_logit_of(conf_exp);
+    const uint32_t sj = std::min<uint32_t>(k, SpecCostModel::kMaxSlots - 1u);
+    const float lsig = acc_logit_of(cm.sigma[sj]);
+    const float cont = (ml_k >= 2u && ml_k == ml_prev + 1u) ? 1.0f : 0.0f;
+    float z = c[0];
+    if (ks > 0u) z += c[ks];
+    z += c[7] * ldp + c[8] * kf * ldp;
+    z += c[9] * acc_logit_of(spec_iso_pre(SpecIsoMode::kGreedy, k, dp));
+    z += c[10] * lc + c[11] * lce + c[12] * kf * lc + c[13] * kf * lce + c[14] * lc * ldp / 10.0f;
+    z += c[15] * lsig + c[16] * (lsig - acc_logit_of(cm.draft_p_ema[sj]));
+    z += c[17] * static_cast<float>(std::min<uint32_t>(ml_k, 16u)) / 16.0f + c[18] * cont + c[19] * cont * ldp / 4.0f;
+    z += c[20] * std::log(static_cast<float>(std::max<int32_t>(pos, 1))) / 12.0f;
+    return 1.0f / (1.0f + std::exp(-z));
+}
+
+uint32_t spec_acc_choose_window(const SpecCostModel& cm,
+                                const float* dp,
+                                const float* conf,
+                                const float* conf_exp,
+                                uint32_t ml_anchor,
+                                const uint32_t* ml,
+                                int32_t pos,
+                                uint32_t max_V,
+                                uint32_t min_V,
+                                float* out_p) {
+    if (max_V <= 2u || dp == nullptr || conf == nullptr || conf_exp == nullptr || ml == nullptr) return max_V;
+    const uint32_t w_min = std::min<uint32_t>(std::max<uint32_t>(min_V, 2u), max_V);
+    float cum = 1.0f;
+    float exp_tok = 1.0f;
+    uint32_t best_W = w_min;
+    float best_rate = -1.0f;
+    for (uint32_t W = 2u; W <= max_V; ++W) {
+        const uint32_t k = W - 2u;
+        const float p = spec_acc_slot_prob(cm, k, dp[k], conf[k], conf_exp[k], k ? ml[k - 1u] : ml_anchor, ml[k], pos);
+        if (out_p != nullptr) out_p[k] = p;
+        cum *= p;
+        exp_tok += cum;
+        if (W >= w_min) {
+            const float rate = exp_tok / cm.step_ms_linear(W);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_W = W;
+            }
+        }
+    }
+    return best_W;
 }
 
 SpecTrace& SpecTrace::get() {

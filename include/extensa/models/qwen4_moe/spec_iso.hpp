@@ -71,6 +71,31 @@ uint32_t spec_iso_choose_window(const SpecCostModel& cm,
                                 uint32_t min_V,
                                 float* out_q = nullptr);
 
+// ---- EXTENSA_SPEC_ACC (greedy rounds) ----
+// Per-slot acceptance predictor for the greedy verify window: logistic regression on decision-time features only
+// (draft prob, ISO estimate, drafter conf / conf_exp, slot, live sigma[] vs draft_p_ema[], SAM copy match lengths,
+// log position), fitted on 6,669 FULLV-traced greedy rounds (request-level CV; reports/ACCEPT.md). The window is
+// then chosen as in the greedy ISO rule: argmax E[tokens(W)] / step_ms_linear(W). Greedy verification is exact for
+// any W, so this changes speed only. Opt-in: EXTENSA_SPEC_ACC=1 (default off = the ISO tables).
+inline constexpr uint32_t kSpecAccFeatures = 21u;
+extern const float kSpecAccCoef[kSpecAccFeatures];
+bool spec_acc_enabled_from_env(const char* raw);  // unset / empty = off (default); "1" / "on" / "true" = on
+bool spec_acc_enabled();                          // cached getenv("EXTENSA_SPEC_ACC")
+// P(slot k accepted | slots < k accepted). ml_prev = SAM match length before slot k's token (ml_anchor for k = 0).
+float spec_acc_slot_prob(const SpecCostModel& cm, uint32_t k, float dp, float conf, float conf_exp, uint32_t ml_prev,
+                         uint32_t ml_k, int32_t pos);
+// dp / conf / conf_exp / ml hold max_V - 1 slots. out_p (optional) receives the per-slot estimates.
+uint32_t spec_acc_choose_window(const SpecCostModel& cm,
+                                const float* dp,
+                                const float* conf,
+                                const float* conf_exp,
+                                uint32_t ml_anchor,
+                                const uint32_t* ml,
+                                int32_t pos,
+                                uint32_t max_V,
+                                uint32_t min_V,
+                                float* out_p = nullptr);
+
 // ---- EXTENSA_SPEC_TRACE ----
 inline constexpr uint32_t kSpecTraceSlots = 7u;
 

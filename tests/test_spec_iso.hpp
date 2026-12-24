@@ -428,4 +428,64 @@ inline void test_spec_cost_linear() {
     }
 }
 
+inline void test_spec_acc() {
+    using namespace extensa::models::qwen4_moe;
+    std::printf("[TEST] spec_acc greedy acceptance predictor\n");
+    EXTENSA_ASSERT(!spec_acc_enabled_from_env(nullptr));  // default off
+    EXTENSA_ASSERT(!spec_acc_enabled_from_env(""));
+    EXTENSA_ASSERT(spec_acc_enabled_from_env("on"));
+    EXTENSA_ASSERT(spec_acc_enabled_from_env("1"));
+    EXTENSA_ASSERT(!spec_acc_enabled_from_env("0"));
+    EXTENSA_ASSERT(!spec_acc_enabled_from_env("off"));
+
+    // Reference values from the offline fit (logs/accept/scripts/acc.py featF, same coefficients).
+    SpecCostModel cm;
+    const float sig[7] = {0.9f, 0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.3f};
+    const float dpe[7] = {0.85f, 0.7f, 0.6f, 0.55f, 0.5f, 0.5f, 0.5f};
+    for (uint32_t j = 0u; j < 7u; ++j) {
+        cm.sigma[j] = sig[j];
+        cm.draft_p_ema[j] = dpe[j];
+        cm.slot_obs[j] = 5u;
+    }
+    const float dp[7] = {0.98f, 0.9f, 0.6f, 0.97f, 0.3f, 0.05f, 0.8f};
+    const float cf[7] = {0.95f, 0.85f, 0.5f, 0.9f, 0.4f, 0.2f, 0.7f};
+    const uint32_t ml[7] = {3u, 4u, 0u, 0u, 2u, 3u, 0u};
+    const uint32_t ml_anchor = 2u;
+    const int32_t pos = 20000;
+    const float ref[7] = {0.929272f, 0.833602f, 0.403554f, 0.831153f, 0.288545f, 0.139697f, 0.594892f};
+    for (uint32_t k = 0u; k < 7u; ++k) {
+        const float p = spec_acc_slot_prob(cm, k, dp[k], cf[k], cf[k], k ? ml[k - 1u] : ml_anchor, ml[k], pos);
+        EXTENSA_ASSERT(std::fabs(p - ref[k]) < 2e-4f);
+    }
+
+    // Window = argmax E[tokens(W)] / step_ms_linear(W) over the predicted chain, min window honoured.
+    for (uint32_t min_v = 2u; min_v <= 8u; ++min_v) {
+        float out_p[7]{};
+        const uint32_t W = spec_acc_choose_window(cm, dp, cf, cf, ml_anchor, ml, pos, 8u, min_v, out_p);
+        float cum = 1.0f, e = 1.0f, best = -1.0f;
+        uint32_t bw = min_v;
+        for (uint32_t w = 2u; w <= 8u; ++w) {
+            EXTENSA_ASSERT(std::fabs(out_p[w - 2u] - ref[w - 2u]) < 2e-4f);
+            cum *= out_p[w - 2u];
+            e += cum;
+            if (w >= min_v && e / cm.step_ms_linear(w) > best) {
+                best = e / cm.step_ms_linear(w);
+                bw = w;
+            }
+        }
+        EXTENSA_ASSERT(W == bw && W >= min_v && W <= 8u);
+    }
+    EXTENSA_ASSERT(spec_acc_choose_window(cm, dp, cf, cf, ml_anchor, ml, pos, 2u, 2u) == 2u);
+    EXTENSA_ASSERT(spec_acc_choose_window(cm, dp, cf, cf, ml_anchor, nullptr, pos, 8u, 2u) == 8u);
+    // Confident chain -> wide window; hopeless first slot -> narrowest window.
+    const float hi[7] = {0.999f, 0.999f, 0.999f, 0.999f, 0.999f, 0.999f, 0.999f};
+    const float lo[7] = {0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f};
+    const uint32_t mlc[7] = {5u, 6u, 7u, 8u, 9u, 10u, 11u};
+    for (uint32_t j = 0u; j < 7u; ++j) cm.sigma[j] = 0.95f;
+    const uint32_t w_hi = spec_acc_choose_window(cm, hi, hi, hi, 4u, mlc, pos, 8u, 2u);
+    const uint32_t w_lo = spec_acc_choose_window(cm, lo, lo, lo, 0u, ml, pos, 8u, 2u);
+    EXTENSA_ASSERT(w_hi == 8u && w_lo == 2u);
+    std::printf("[PASS] spec_acc greedy acceptance predictor (W hi=%u lo=%u)\n", w_hi, w_lo);
+}
+
 }  // namespace extensa::tests
