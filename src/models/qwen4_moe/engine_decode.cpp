@@ -4165,13 +4165,13 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 return (e != nullptr && e[0] != '\0') ? static_cast<uint32_t>(std::clamp(std::atoi(e), 2, 8)) : 2u;
             }();
             const bool greedy_iso = (iso_mode == SpecIsoMode::kGreedy);
-            if (greedy_iso && spec_acc_enabled() && max_V >= 3u && max_V - 1u <= kSpecTraceSlots) {
-                // EXTENSA_SPEC_ACC=1 (opt-in, greedy): logistic per-slot acceptance predictor (spec_iso.hpp).
+            if (greedy_iso && spec_acc_for_request(params.seed) && max_V >= 3u && max_V - 1u <= kSpecTraceSlots) {
+                // EXTENSA_SPEC_ACC (default on, greedy; =0 off): logistic per-slot acceptance predictor (spec_iso.hpp).
                 uint32_t acc_ml_anchor = 0u;
                 uint32_t acc_ml[kSpecTraceSlots]{};
                 sam_match_lengths(anchor_tok, draft_ids, max_V - 1u, acc_ml_anchor, acc_ml);
                 V = spec_acc_choose_window(drafter_->cost_model(false), draft_probs, draft_conf, draft_conf_exp,
-                                           acc_ml_anchor, acc_ml, pos_, max_V, iso_min_v);
+                                           acc_ml_anchor, acc_ml, max_V, iso_min_v);
             } else {
                 V = spec_iso_choose_window(drafter_->cost_model(has_stochastic_draft), iso_mode,
                                            greedy_iso ? draft_probs : draft_conf_exp,
