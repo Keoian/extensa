@@ -622,7 +622,11 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
                                     bool x_q8_ready = false,
                                     const uint32_t* num_unique_dev = nullptr,
                                     float gate_softcap = 0.0f,
-                                    float up_softcap = 0.0f);
+                                    float up_softcap = 0.0f,
+                                    unsigned long long* det_acc = nullptr);
+
+// EXTENSA_MOE_DET: out[i] += det_acc[i] * 2^-36 and det_acc[i] = 0 for i < n (after grouped launches given det_acc).
+bool moe_det_flush(unsigned long long* acc, float* out, uint32_t n, void* stream, std::string& err);
 
 // Device-side exactness check of the dual-PRMT E2M1->int8 LUT: writes 32 int32 (16 codes x 2 words,
 // each word = 4 bytes of the repeated code) so unit tests can assert every code maps to 2x magnitude.

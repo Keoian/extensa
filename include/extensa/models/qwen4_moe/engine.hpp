@@ -5,6 +5,7 @@
 #include "extensa/core/sampling.hpp"
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
+#include "extensa/models/qwen4_moe/moe_skip.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/suffix_cache.hpp"
 #include "extensa/models/qwen4_moe/vision.hpp"
@@ -61,6 +62,12 @@ struct EngineStats {
     uint64_t decode_expert_misses{0};
     uint64_t decode_pcie_split_experts{0};
     uint64_t decode_pcie_inplace_promos{0};
+    // EXTENSA_MOE_SKIP (opt-in): unique CPU experts run in decode/verify, experts and (token, expert) pairs skipped,
+    // substitute pairs run from VRAM instead.
+    uint64_t decode_cpu_experts{0};
+    uint64_t skip_dropped_experts{0};
+    uint64_t skip_dropped_pairs{0};
+    uint64_t skip_subst_pairs{0};
     uint64_t round_promos_launched{0};
     uint64_t expert_evictions{0};    // VRAM cache slots taken from a resident expert (round + in-place promotions)
     uint64_t tail_promos{0};         // promotions read from the pageable (unpinned) arena tail via a bounce buffer
@@ -510,6 +517,8 @@ private:
     }
 };
 
+void det_trace_mark(const char* s);  // EXTENSA_DET_TRACE: section marker (engine_decode.cpp)
+
 class Qwen4Engine {
 public:
     Qwen4Engine() = default;
@@ -680,6 +689,24 @@ public:
     bool save_checkpoint(std::string& err);
     bool restore_checkpoint(std::string& err);
 
+    // skip-eval (evaluation tool only): a cheap fork point at the current position. Saves the recurrent state, the
+    // DFlash2 ring, the token history and the expert residency (slot map + LRFU/promotion bookkeeping); KV pages are not
+    // copied (positions below pos_ are never rewritten, later ones are rewritten before they are read). fork_restore()
+    // rewinds to it and re-uploads the VRAM expert slots whose expert changed. Allocate the KV pages the forks will need
+    // (ensure_kv_pages) before fork_save() so no expert slot is borrowed in between.
+    bool fork_save(std::string& err);
+    bool fork_restore(std::string& err, uint32_t* out_reloaded_slots = nullptr);
+    // skip-eval teacher forcing: 2..8 tokens through the verify path (full logits for every row) + full-accept commit.
+    bool verify_forward_rows(const int32_t* token_ids, uint32_t batch, std::string& err);
+    // skip-eval: no expert promotions while set (residency stays as restored), so arms differ only by the policy.
+    void set_freeze_residency(bool on) { freeze_residency_ = on; }
+    bool det_hash_dev(const void* d, size_t bytes, uint64_t& h, std::string& err);  // EXTENSA_DET_TRACE helper
+    // skip-eval arms chk1 / chk2: EXTENSA_CPU_CHECK mode for one arm (2 = GPU results replace the CPU experts' results).
+    void set_cpu_check_mode(uint32_t m) { cpu_check_mode_ = m; }
+    // skip-eval arms det0 / det1: EXTENSA_MOE_DET for one arm (on only if the accumulator was allocated at init).
+    void set_moe_det(bool on) { moe_det_ = on && d_moe_det_acc_ != nullptr; }
+    bool moe_det() const { return moe_det_; }
+
     // Optional NVMe-backed disk persistence for Radix Prefix Cache checkpoints (>= 2,048 tokens).
     bool configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts,
                                      uint64_t model_fingerprint,
@@ -712,6 +739,8 @@ public:
 
     // Read current logits [vocab_size] to host (for diagnostics/tests).
     bool copy_logits_to_host(std::vector<float>& out_logits, std::string& err);
+    // Rows [0, rows) of the logits buffer (verify-mode forward_chunk without fused lm_head writes one row per token).
+    bool copy_logits_rows_to_host(std::vector<float>& out_logits, uint32_t rows, std::string& err);
 
     int32_t current_pos() const { return pos_; }
     uint32_t max_ctx() const { return max_ctx_; }
@@ -762,6 +791,9 @@ public:
     const EngineStats& stats() const { return stats_; }
     void reset_stats() { stats_ = {}; }
     void set_profile(bool enabled) { profile_ = enabled; }
+    // EXTENSA_MOE_SKIP policy (moe_skip.hpp); read from the environment at init, default off. Settable between requests.
+    bool set_moe_skip(const MoeSkipPolicy& p, std::string& err);
+    const MoeSkipPolicy& moe_skip() const { return moe_skip_; }
     void set_spec_window(uint32_t w) { spec_window_ = std::clamp(w, 2u, kMaxVerifyWindow); }
     uint32_t spec_window() const { return spec_window_; }
     void set_spec_conf_thresh(float t) {
@@ -1214,6 +1246,10 @@ private:
     // on h_cpu_done_flag_ and the host joins the job before it waits for the next router result.
     void finish_cpu_async();
     bool cpu_async_{true};
+    // EXTENSA_MOE_DET (default on, =0 off): grouped MoE down sums in an int64 fixed-point accumulator (16 x 2048),
+    // so the order of the atomics no longer changes the result; flushed to d_b_block_out_ before each combine.
+    bool moe_det_{true};
+    unsigned long long* d_moe_det_acc_{nullptr};
     uint32_t cpu_async_seq_{0u};
     volatile uint32_t* h_cpu_done_flag_{nullptr};  // [0] = last completed sequence, [1] = GPU wait timeout marker
     bool cpu_check_batch(const uint8_t* const* m_slots, const uint32_t* m_off, const uint32_t* m_cnt, uint32_t n,
@@ -1261,6 +1297,37 @@ private:
 
     // Persistent pinned host batch buffers (for safe async H2D/D2H during forward_batch)
     int32_t* h_b_ids_{nullptr};            // 32 x 8
+    MoeSkipPolicy moe_skip_{};
+    bool freeze_residency_{false};
+    struct ForkPoint {
+        bool valid{false};
+        std::vector<uint8_t> state_bytes;
+        std::vector<uint8_t> ring_bytes;
+        std::vector<int32_t> tokens;
+        int32_t pos{0};
+        int32_t rope_delta{0};
+        int32_t prev1{-1};
+        int32_t prev2{-1};
+        uint32_t active_slots{0};
+        uint32_t free_cursor{0};
+        std::vector<int32_t> slot_to_expert;
+        std::vector<int32_t> expert_to_slot;
+        std::vector<float> lrfu;
+        double inv_decay{1.0};
+        uint64_t step{0};
+        std::vector<uint8_t> miss_seen;
+        std::vector<uint32_t> slot_last_hit;
+        std::vector<uint32_t> promo_queue;
+        std::vector<uint32_t> promo_backlog;
+        std::vector<uint8_t> promo_queued;
+        std::vector<uint32_t> last_miss_step;
+        uint32_t rounds_since_prefill{0};
+        uint32_t bookkeep_counter{0};
+        float miss_ema{0.25f};
+    };
+    ForkPoint fork_{};
+    float* h_skip_logits_{nullptr};  // mapped [kMaxVerifyWindow x 256] router logits for EXTENSA_MOE_SKIP sub=1
+    void* d_skip_logits_{nullptr};
     float* h_b_weights_{nullptr};          // 32 x 8
     const uint8_t** h_b_slot_ptrs_{nullptr}; // 32 x 8
     float* h_b_hit_weights_{nullptr};      // 32 x 8

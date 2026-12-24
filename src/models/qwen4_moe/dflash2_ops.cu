@@ -3967,6 +3967,31 @@ bool copy_bytes_after_flag_kernel(void* dst, const void* src, uint64_t bytes, vo
     return check_launch("copy_bytes16_after_flag", err);
 }
 
+struct RowScales16 {
+    float s[16];
+};
+
+__global__ void __launch_bounds__(256) scale_rows16_kernel(float* __restrict__ x, uint32_t dim, RowScales16 sc) {
+    const uint32_t t = blockIdx.y;
+    const float f = sc.s[t];
+    if (f == 1.0f) return;
+    float* r = x + static_cast<size_t>(t) * dim;
+    for (uint32_t i = blockIdx.x * 256u + threadIdx.x; i < dim; i += gridDim.x * 256u) r[i] *= f;
+}
+
+bool scale_rows16(float* x_dev, uint32_t dim, const float* scales, uint32_t batch, void* stream, std::string& err) {
+    if (batch == 0u) return true;
+    if (batch > 16u) {
+        err = "scale_rows16: batch must be <= 16";
+        return false;
+    }
+    RowScales16 sc;
+    for (uint32_t t = 0u; t < 16u; ++t) sc.s[t] = (t < batch) ? scales[t] : 1.0f;
+    const dim3 grid((dim + 255u) / 256u, batch);
+    scale_rows16_kernel<<<grid, 256u, 0, static_cast<cudaStream_t>(stream)>>>(x_dev, dim, sc);
+    return check_launch("scale_rows16", err);
+}
+
 bool copy_bytes_kernel(void* dst, const void* src, uint64_t bytes, void* stream, std::string& err) {
     if (bytes == 0u) return true;
     if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src) | bytes) & 15u) != 0u) {
