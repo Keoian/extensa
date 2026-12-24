@@ -142,7 +142,7 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 Medians of cold requests (no cached prefix) with 400-token answers (image answers stopped at 200-320 tokens);
 needle recall was 3/3 in every long-context request. Model load takes about 23 s; VRAM peak was 7.7 GB of 8 GB.
 **Compared with the previous release's table:** writing is 24-45% faster (1K 68 -> 88, 128K 45 -> 65, 264K
-39 -> 54 tok/s), reading is 2-15% faster (128K 510 -> 541, 250K 445 -> 512), and output is bit-identical.
+39 -> 54 tok/s), reading is 2-15% faster (128K 510 -> 541, 250K 445 -> 512), and every changed kernel gives bit-identical results.
 **SSD speed matters:** part of the model (per-layer embeddings) is read from the SSD for every prompt chunk, so a slow
 or busy SSD lowers read speed. The engine uses about 19-22 GB of RAM (16.9 GB of it the expert copy); keep about
 4 GB free for Windows and other programs. Write speeds are for chat-style
@@ -234,7 +234,7 @@ Each image's encoding is cached in RAM, so asking about it again costs almost no
 new chat takes about 5 s instead of 16 s.
 
 **Run to run:** write speed varies about +/-15% between identical runs (how many drafted tokens are accepted), and
-output is not bit-reproducible. Predictable text such as code usually writes faster (not measured here).
+output is not bit-reproducible (the expert cache and the drafted-token window depend on timing). Predictable text such as code usually writes faster (not measured here).
 
 
 ## What this fork changes
@@ -269,6 +269,9 @@ All changes are measured on the GTX 1070; the full list with file names is in
   which drafted tokens will be accepted, using the drafter's confidence and its spread. Writing is about 1-1.5%
   faster in live tests at 1K-128K, with no slowdown found up to 264K; output is unchanged. `EXTENSA_SPEC_ACC=0`
   restores the previous rule.
+- **Repeatable expert sums:** the GPU expert kernels added each token's expert outputs with floating-point atomics,
+  so the order, and the last bits, changed from run to run; they now use an order-independent fixed-point sum with no
+  measured speed cost. `EXTENSA_MOE_DET=0` restores the old kernels.
 - **Optional RAM lock:** `EXTENSA_LOCK_TAIL=1` keeps the 2.1 GB of the expert copy that is not pinned from being
   paged out. Off by default: with at least 1 GB of RAM free, Windows did not page it out in testing.
 - **Steadier CPU expert threads:** when Windows pauses one worker thread, the others take over its share instead
@@ -280,7 +283,7 @@ All changes are measured on the GTX 1070; the full list with file names is in
   speculative-decoding fixes for sampling, and a fix for an FP16 rounding bug in the Windows CPU expert path.
   Upstream's new tensor-core kernels need newer GPUs and stay off on Pascal. From 64K to 264K, prompt reading is
   unchanged and writing stays within about 6% of the previous release, with all needle-recall checks passing.
-- **The full test suite passes on sm_61** (171 tests).
+- **The full test suite passes on sm_61** (173 tests).
 
 ## Known limitations
 
