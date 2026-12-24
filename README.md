@@ -265,6 +265,10 @@ All changes are measured on the GTX 1070; the full list with file names is in
   combine kernel now runs (an initializer bug had disabled it), the drafter's prompt index is built during prompt
   reading instead of stalling the first step (0.8 s at 264K), and from 96K context expert copies into VRAM are
   spread across the layers instead of queuing behind other transfers.
+- **Better choice of how many drafted tokens to check (greedy):** a small model fitted on traced runs predicts
+  which drafted tokens will be accepted, using the drafter's confidence and its spread. Writing is about 1-1.5%
+  faster in live tests at 1K-128K, with no slowdown found up to 264K; output is unchanged. `EXTENSA_SPEC_ACC=0`
+  restores the previous rule.
 - **Optional RAM lock:** `EXTENSA_LOCK_TAIL=1` keeps the 2.1 GB of the expert copy that is not pinned from being
   paged out. Off by default: with at least 1 GB of RAM free, Windows did not page it out in testing.
 - **Steadier CPU expert threads:** when Windows pauses one worker thread, the others take over its share instead
@@ -276,7 +280,7 @@ All changes are measured on the GTX 1070; the full list with file names is in
   speculative-decoding fixes for sampling, and a fix for an FP16 rounding bug in the Windows CPU expert path.
   Upstream's new tensor-core kernels need newer GPUs and stay off on Pascal. From 64K to 264K, prompt reading is
   unchanged and writing stays within about 6% of the previous release, with all needle-recall checks passing.
-- **The full test suite passes on sm_61** (170 tests).
+- **The full test suite passes on sm_61** (171 tests).
 
 ## Known limitations
 
