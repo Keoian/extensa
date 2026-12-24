@@ -35,6 +35,7 @@ int main(int argc, char** argv) {
     extensa::tests::test_spec_iso_tables_and_rule();
     extensa::tests::test_spec_cost_linear();
     extensa::tests::test_spec_defx();
+    extensa::tests::test_spec_acc();
 #endif
     test_stop_sequence_filter_and_host_mem();
     test_top3_radix_prefix_cache();
