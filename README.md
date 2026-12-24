@@ -7,7 +7,7 @@
 
 **Run Qwen4-35B-A3B, a 35-billion-parameter model, locally on an ordinary Windows PC with an older 8-11 GB GeForce
 card and 32 GB of RAM.** Double-click one file, wait about a minute, and chat in your browser: no WSL, no Linux, no
-flags to tune. On a GTX 1070 it reads prompts at 470-575 tokens/s, writes at 55-90 tokens/s, handles images and
+flags to tune. On a GTX 1070 it reads prompts at 470-575 tokens/s, writes at 54-90 tokens/s, handles images and
 holds up to 264K tokens of context. Follow-up questions about an image, and repeated prompts, answer in
 under a second because their work is cached.
 
@@ -136,13 +136,13 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 | 16K | 574 | 28 s | 76 (74 at T 0.7) | 2,892 (28%) / 72% | measured, 4+4 runs |
 | 64K | 559 | 1.9 min | 68 (76 at T 0.7) | 2,570 (25%) / 75% | measured, 4+4 runs |
 | 128K | 541 | 4.0 min | 65 (58 at T 0.7) | 2,129 (21%) / 79% | measured, 6 runs (read) and 2+2 runs (write) |
-| 250K | 512 | 8.1 min | 63 (57 at T 0.7) | 1,296 (13%) / 87% | measured, 2+2 runs |
-| **264K (max, picked automatically)** | 510 | 8.6 min | 59 (58 at T 0.7) | 1,205 (12%) / 88% | measured, 2+2 runs |
+| 250K | 512 | 8.1 min | 58 (55 at T 0.7) | 1,296 (13%) / 87% | measured, 5+4 runs |
+| **264K (max, picked automatically)** | 510 | 8.6 min | 54 (56 at T 0.7) | 1,205 (12%) / 88% | measured, 4+4 runs |
 
 Medians of cold requests (no cached prefix) with 400-token answers (image answers stopped at 200-320 tokens);
 needle recall was 3/3 in every long-context request. Model load takes about 23 s; VRAM peak was 7.7 GB of 8 GB.
-**Compared with the previous release's table:** writing is 24-58% faster (1K 68 -> 88, 128K 45 -> 65, 264K
-39 -> 59 tok/s), reading is 2-15% faster (128K 510 -> 541, 250K 445 -> 512), and output is bit-identical.
+**Compared with the previous release's table:** writing is 24-45% faster (1K 68 -> 88, 128K 45 -> 65, 264K
+39 -> 54 tok/s), reading is 2-15% faster (128K 510 -> 541, 250K 445 -> 512), and output is bit-identical.
 **SSD speed matters:** part of the model (per-layer embeddings) is read from the SSD for every prompt chunk, so a slow
 or busy SSD lowers read speed. The engine uses about 19-22 GB of RAM (16.9 GB of it the expert copy); keep about
 4 GB free for Windows and other programs. Write speeds are for chat-style
@@ -260,7 +260,7 @@ All changes are measured on the GTX 1070; the full list with file names is in
   drafter runs, small copies go through a copy kernel, the attention, indexer, router and norm kernels used to check
   drafted tokens were reworked for sm_61, and the DFlash2 drafter's own kernels were rewritten (its pass went from
   4.05 to about 2.5 ms per step), and host work between drafting and checking was cut in half. Writing is
-  24-58% faster than the previous release (1K 68 -> 88 tok/s, 128K 45 -> 65, 264K 39 -> 59).
+  24-45% faster than the previous release (1K 68 -> 88 tok/s, 128K 45 -> 65, 264K 39 -> 54).
 - **Faster long-context writing:** CPU experts run asynchronously and signal the GPU when done, the fused MoE
   combine kernel now runs (an initializer bug had disabled it), the drafter's prompt index is built during prompt
   reading instead of stalling the first step (0.8 s at 264K), and from 96K context expert copies into VRAM are
