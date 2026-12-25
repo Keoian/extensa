@@ -709,6 +709,13 @@ public:
     void set_layer_graph_override(int mode) { lg_override_ = mode; }
     // skip-eval arms zc0 / zc1: -1 = EXTENSA_Q8_ZC, 0 = off, 1 = on.
     void set_q8_zc_override(int mode) { q8_zc_override_ = mode; }
+    // skip-eval arms lm0 / lm1 and tg0 / tg1: -1 = EXTENSA_LMHEAD_GRAPH / EXTENSA_TAIL_GRAPH, 0 = off, 1 = on.
+    void set_lmhead_graph_override(int mode) { lm_override_ = mode; }
+    void set_tail_graph_override(int mode) { tg_override_ = mode; }
+    // skip-eval arms lf0 / lf1 / lf2: first graphed verify layer (-1 = EXTENSA_LAYER_GRAPH_FROM).
+    void set_layer_graph_from_override(int from) { lf_override_ = from; }
+    // skip-eval arms cg0 / cg1: -1 = EXTENSA_COMMIT_GRAPH, 0 = off, 1 = on.
+    void set_commit_graph_override(int mode) { cg_override_ = mode; }
     bool moe_det() const { return moe_det_; }
 
     // Optional NVMe-backed disk persistence for Radix Prefix Cache checkpoints (>= 2,048 tokens).
@@ -802,6 +809,17 @@ public:
     void layer_graph_stats(uint64_t& launches, uint64_t& updates, uint64_t& insts, uint64_t& nodes) const {
         launches = lg_launches_; updates = lg_updates_; insts = lg_instantiations_; nodes = lg_nodes_;
     }
+    // Per-slot graph counters summed over slots [s0, s1): launches, instantiations, captured nodes (slots 0-39 =
+    // verify layers, kLgSlotLmHead = final HC + lm_head, kLgSlotTail = per-layer MoE tail).
+    void layer_graph_slot_stats(uint32_t s0, uint32_t s1, uint64_t& launches, uint64_t& insts, uint64_t& nodes) const {
+        launches = insts = nodes = 0u;
+        for (uint32_t i = s0; i < s1 && i < 64u; ++i) {
+            launches += lg_slots_[i].launches; insts += lg_slots_[i].insts; nodes += lg_slots_[i].nodes;
+        }
+    }
+    static constexpr uint32_t kLgSlotLmHead = 40u;
+    static constexpr uint32_t kLgSlotTail = 41u;
+    static constexpr uint32_t kLgSlotCommit = 42u;
     void set_spec_window(uint32_t w) { spec_window_ = std::clamp(w, 2u, kMaxVerifyWindow); }
     uint32_t spec_window() const { return spec_window_; }
     void set_spec_conf_thresh(float t) {
@@ -1064,21 +1082,28 @@ private:
     struct LayerGraphSlot {
         void* exec[4]{};
         uint32_t age[4]{};
+        uint64_t launches{0}, insts{0}, nodes{0};
     };
     LayerGraphSlot lg_slots_[64]{};
     bool lg_capturing_{false};
     bool lg_failed_{false};
     int lg_override_{-1};
     int q8_zc_override_{-1};
+    int lm_override_{-1};
+    int tg_override_{-1};
+    int lf_override_{-1};
+    int cg_override_{-1};
+    bool tg_on_{false};  // this verify call graphs each layer's MoE tail (EXTENSA_TAIL_GRAPH)
     bool lg_tail_next_{false};
     uint32_t lg_from_{2};
     void* lg_fork_stream_{nullptr};
+    void* lg_cap_stream_{nullptr};  // stream of the active capture
     uint32_t lg_layer_{0};
     uint32_t lg_tick_{0};
     uint32_t lg_warm_calls_{0};
     void* ev_lg_join_{nullptr};
     uint64_t lg_launches_{0}, lg_updates_{0}, lg_instantiations_{0}, lg_nodes_{0};
-    bool layer_graph_begin(uint32_t layer, std::string& err);
+    bool layer_graph_begin(uint32_t layer, std::string& err, void* stream = nullptr);  // stream: default stream_
     bool layer_graph_end_launch(std::string& err);
     void layer_graph_abort();
     void layer_graph_release();
