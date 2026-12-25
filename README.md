@@ -274,7 +274,8 @@ All changes are measured on the GTX 1070; the full list with file names is in
   measured speed cost. `EXTENSA_MOE_DET=0` restores the old kernels.
 - **Fewer kernel launches when checking drafted tokens:** most of each layer's work before routing is replayed as a
   recorded CUDA graph instead of about 30 separate launches, which cost extra on the GPU under Windows. Each check step
-  is 1-4% faster from 1K to 250K, with identical output. `EXTENSA_LAYER_GRAPH=0` turns it off.
+  is 1-4% faster from 1K to 250K, with identical output. Each layer's tail after the experts is a graph too.
+  `EXTENSA_LAYER_GRAPH=0` and `EXTENSA_TAIL_GRAPH=0` turn them off.
 - **Optional RAM lock:** `EXTENSA_LOCK_TAIL=1` keeps the 2.1 GB of the expert copy that is not pinned from being
   paged out. Off by default: with at least 1 GB of RAM free, Windows did not page it out in testing.
 - **Steadier CPU expert threads:** when Windows pauses one worker thread, the others take over its share instead
@@ -286,7 +287,7 @@ All changes are measured on the GTX 1070; the full list with file names is in
   speculative-decoding fixes for sampling, and a fix for an FP16 rounding bug in the Windows CPU expert path.
   Upstream's new tensor-core kernels need newer GPUs and stay off on Pascal. From 64K to 264K, prompt reading is
   unchanged and writing stays within about 6% of the previous release, with all needle-recall checks passing.
-- **The full test suite passes on sm_61** (173 tests).
+- **The full test suite passes on sm_61** (174 tests).
 
 ## Known limitations
 
