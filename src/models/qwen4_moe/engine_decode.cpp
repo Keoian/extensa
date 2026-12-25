@@ -27,6 +27,9 @@ namespace extensa::models::qwen4_moe {
 void dflash2_draft_ktrace_dump(FILE* f, void* base_ev);  // dflash2.cpp (EXTENSA_ROUND_TRACE_K & 2)
 void round_trace_xmark(int i);  // EXTENSA_ROUND_TRACE host sub-mark (X line), no-op when tracing is off
 bool layer_graph_enabled();  // EXTENSA_LAYER_GRAPH (below)
+bool lmhead_graph_enabled();  // EXTENSA_LMHEAD_GRAPH (below)
+bool tail_graph_enabled();    // EXTENSA_TAIL_GRAPH (below)
+bool commit_graph_enabled();  // EXTENSA_COMMIT_GRAPH (below)
 
 namespace {
 
@@ -1574,6 +1577,14 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     }
     const auto t_rtr_ready = join_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     FILE* const dtf = verify_mode ? g_det_trace.get() : nullptr;
+    // EXTENSA_TAIL_GRAPH: from the routed-sum flush to the fused combine (ended in forward_chunk), the stream work of
+    // this layer's MoE tail is captured; not with the diagnostics that read back or check inside it.
+    auto tail_graph_begin = [&]() -> bool {
+        if (!tg_on_ || !verify_mode || lg_capturing_ || dtf != nullptr || join_prof || cpu_check_mode_ != 0u ||
+            igpu_enabled_)
+            return true;
+        return layer_graph_begin(kLgSlotTail, err);
+    };
     if (dtf) {
         if (layer_idx == 0u) ++g_det_trace.call;
         uint64_t hx = 0, hb = 0;
@@ -2088,6 +2099,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
         }
 
+        if (!tail_graph_begin()) return false;
         if (!det_flush()) return false;
         if (skip_scale_any) {
             // EXTENSA_MOE_SKIP renormalisation of the GPU part (hits + PCIe split + substitutes); CPU weights are prescaled.
@@ -2293,6 +2305,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         (void) cuda_stream_query_ready(stream_);  // submit the CPU-result copy now
         if (!layer_graph_begin(layer_idx + 1u, err)) return false;
     }
+    if (!tail_graph_begin()) return false;
     if (!det_flush()) return false;
     if (dtf) {
         uint64_t hg = 0, hc = 0;
@@ -2845,21 +2858,34 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                         (lg_override_ >= 0 ? lg_override_ == 1 : layer_graph_enabled()) && !lg_failed_ && !profile_ && !g_la_trace.on() &&
                         !has_nvme_spilled_kv() && (lg_warm_calls_ >= 2u));
     if (verify_mode && lg_warm_calls_ < 2u) ++lg_warm_calls_;
-    // Layers 0 and 1 stay eager by default (EXTENSA_LAYER_GRAPH_FROM): the GPU is idle when they start (round start,
-    // PLE read), and eager launches start it during the ~0.1 ms a capture takes.
+    // First graphed layer (EXTENSA_LAYER_GRAPH_FROM, default 0). Layer 1's capture runs while the GPU works on layer
+    // 0 (its PLE read is waited for before the capture); layer 0 starts on an idle GPU, so its head stays eager (see
+    // lg_l0_split below). EXTENSA_LAYER_GRAPH_FROM=2 restores eager layers 0-1.
     static const uint32_t lg_from = []() {
         const char* e = std::getenv("EXTENSA_LAYER_GRAPH_FROM");
-        return (e != nullptr && e[0] != '\0') ? static_cast<uint32_t>(std::atoi(e)) : 2u;
+        return (e != nullptr && e[0] != '\0') ? static_cast<uint32_t>(std::atoi(e)) : 0u;
     }();
     static const bool lg_tail_on = []() {
         const char* e = std::getenv("EXTENSA_LAYER_GRAPH_TAIL");
         return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;  // opt-in: slower in the 16K profile (see GRAPHS.md)
     }();
-    lg_from_ = lg_from;
+    lg_from_ = (lf_override_ >= 0) ? static_cast<uint32_t>(lf_override_) : lg_from;
+    const uint32_t lg_from_eff = lg_from_;
+    // Layer 0 graphed (EXTENSA_LAYER_GRAPH_FROM=0): the GPU is idle at its start, so its head (attention HC read and
+    // the GDN input projection) runs eagerly and the rest is captured while the GPU works on the head
+    // (EXTENSA_LAYER_GRAPH_L0_SPLIT=0 captures the whole layer).
+    static const bool lg_l0_split = []() {
+        const char* e = std::getenv("EXTENSA_LAYER_GRAPH_L0_SPLIT");
+        return !(e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
+    }();
+    const bool lg_l0_late = lg_on && lg_from_eff == 0u && lg_l0_split && !w_->layers[0].is_qsa;
     lg_tail_next_ = lg_on && lg_tail_on;
+    // EXTENSA_TAIL_GRAPH / EXTENSA_LMHEAD_GRAPH (see tail_graph_enabled / lmhead_graph_enabled).
+    tg_on_ = lg_on && !lg_tail_on && (tg_override_ >= 0 ? tg_override_ == 1 : tail_graph_enabled());
+    const bool lm_g_on = lg_on && (lm_override_ >= 0 ? lm_override_ == 1 : lmhead_graph_enabled());
     struct LgGuard {
         Qwen4Engine* e;
-        ~LgGuard() { e->layer_graph_abort(); e->lg_tail_next_ = false; }
+        ~LgGuard() { e->layer_graph_abort(); e->lg_tail_next_ = false; e->tg_on_ = false; }
     } lg_guard{this};
 
     bool run_layers_loop = true;
@@ -3259,7 +3285,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     for (uint32_t l = 0; run_layers_loop && l < S::kNumLayers; ++l) {
         const auto& lw = w_->layers[l];
         if (verify_mode) g_round_trace.lm(l, 0);
-        if (lg_on && l >= lg_from && !lg_capturing_) {
+        if (lg_on && l >= lg_from_eff && !lg_capturing_ && !(l == 0u && lg_l0_late)) {
             // Submit the previous layer's eager tail (CPU-result copy, combine) before capturing: WDDM starts eager
             // launches at once only while the GPU is idle, and the graph launch comes ~0.1 ms later.
             (void) cuda_stream_query_ready(stream_);
@@ -3401,6 +3427,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             }
 
             if (verify_mode) g_round_trace.kmark(l, 3, stream_);
+            if (l == 0u && lg_l0_late && !lg_capturing_) {
+                (void) cuda_stream_query_ready(stream_);  // the eager head starts now; capture the rest meanwhile
+                if (!layer_graph_begin(0u, err)) return false;
+            }
             // Stage 4 R4: Immutable GDN conv history during verify_mode (pre-conv QKV saved in d_verify_gdn_conv_in_,
             // exact commit runs once after accept — eliminates 21 MiB small-state snapshot ring!)
             float* qkv_base = (verify_mode && d_verify_gdn_qkv_ != nullptr)
@@ -3788,6 +3818,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 return false;
             attn_xn_ready = false;
         }
+        if (lg_capturing_ && lg_layer_ == kLgSlotTail && !layer_graph_end_launch(err)) return false;
         prof_end(stats_.prof_hc_ms);
         // EXTENSA_PROMO_GATE: issue the next deferred promotion copies now that this layer's CPU experts are done.
         if (verify_mode && promo_deferred_pos_ < promo_deferred_.size()) {
@@ -3813,6 +3844,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         (void) greedy_verify;
         g_round_trace.gpu(RoundTrace::kLm0, stream_);
         prof_start();
+        const bool lm_cap = (lm_g_on && !lg_capturing_);
+        if (lm_cap) {
+            (void) cuda_stream_query_ready(stream_);  // submit layer 39's eager work ahead of the capture
+            if (!layer_graph_begin(kLgSlotLmHead, err)) return false;
+        }
         if (!run_hyper_conn_read_batch(w_->final_hc_mixer, batch, /*has_inject=*/false, err, attn_xn_ready)) return false;
         const bool can_screen = (ops::screened_lmhead_enabled() && ops::q6_is_bitplane(w_->lm_head) &&
                                  w_->lm_head.bf16_ref == nullptr && d_logits_ != nullptr && drafter_ != nullptr);
@@ -3855,6 +3891,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         } else {
             if (!ops::gemv_q6_batch(w_->lm_head, d_b_mixed_, d_logits_, batch, stream_, err)) return false;
         }
+        if (lm_cap && lg_capturing_ && lg_layer_ == kLgSlotLmHead && !layer_graph_end_launch(err)) return false;
         prof_end(stats_.prof_lm_head_ms);
         g_round_trace.gpu(RoundTrace::kLm1, stream_);
         // Phase 9C: Off-path promotion planning + batched DMA submission while GPU runs lm_head + DFlash2::draft()!
@@ -5512,9 +5549,14 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     double round_rollback_ms = 0.0;
     {
         const auto t_r0 = Clock::now();
+        const bool cg_on = (blas_.is_sm61() && !profile_ && !lg_failed_ && !lg_capturing_ && lg_warm_calls_ >= 2u &&
+                            !has_nvme_spilled_kv() && !g_la_trace.on() &&
+                            (lg_override_ >= 0 ? lg_override_ == 1 : layer_graph_enabled()) &&
+                            (cg_override_ >= 0 ? cg_override_ == 1 : commit_graph_enabled()));
         auto launch_deferred_commit = [&]() -> bool {
             if (!cuda_event_record(ev_commit_fork_, stream_, err)) return false;
             if (!cuda_stream_wait_event(commit_stream_, ev_commit_fork_, err)) return false;
+            if (cg_on && !layer_graph_begin(kLgSlotCommit, err, commit_stream_)) return false;
             if (gdn_state_fp16_) {
                 if (d_verify_gdn_qkv_ == nullptr && d_gdn_conv_w_ptrs_ != nullptr) {
                     if (!kernels::gdn_commit_all_layers_f16_inline(
@@ -5666,11 +5708,13 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                     return false;
                 }
             }
+            if (lg_capturing_ && lg_layer_ == kLgSlotCommit && !layer_graph_end_launch(err)) return false;
             if (!cuda_event_record(ev_commit_done_, commit_stream_, err)) return false;
             commit_pending_ = true;
             return true;
         };
         if (!launch_deferred_commit()) {
+            layer_graph_abort();
             std::string ignore_err;
             (void) cuda_stream_sync(commit_stream_, ignore_err);
             commit_pending_ = false;
@@ -5998,9 +6042,37 @@ bool layer_graph_enabled() {
     return !(e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
 }
 
-bool Qwen4Engine::layer_graph_begin(uint32_t layer, std::string& err) {
+// EXTENSA_LMHEAD_GRAPH=1 (opt-in; with EXTENSA_LAYER_GRAPH on): the verify's final HC read + lm_head launches (6 nodes,
+// no host sync inside) are captured and replayed as one graph per verify call. Off by default: no gain measured
+// (in-process step +0.2% and -0.3%, se 0.2-0.4, two screens; see GRAPHS2.md).
+bool lmhead_graph_enabled() {
+    static ::extensa::EnvOnce kEnv{"EXTENSA_LMHEAD_GRAPH"};
+    const char* e = kEnv.get();
+    return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+}
+
+// EXTENSA_TAIL_GRAPH (default on, =0 eager): with EXTENSA_LAYER_GRAPH on, each verify layer's MoE tail after the CPU dispatch
+// (routed-sum flush, CPU-result copy kernel, fused combine) is captured and replayed as one small graph; all layers
+// share one exec cache (same topology, per-layer parameters through cudaGraphExecUpdate).
+bool tail_graph_enabled() {
+    static ::extensa::EnvOnce kEnv{"EXTENSA_TAIL_GRAPH"};
+    const char* e = kEnv.get();
+    return !(e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
+}
+
+// EXTENSA_COMMIT_GRAPH=1 (opt-in; with EXTENSA_LAYER_GRAPH on): the per-round deferred commit on commit_stream_ (GDN
+// state / conv history / PLE history / KV commit kernels, idx-tail restore; 4 nodes) is captured and replayed as one
+// graph. Off by default: in-process step +0.3% (two screens, se 0.2-0.4; see GRAPHS2.md).
+bool commit_graph_enabled() {
+    static ::extensa::EnvOnce kEnv{"EXTENSA_COMMIT_GRAPH"};
+    const char* e = kEnv.get();
+    return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+}
+
+bool Qwen4Engine::layer_graph_begin(uint32_t layer, std::string& err, void* stream) {
     if (ev_lg_join_ == nullptr && !cuda_event_create_disable_timing(ev_lg_join_, err)) return false;
-    if (!cuda_stream_begin_capture(stream_, err)) return false;
+    lg_cap_stream_ = (stream != nullptr) ? stream : stream_;
+    if (!cuda_stream_begin_capture(lg_cap_stream_, err)) return false;
     cuda_capture_external_events(true);
     lg_capturing_ = true;
     lg_fork_stream_ = nullptr;
@@ -6016,17 +6088,17 @@ bool Qwen4Engine::layer_graph_end_launch(std::string& err) {
         // join the forked q8 branch back into the capture origin (the graph ends after both branches)
         void* fs = lg_fork_stream_;
         lg_fork_stream_ = nullptr;
-        if (!cuda_event_record_internal(ev_lg_join_, fs, err) || !cuda_stream_wait_event(stream_, ev_lg_join_, err)) {
+        if (!cuda_event_record_internal(ev_lg_join_, fs, err) || !cuda_stream_wait_event(lg_cap_stream_, ev_lg_join_, err)) {
             void* g = nullptr;
             std::string e2;
-            (void) cuda_stream_end_capture_graph(stream_, g, e2);
+            (void) cuda_stream_end_capture_graph(lg_cap_stream_, g, e2);
             cuda_graph_destroy(g);
             lg_failed_ = true;
             return false;
         }
     }
     void* g = nullptr;
-    if (!cuda_stream_end_capture_graph(stream_, g, err)) {
+    if (!cuda_stream_end_capture_graph(lg_cap_stream_, g, err)) {
         lg_failed_ = true;
         err = "EXTENSA_LAYER_GRAPH capture failed (set EXTENSA_LAYER_GRAPH=0): " + err;
         return false;
@@ -6060,7 +6132,7 @@ bool Qwen4Engine::layer_graph_end_launch(std::string& err) {
         }
         if (sl.exec[victim] != nullptr) {
             // the victim may still be queued from an earlier layer call: only the stream order guards it
-            if (!cuda_stream_sync(stream_, err)) { cuda_graph_destroy(g); return false; }
+            if (!cuda_stream_sync(lg_cap_stream_, err)) { cuda_graph_destroy(g); return false; }
             cuda_graph_exec_destroy(sl.exec[victim]);
             sl.exec[victim] = nullptr;
         }
@@ -6072,12 +6144,18 @@ bool Qwen4Engine::layer_graph_end_launch(std::string& err) {
         }
         use = victim;
         ++lg_instantiations_;
+        ++sl.insts;
     }
     sl.age[use] = lg_tick_;
-    lg_nodes_ += cuda_graph_node_count(g);
+    {
+        const size_t nn = cuda_graph_node_count(g);
+        lg_nodes_ += nn;
+        sl.nodes += nn;
+        ++sl.launches;
+    }
     cuda_graph_destroy(g);
     ++lg_launches_;
-    return cuda_graph_launch(sl.exec[use], stream_, err);
+    return cuda_graph_launch(sl.exec[use], lg_cap_stream_, err);
 }
 
 void Qwen4Engine::layer_graph_abort() {
@@ -6087,11 +6165,11 @@ void Qwen4Engine::layer_graph_abort() {
     std::string e;
     if (lg_fork_stream_ != nullptr) {
         (void) cuda_event_record_internal(ev_lg_join_, lg_fork_stream_, e);
-        (void) cuda_stream_wait_event(stream_, ev_lg_join_, e);
+        (void) cuda_stream_wait_event(lg_cap_stream_, ev_lg_join_, e);
         lg_fork_stream_ = nullptr;
     }
     void* g = nullptr;
-    (void) cuda_stream_end_capture_graph(stream_, g, e);  // an error path left the segment: drop its launches
+    (void) cuda_stream_end_capture_graph(lg_cap_stream_, g, e);  // an error path left the segment: drop its launches
     cuda_graph_destroy(g);
 }
 

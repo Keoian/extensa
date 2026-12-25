@@ -869,6 +869,18 @@ int cmd_generate_qwen4(const std::string& model_dir,
             std::fprintf(stderr, "[extensa] layer graphs: %llu launches (%.1f nodes each), %llu updated, %llu instantiated\n",
                          static_cast<unsigned long long>(lgl), static_cast<double>(lgn) / static_cast<double>(lgl),
                          static_cast<unsigned long long>(lgu), static_cast<unsigned long long>(lgi));
+            using QE = extensa::models::qwen4_moe::Qwen4Engine;
+            const uint32_t seg[5][2] = {{0u, 2u}, {2u, 40u}, {QE::kLgSlotLmHead, QE::kLgSlotLmHead + 1u},
+                                        {QE::kLgSlotTail, QE::kLgSlotTail + 1u}, {QE::kLgSlotCommit, QE::kLgSlotCommit + 1u}};
+            const char* nm[5] = {"layers 0-1", "layers 2-39", "lm_head", "moe tail", "commit"};
+            for (int i = 0; i < 5; ++i) {
+                uint64_t a = 0, b = 0, c = 0;
+                eng.layer_graph_slot_stats(seg[i][0], seg[i][1], a, b, c);
+                if (a > 0)
+                    std::fprintf(stderr, "[extensa]   graphs %s: %llu launches (%.1f nodes each, %.2f per round), %llu instantiated\n",
+                                 nm[i], static_cast<unsigned long long>(a), static_cast<double>(c) / static_cast<double>(a),
+                                 static_cast<double>(a) / nr, static_cast<unsigned long long>(b));
+            }
         }
     }
     if (profile && ds.spec_rounds > 0) {
@@ -1070,11 +1082,15 @@ int cmd_skip_eval_qwen4(const std::string& model_dir, const std::string& dflash_
     // EXTENSA_LAYER_GRAPH / EXTENSA_Q8_ZC off / on for that arm
     std::vector<int> lg_mode;
     std::vector<int> zc_mode;
+    std::vector<int> lm_mode;  // "lm0" / "lm1": EXTENSA_LMHEAD_GRAPH off / on
+    std::vector<int> tg_mode;  // "tg0" / "tg1": EXTENSA_TAIL_GRAPH off / on
+    std::vector<int> lf_mode;  // "lf0" / "lf1" / "lf2": EXTENSA_LAYER_GRAPH_FROM for that arm
+    std::vector<int> cg_mode;  // "cg0" / "cg1": EXTENSA_COMMIT_GRAPH off / on
     for (const auto& a : o.arms) {
         MoeSkipPolicy p;
         chk_mode.push_back(a == "chk1" ? 1u : (a == "chk2" ? 2u : 0u));
         det_mode.push_back(a == "det0" ? 0 : (a == "det1" ? 1 : -1));
-        int lgm = -1, zcm = -1;
+        int lgm = -1, zcm = -1, lmm = -1, tgm = -1, lfm = -1, cgm = -1;
         {
             bool all_known = !a.empty();
             size_t b = 0;
@@ -1083,14 +1099,24 @@ int cmd_skip_eval_qwen4(const std::string& model_dir, const std::string& dflash_
                 const std::string t = a.substr(b, e - b);
                 if (t == "lg0" || t == "lg1") lgm = t[2] - '0';
                 else if (t == "zc0" || t == "zc1") zcm = t[2] - '0';
+                else if (t == "lm0" || t == "lm1") lmm = t[2] - '0';
+                else if (t == "tg0" || t == "tg1") tgm = t[2] - '0';
+                else if (t == "lf0" || t == "lf1" || t == "lf2") lfm = t[2] - '0';
+                else if (t == "cg0" || t == "cg1") cgm = t[2] - '0';
                 else all_known = false;
                 b = e + 1;
             }
-            if (!all_known) lgm = zcm = -1;
+            if (!all_known) lgm = zcm = lmm = tgm = lfm = cgm = -1;
         }
         lg_mode.push_back(lgm);
         zc_mode.push_back(zcm);
-        if (chk_mode.back() != 0u || det_mode.back() >= 0 || lg_mode.back() >= 0 || zc_mode.back() >= 0) {
+        lm_mode.push_back(lmm);
+        tg_mode.push_back(tgm);
+        lf_mode.push_back(lfm);
+        cg_mode.push_back(cgm);
+        if (chk_mode.back() != 0u || det_mode.back() >= 0 || lg_mode.back() >= 0 || zc_mode.back() >= 0 ||
+            lm_mode.back() >= 0 || tg_mode.back() >= 0 || lf_mode.back() >= 0 ||
+            cg_mode.back() >= 0) {
             pol.push_back(p);
             continue;
         }
@@ -1260,6 +1286,10 @@ int cmd_skip_eval_qwen4(const std::string& model_dir, const std::string& dflash_
                 eng.set_moe_det(det_mode[ai] >= 0 ? (det_mode[ai] == 1) : env_det);
                 eng.set_layer_graph_override(lg_mode[ai]);
                 eng.set_q8_zc_override(zc_mode[ai]);
+                eng.set_lmhead_graph_override(lm_mode[ai]);
+                eng.set_tail_graph_override(tg_mode[ai]);
+                eng.set_layer_graph_from_override(lf_mode[ai]);
+                eng.set_commit_graph_override(cg_mode[ai]);
                 eng.set_freeze_residency(o.gen_frozen);
                 eng.reset_stats();
                 SamplingParams sp;
@@ -1361,6 +1391,10 @@ int cmd_skip_eval_qwen4(const std::string& model_dir, const std::string& dflash_
                 eng.set_moe_det(det_mode[ai] >= 0 ? (det_mode[ai] == 1) : env_det);
                 eng.set_layer_graph_override(lg_mode[ai]);
                 eng.set_q8_zc_override(zc_mode[ai]);
+                eng.set_lmhead_graph_override(lm_mode[ai]);
+                eng.set_tail_graph_override(tg_mode[ai]);
+                eng.set_layer_graph_from_override(lf_mode[ai]);
+                eng.set_commit_graph_override(cg_mode[ai]);
                 eng.set_freeze_residency(!o.tf_live);
                 {
                     char mk[96];

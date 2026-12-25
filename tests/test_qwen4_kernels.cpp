@@ -4482,6 +4482,122 @@ void test_v08_b3_b7_vram_cache_parity() {
     }
 }
 
+// EXTENSA_TAIL_GRAPH pattern: one exec shared by several "layers", each captured and moved to the new parameters
+// with cudaGraphExecUpdate (different buffers, gammas, masks and batch sizes), against the same launches run eagerly.
+// Outputs must be byte-identical (routed-sum flush + fused combine, the MoE tail's kernels).
+void test_tail_graph_exec_update_memcmp() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    std::string err;
+    constexpr uint32_t kH = 2048u, kHc = 4u, kL = 4u, kBmax = 8u;
+    const uint32_t batch[kL] = {8u, 3u, 5u, 8u};
+    const uint32_t gmask[kL] = {0xFFu, 0x5u, 0x1Fu, 0xF0u};
+    const uint32_t cmask[kL] = {0x0Fu, 0x0u, 0x16u, 0xFFu};
+    const size_t nR = static_cast<size_t>(kBmax) * kHc * kH, nB = static_cast<size_t>(kBmax) * kH;
+    // per layer: R, xn (both arms), block_out (both arms), acc (both arms), shared, gate, inject, gamma, cpu f32
+    const size_t per = (2 * nR + 2 * nR + 2 * nB) * 4 + 2 * nB * 8 + (nB + kBmax + kBmax * kHc + kHc * kH + nB) * 4 + 8192;
+    void* scratch = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_malloc_dev(&scratch, per * kL, err), err.c_str());
+    void* stream = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_stream_create(stream, err), err.c_str());
+    uint32_t seed = 12345u;
+    auto rnd = [&](float sc) {
+        seed = seed * 1664525u + 1013904223u;
+        return (static_cast<float>((seed >> 8) & 0xFFFFu) / 32768.0f - 1.0f) * sc;
+    };
+    struct Lay {
+        float *R[2], *xn[2], *bo[2], *sh, *sg, *inj, *gam, *cpu;
+        unsigned long long* acc[2];
+    } lay[kL];
+    auto* base = static_cast<uint8_t*>(scratch);
+    for (uint32_t l = 0; l < kL; ++l) {
+        uint8_t* p = base + per * l;
+        auto take = [&](size_t bytes) { uint8_t* q = p; p += (bytes + 255u) & ~static_cast<size_t>(255u); return q; };
+        Lay& y = lay[l];
+        std::vector<float> hR(nR), hB(nB), hsh(nB), hsg(kBmax), hinj(kBmax * kHc), hg(kHc * kH), hc(nB);
+        std::vector<unsigned long long> hacc(nB);
+        for (float& v : hR) v = rnd(0.2f);
+        for (float& v : hB) v = rnd(0.2f);
+        for (float& v : hsh) v = rnd(0.2f);
+        for (float& v : hsg) v = rnd(1.0f);
+        for (float& v : hinj) v = rnd(1.0f);
+        for (float& v : hg) v = 1.0f + rnd(0.1f);
+        for (float& v : hc) v = rnd(0.2f);
+        for (auto& v : hacc) v = static_cast<unsigned long long>(static_cast<long long>(rnd(1.0f) * 6.8719476736e10f));
+        for (int a = 0; a < 2; ++a) {
+            y.R[a] = reinterpret_cast<float*>(take(nR * 4));
+            y.xn[a] = reinterpret_cast<float*>(take(nR * 4));
+            y.bo[a] = reinterpret_cast<float*>(take(nB * 4));
+            y.acc[a] = reinterpret_cast<unsigned long long*>(take(nB * 8));
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(y.R[a], hR.data(), nR * 4, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(y.xn[a], nR * 4, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(y.bo[a], hB.data(), nB * 4, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(y.acc[a], hacc.data(), nB * 8, err), err.c_str());
+        }
+        y.sh = reinterpret_cast<float*>(take(nB * 4));
+        y.sg = reinterpret_cast<float*>(take(kBmax * 4));
+        y.inj = reinterpret_cast<float*>(take(kBmax * kHc * 4));
+        y.gam = reinterpret_cast<float*>(take(kHc * kH * 4));
+        y.cpu = reinterpret_cast<float*>(take(nB * 4));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(y.sh, hsh.data(), nB * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(y.sg, hsg.data(), kBmax * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(y.inj, hinj.data(), kBmax * kHc * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(y.gam, hg.data(), kHc * kH * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(y.cpu, hc.data(), nB * 4, err), err.c_str());
+    }
+    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+    auto tail = [&](uint32_t l, int a) -> bool {
+        const Lay& y = lay[l];
+        const uint32_t B = batch[l];
+        if (!ops::moe_det_flush(y.acc[a], y.bo[a], B * kH, stream, err)) return false;
+        return dflash2_kernels::moe_combine_post_residual_rmsnorm(
+            y.R[a], y.bo[a], y.sh, y.sg, cmask[l] ? static_cast<const void*>(y.cpu) : nullptr, gmask[l], cmask[l], y.inj,
+            (l & 1u) ? nullptr : y.gam, (l & 1u) ? nullptr : y.xn[a], kH, kHc, 1e-6f, B, stream, err, false);
+    };
+    for (uint32_t l = 0; l < kL; ++l) EXTENSA_ASSERT_MSG(tail(l, 0), err.c_str());  // eager reference
+    void* exec = nullptr;
+    uint32_t updated = 0u;
+    for (uint32_t l = 0; l < kL; ++l) {  // captured, one shared exec
+        void* g = nullptr;
+        EXTENSA_ASSERT_MSG(cuda_stream_begin_capture(stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(tail(l, 1), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_end_capture_graph(stream, g, err), err.c_str());
+        if (exec != nullptr && cuda_graph_exec_update(exec, g)) {
+            ++updated;
+        } else {
+            if (exec != nullptr) {
+                EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+                cuda_graph_exec_destroy(exec);
+            }
+            EXTENSA_ASSERT_MSG(cuda_graph_instantiate(g, exec, err), err.c_str());
+        }
+        cuda_graph_destroy(g);
+        EXTENSA_ASSERT_MSG(cuda_graph_launch(exec, stream, err), err.c_str());
+    }
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+    size_t words = 0;
+    for (uint32_t l = 0; l < kL; ++l) {
+        std::vector<uint8_t> a0(nR * 4), a1(nR * 4);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(a0.data(), lay[l].R[0], nR * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(a1.data(), lay[l].R[1], nR * 4, err), err.c_str());
+        EXTENSA_ASSERT(std::memcmp(a0.data(), a1.data(), nR * 4) == 0);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(a0.data(), lay[l].xn[0], nR * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(a1.data(), lay[l].xn[1], nR * 4, err), err.c_str());
+        EXTENSA_ASSERT(std::memcmp(a0.data(), a1.data(), nR * 4) == 0);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(a0.data(), lay[l].bo[0], nB * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(a1.data(), lay[l].bo[1], nB * 4, err), err.c_str());
+        EXTENSA_ASSERT(std::memcmp(a0.data(), a1.data(), nB * 4) == 0);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(a0.data(), lay[l].acc[0], nB * 8, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(a1.data(), lay[l].acc[1], nB * 8, err), err.c_str());
+        EXTENSA_ASSERT(std::memcmp(a0.data(), a1.data(), nB * 8) == 0);
+        words += (2 * nR + nB + 2 * nB) ;
+    }
+    cuda_graph_exec_destroy(exec);
+    cuda_stream_destroy(stream);
+    std::printf("[PASS] tail graph exec-update vs eager memcmp (%u layers, %u updates, %zu words identical)\n", kL, updated,
+                words);
+}
+
 void test_blackwell_graph_d3_d5_parity() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
