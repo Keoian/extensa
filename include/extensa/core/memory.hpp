@@ -242,6 +242,10 @@ bool cuda_event_create_disable_timing(void*& out_event, std::string& err);
 void cuda_event_destroy(void* event);
 bool cuda_event_record(void* event, void* stream, std::string& err);
 bool cuda_event_record_external(void* event, void* stream, std::string& err);
+// Plain (internal in a capture) record, regardless of cuda_capture_external_events().
+bool cuda_event_record_internal(void* event, void* stream, std::string& err);
+// While on, cuda_event_record() records external event nodes in an active stream capture (EXTENSA_LAYER_GRAPH).
+void cuda_capture_external_events(bool on);
 bool cuda_event_sync(void* event, std::string& err);
 bool cuda_event_query_ready(void* event);
 // cudaStreamQuery: true when all work is done. On WDDM it also submits the queued launches to the GPU.
@@ -262,6 +266,10 @@ bool cuda_graph_add_if_node(void* graph,
                             void*& out_if_graph,
                             void*& out_else_graph,
                             std::string& err);
+bool cuda_stream_end_capture_graph(void* stream, void*& out_graph, std::string& err);
+// cudaGraphExecUpdate: true when graph_exec now runs graph's nodes and parameters (false: topology refused, exec kept).
+bool cuda_graph_exec_update(void* graph_exec, void* graph);
+size_t cuda_graph_node_count(void* graph);
 bool cuda_graph_launch(void* graph_exec, void* stream, std::string& err);
 void cuda_graph_exec_destroy(void* graph_exec);
 bool cuda_get_device(int& out_device, std::string& err);

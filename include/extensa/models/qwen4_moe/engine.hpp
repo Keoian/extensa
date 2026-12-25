@@ -705,6 +705,10 @@ public:
     void set_cpu_check_mode(uint32_t m) { cpu_check_mode_ = m; }
     // skip-eval arms det0 / det1: EXTENSA_MOE_DET for one arm (on only if the accumulator was allocated at init).
     void set_moe_det(bool on) { moe_det_ = on && d_moe_det_acc_ != nullptr; }
+    // skip-eval arms lg0 / lg1: -1 = EXTENSA_LAYER_GRAPH, 0 = off, 1 = on.
+    void set_layer_graph_override(int mode) { lg_override_ = mode; }
+    // skip-eval arms zc0 / zc1: -1 = EXTENSA_Q8_ZC, 0 = off, 1 = on.
+    void set_q8_zc_override(int mode) { q8_zc_override_ = mode; }
     bool moe_det() const { return moe_det_; }
 
     // Optional NVMe-backed disk persistence for Radix Prefix Cache checkpoints (>= 2,048 tokens).
@@ -794,6 +798,10 @@ public:
     // EXTENSA_MOE_SKIP policy (moe_skip.hpp); read from the environment at init, default off. Settable between requests.
     bool set_moe_skip(const MoeSkipPolicy& p, std::string& err);
     const MoeSkipPolicy& moe_skip() const { return moe_skip_; }
+    // EXTENSA_LAYER_GRAPH counters: graph launches, in-place updates, instantiations, captured nodes.
+    void layer_graph_stats(uint64_t& launches, uint64_t& updates, uint64_t& insts, uint64_t& nodes) const {
+        launches = lg_launches_; updates = lg_updates_; insts = lg_instantiations_; nodes = lg_nodes_;
+    }
     void set_spec_window(uint32_t w) { spec_window_ = std::clamp(w, 2u, kMaxVerifyWindow); }
     uint32_t spec_window() const { return spec_window_; }
     void set_spec_conf_thresh(float t) {
@@ -1050,6 +1058,30 @@ private:
     float igpu_frac_{0.45f};
     ops::BlasContext blas_;
     DecodeGraphManager decode_graphs_;
+    // EXTENSA_LAYER_GRAPH (sm_61 verify): each layer's segment from layer start to the router wait (pre-MoE, router,
+    // shared expert, GPU hits) is stream-captured every round and replayed as one graph; cudaGraphExecUpdate keeps
+    // the instantiated exec in step with the captured kernels and parameters, so the GPU runs exactly the eager work.
+    struct LayerGraphSlot {
+        void* exec[4]{};
+        uint32_t age[4]{};
+    };
+    LayerGraphSlot lg_slots_[64]{};
+    bool lg_capturing_{false};
+    bool lg_failed_{false};
+    int lg_override_{-1};
+    int q8_zc_override_{-1};
+    bool lg_tail_next_{false};
+    uint32_t lg_from_{2};
+    void* lg_fork_stream_{nullptr};
+    uint32_t lg_layer_{0};
+    uint32_t lg_tick_{0};
+    uint32_t lg_warm_calls_{0};
+    void* ev_lg_join_{nullptr};
+    uint64_t lg_launches_{0}, lg_updates_{0}, lg_instantiations_{0}, lg_nodes_{0};
+    bool layer_graph_begin(uint32_t layer, std::string& err);
+    bool layer_graph_end_launch(std::string& err);
+    void layer_graph_abort();
+    void layer_graph_release();
 
     VramArena runtime_vram_;
 

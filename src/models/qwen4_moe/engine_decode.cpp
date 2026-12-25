@@ -26,6 +26,7 @@ namespace extensa::models::qwen4_moe {
 
 void dflash2_draft_ktrace_dump(FILE* f, void* base_ev);  // dflash2.cpp (EXTENSA_ROUND_TRACE_K & 2)
 void round_trace_xmark(int i);  // EXTENSA_ROUND_TRACE host sub-mark (X line), no-op when tracing is off
+bool layer_graph_enabled();  // EXTENSA_LAYER_GRAPH (below)
 
 namespace {
 
@@ -191,6 +192,14 @@ struct RoundTrace {
     uint32_t utail{0};  // CPU-computed experts read from the pageable arena tail this round
     double ple_io0{0.0};
     uint32_t umiss{0}, lmiss{0};
+    // EXTENSA_ROUND_TRACE_K bit 2 (K=4): one "H" line per round, per layer host marks in us from round start:
+    // S layer start, E segment submitted (graph launched / last eager launch), J CPU job of the previous layer joined,
+    // W router wait returned, D CPU job dispatched, C that job's CPU time (us).
+    bool hon{false};
+    bool nolayer{false};
+    float lh[64][6]{};
+    uint32_t cpu_layer{0};
+    void lm(uint32_t l, int k) { if (hon && on() && l < 64u) lh[l][k] = static_cast<float>(since(t0)); }
     std::string pend;
     std::string cline;   // window diagnostic "C" line (see EXTENSA_SPEC_W_CYCLE), emitted before the X line
     bool active{false};  // inside a speculative round
@@ -217,6 +226,9 @@ struct RoundTrace {
                     cuda_event_create(evR[i], e);
                     cuda_event_create(evQ[i], e);
                 }
+                if (const char* k = std::getenv("EXTENSA_ROUND_TRACE_K"); k && (std::atoi(k) & 4) != 0) hon = true;
+                // K bit 3 (K=8): no per-layer GPU marks (Y line), so the R line costs a few events per round only.
+                if (const char* k = std::getenv("EXTENSA_ROUND_TRACE_K"); k && (std::atoi(k) & 8) != 0) nolayer = true;
                 if (const char* k = std::getenv("EXTENSA_ROUND_TRACE_K"); k && (std::atoi(k) & 1) != 0) {
                     kon = true;
                     for (int i = 0; i < 64; ++i)
@@ -238,7 +250,7 @@ struct RoundTrace {
         recf[i] = 1u;
     }
     void gpu_layer(void** arr, uint32_t l, uint8_t bit, void* stream) {
-        if (!on() || l >= 64u) return;
+        if (!on() || l >= 64u || nolayer) return;
         std::string e;
         (void) cuda_event_record(arr[l], stream, e);
         rec[l] |= bit;
@@ -274,6 +286,12 @@ struct RoundTrace {
                 for (int k = 0; k < 6; ++k) {
                     if (rec[l] & (1u << k)) std::fprintf(f, "%s%.0f", k ? "/" : "", rel(arrs[k]));
                     else std::fprintf(f, "%s-", k ? "/" : "");
+                }
+            }
+            if (hon) {
+                std::fputs("\nH", f);
+                for (uint32_t l = 0; l < n_layers; ++l) {
+                    std::fprintf(f, " %.0f/%.0f/%.0f/%.0f/%.0f/%.0f", lh[l][0], lh[l][1], lh[l][2], lh[l][3], lh[l][4], lh[l][5]);
                 }
             }
             if (kon) {
@@ -1280,18 +1298,48 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     if (!pre_moe_graphed) {
         // Wave 2 Raid 2: Overlap Q8 activation quantize + 20 KB D2H on copy_stream_ with router_gate + top8_plan!
         if (overlap_q8) {
-            if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
+            if (lg_capturing_) {
+                // EXTENSA_LAYER_GRAPH: the q8 stream joins the capture as a forked branch (internal record).
+                if (!cuda_event_record_internal(ev_pre_h2d_, stream_, err)) return false;
+                lg_fork_stream_ = q8s;
+            } else if (!cuda_event_record(ev_pre_h2d_, stream_, err)) {
+                return false;
+            }
             if (!cuda_stream_wait_event(q8s, ev_pre_h2d_, err)) return false;
+            // EXTENSA_Q8_ZC=1 (opt-in): the quantize kernel writes the packet straight into the mapped pinned host
+            // buffer, so no copy-engine D2H (~15 us on WDDM) sits before the CPU experts. The host reaches the CPU
+            // dispatch ~20 us earlier per layer, but the round is slower (64K step +2.5% vs the D2H with graphs on;
+            // the PCIe-writing kernel shares the GPU with the router and shared expert), so it stays off.
+            static const bool q8_zc_on = []() {
+                const char* e = std::getenv("EXTENSA_Q8_ZC");
+                return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+            }();
+            const bool q8_zc = (q8_zc_override_ >= 0 ? q8_zc_override_ == 1 : q8_zc_on) && d_pinned_map_ != nullptr;
+            uint8_t* const q8_dst = q8_zc ? static_cast<uint8_t*>(pinned_dev(h_b_q8_pkt_)) : d_b_q8_pkt_;
             if (!kernels::quantize_f32_to_q8_16_interleaved(
                     d_b_mixed_,
-                    reinterpret_cast<int8_t*>(d_b_q8_pkt_),
-                    reinterpret_cast<int8_t*>(d_b_q8_pkt_ + q8_odd_off),
-                    reinterpret_cast<int32_t*>(d_b_q8_pkt_ + q8_bias_off),
-                    reinterpret_cast<float*>(d_b_q8_pkt_ + q8_scale_off),
+                    reinterpret_cast<int8_t*>(q8_dst),
+                    reinterpret_cast<int8_t*>(q8_dst + q8_odd_off),
+                    reinterpret_cast<int32_t*>(q8_dst + q8_bias_off),
+                    reinterpret_cast<float*>(q8_dst + q8_scale_off),
                     S::kHiddenSize, batch, q8s, err)) {
                 return false;
             }
-            if (!cuda_copy_d2h_async(h_b_q8_pkt_, d_b_q8_pkt_, q8_total_bytes, q8s, err)) return false;
+            if (!q8_zc) {
+                if (!cuda_copy_d2h_async(h_b_q8_pkt_, d_b_q8_pkt_, q8_total_bytes, q8s, err)) return false;
+            } else if (ops::debug_exact_check_enabled()) {
+                // EXTENSA_EXACT_CHECK=1: the device-buffer quantize, compared word by word with the mapped packet.
+                if (!kernels::quantize_f32_to_q8_16_interleaved(
+                        d_b_mixed_,
+                        reinterpret_cast<int8_t*>(d_b_q8_pkt_),
+                        reinterpret_cast<int8_t*>(d_b_q8_pkt_ + q8_odd_off),
+                        reinterpret_cast<int32_t*>(d_b_q8_pkt_ + q8_bias_off),
+                        reinterpret_cast<float*>(d_b_q8_pkt_ + q8_scale_off),
+                        S::kHiddenSize, batch, q8s, err)) {
+                    return false;
+                }
+                ops::debug_cmp_words(d_b_q8_pkt_, q8_dst, static_cast<uint32_t>(q8_total_bytes / 4u), q8s);
+            }
             if (!cuda_event_record(ev_q8, q8s, err)) return false;
         }
         // 1. Batched Router + top-8 (+ fused device route plan under EXTENSA_DECODE_FUSE_V2=1!) + ONE packed 512 B D2H!
@@ -1504,12 +1552,16 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         if (verify_mode && use_device_plan) g_round_trace.gpu_layer(g_round_trace.evH, layer_idx, 4u, stream_);
     }
 
+    if (lg_capturing_ && !layer_graph_end_launch(err)) return false;
+    if (verify_mode) g_round_trace.lm(layer_idx, 1);
     if (cpu_pool_.async_pending()) {
         (void) cuda_stream_query_ready(stream_);  // WDDM: submit the queued launches before the host joins the CPU job
         finish_cpu_async();
     }
+    if (verify_mode) g_round_trace.lm(layer_idx, 2);
     const auto rt_w0 = g_round_trace.on() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!cuda_event_sync(ev_router_, err)) return false;
+    if (verify_mode) g_round_trace.lm(layer_idx, 3);
     if (verify_mode && g_round_trace.on()) {
         const double w = g_round_trace.since(rt_w0);
         g_round_trace.rw_us += w;
@@ -1975,6 +2027,8 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         if (u_cpu_total > 0u && (u_pcie + u_sub) > 0u && use_gpu_q8_f16 && verify_mode && cpu_async_ && cpu_check_mode_ == 0u &&
             !join_prof && d_pinned_map_ != nullptr && h_cpu_done_flag_ != nullptr &&
             !(igpu_enabled_ && vk_igpu_.is_ready() && u_cpu_total >= igpu_min_u_ && batch <= ops::VkIgpuNvfp4::kMaxBatch)) {
+            g_round_trace.lm(layer_idx, 4);
+            g_round_trace.cpu_layer = layer_idx;
             cpu_async_layer = cpu_pool_.start_grouped_misses_q8_f16_async(
                 m_slots, m_off, m_cnt, u_cpu_total, m_ptok, m_pw,
                 reinterpret_cast<const int8_t*>(h_b_q8_pkt_),
@@ -2063,6 +2117,8 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             if (u_cpu > 0u) {
                 if (!cpu_async_layer && use_gpu_q8_f16 && !igpu_dispatched && verify_mode && cpu_async_ && cpu_check_mode_ == 0u &&
                     !join_prof && d_pinned_map_ != nullptr && h_cpu_done_flag_ != nullptr) {
+                    g_round_trace.lm(layer_idx, 4);
+                    g_round_trace.cpu_layer = layer_idx;
                     cpu_async_layer = cpu_pool_.start_grouped_misses_q8_f16_async(
                         m_slots, m_off, m_cnt, u_cpu, m_ptok, m_pw,
                         reinterpret_cast<const int8_t*>(h_b_q8_pkt_),
@@ -2227,6 +2283,16 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         if (tok_has_cpu_miss[t] != 0u) has_cpu_mask |= (1u << t);
     }
     const bool cpu_ret_f16 = (has_cpu_mask != 0u && use_gpu_q8_f16);
+    // EXTENSA_LAYER_GRAPH_TAIL=1 (opt-in): the routed-sum flush and the fused combine are the first nodes of the next
+    // layer's graph (same stream order). Not when a gated promotion copy (copy-stream wait on stream_) follows the
+    // combine. Off by default: the combine then reaches the GPU only with the next graph (16K profile: GPU idle on
+    // the host 0.22 -> 0.68 ms/round, round slower).
+    if (lg_tail_next_ && !lg_capturing_ && verify_mode && dtf == nullptr && !join_prof && defer_bookkeeping &&
+        tl_pending_moe_combine.owner == this && tl_pending_moe_combine.defer_combine &&
+        layer_idx + 1u < S::kNumLayers && layer_idx + 1u >= lg_from_ && promo_deferred_pos_ >= promo_deferred_.size()) {
+        (void) cuda_stream_query_ready(stream_);  // submit the CPU-result copy now
+        if (!layer_graph_begin(layer_idx + 1u, err)) return false;
+    }
     if (!det_flush()) return false;
     if (dtf) {
         uint64_t hg = 0, hc = 0;
@@ -2772,6 +2838,30 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                    d_idx_scores_ == d_idx_scores_static_ &&
                                    static_cast<uint64_t>(base_pos + static_cast<int32_t>(batch)) <= kStaticIdxScoresMaxCtx);
 
+    // EXTENSA_LAYER_GRAPH: capture each layer's pre-router segment (see layer_graph_end_launch). Not with the
+    // diagnostics that read GPU results inside the segment, and not on the first verify calls of the process
+    // (their lazy allocations).
+    const bool lg_on = (verify_mode && !use_decode_graph && blas_.is_sm61() && batch >= 1u && batch <= 8u &&
+                        (lg_override_ >= 0 ? lg_override_ == 1 : layer_graph_enabled()) && !lg_failed_ && !profile_ && !g_la_trace.on() &&
+                        !has_nvme_spilled_kv() && (lg_warm_calls_ >= 2u));
+    if (verify_mode && lg_warm_calls_ < 2u) ++lg_warm_calls_;
+    // Layers 0 and 1 stay eager by default (EXTENSA_LAYER_GRAPH_FROM): the GPU is idle when they start (round start,
+    // PLE read), and eager launches start it during the ~0.1 ms a capture takes.
+    static const uint32_t lg_from = []() {
+        const char* e = std::getenv("EXTENSA_LAYER_GRAPH_FROM");
+        return (e != nullptr && e[0] != '\0') ? static_cast<uint32_t>(std::atoi(e)) : 2u;
+    }();
+    static const bool lg_tail_on = []() {
+        const char* e = std::getenv("EXTENSA_LAYER_GRAPH_TAIL");
+        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;  // opt-in: slower in the 16K profile (see GRAPHS.md)
+    }();
+    lg_from_ = lg_from;
+    lg_tail_next_ = lg_on && lg_tail_on;
+    struct LgGuard {
+        Qwen4Engine* e;
+        ~LgGuard() { e->layer_graph_abort(); e->lg_tail_next_ = false; }
+    } lg_guard{this};
+
     bool run_layers_loop = true;
     bool is_sparse_now_g = false;
     DecodeGraphKey gkey{};
@@ -3168,6 +3258,14 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     }
     for (uint32_t l = 0; run_layers_loop && l < S::kNumLayers; ++l) {
         const auto& lw = w_->layers[l];
+        if (verify_mode) g_round_trace.lm(l, 0);
+        if (lg_on && l >= lg_from && !lg_capturing_) {
+            // Submit the previous layer's eager tail (CPU-result copy, combine) before capturing: WDDM starts eager
+            // launches at once only while the GPU is idle, and the graph launch comes ~0.1 ms later.
+            (void) cuda_stream_query_ready(stream_);
+            if (l == S::kPleLayerIndex && !ensure_ple_batch_ready()) return false;  // host I/O wait outside the capture
+            if (!layer_graph_begin(l, err)) return false;
+        }
         if (verify_mode) g_round_trace.gpu_layer(g_round_trace.evS, l, 1u, stream_);
 
         if (use_decode_graph) {
@@ -3594,6 +3692,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         tl_pending_moe_combine.defer_combine = defer_combine;
         prof_start();
         if (!resolve_and_run_moe_batch(l, batch, err, verify_mode, use_decode_graph, (!blas_.is_sm61() && batch <= 8u))) return false;
+        if (lg_capturing_ && lg_layer_ == l && !layer_graph_end_launch(err)) return false;  // (a capture of l+1 runs on)
         prof_end(stats_.prof_moe_gpu_ms);
 
         // Phase 9C: Record ev_promo_wait_ immediately after Layer 39 MoE finishes on stream_, then launch
@@ -3959,6 +4058,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         g_round_trace.x[1] = std::chrono::duration<double, std::micro>(g_round_trace.t0 - t_entry).count();
         g_round_trace.env0 = ::extensa::env_uncached_reads().load(std::memory_order_relaxed);
         g_round_trace.rw_us = g_round_trace.cpu_us = g_round_trace.ple_us = g_round_trace.l0_rw_us = 0.0;
+        for (auto& row : g_round_trace.lh) for (auto& v : row) v = -1.0f;
         g_round_trace.q8w_us = 0.0;
         g_round_trace.umiss = g_round_trace.lmiss = 0u;
         g_round_trace.ple_reads0 = stats_.ple_ssd_reads;
@@ -5887,11 +5987,136 @@ void Qwen4Engine::cpu_check_report(const char* why) const {
     std::fflush(stderr);
 }
 
+// EXTENSA_LAYER_GRAPH (default on; =0 runs every verify launch eagerly). On WDDM each eager launch costs the GPU
+// ~3-4 us of its own between kernels (launch micro-benchmark, logs/graphs), so a layer of ~15 small kernels runs as one
+// graph. The segment is captured every round, so the graph holds exactly the launches the eager code would make;
+// cudaGraphExecUpdate moves an instantiated exec to the new parameters (window size, positions, pointers), and an
+// exec is instantiated only when no cached one of the layer accepts the captured topology.
+bool layer_graph_enabled() {
+    static ::extensa::EnvOnce kEnv{"EXTENSA_LAYER_GRAPH"};
+    const char* e = kEnv.get();
+    return !(e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
+}
+
+bool Qwen4Engine::layer_graph_begin(uint32_t layer, std::string& err) {
+    if (ev_lg_join_ == nullptr && !cuda_event_create_disable_timing(ev_lg_join_, err)) return false;
+    if (!cuda_stream_begin_capture(stream_, err)) return false;
+    cuda_capture_external_events(true);
+    lg_capturing_ = true;
+    lg_fork_stream_ = nullptr;
+    lg_layer_ = layer < 64u ? layer : 63u;
+    return true;
+}
+
+bool Qwen4Engine::layer_graph_end_launch(std::string& err) {
+    if (!lg_capturing_) return true;
+    lg_capturing_ = false;
+    cuda_capture_external_events(false);
+    if (lg_fork_stream_ != nullptr) {
+        // join the forked q8 branch back into the capture origin (the graph ends after both branches)
+        void* fs = lg_fork_stream_;
+        lg_fork_stream_ = nullptr;
+        if (!cuda_event_record_internal(ev_lg_join_, fs, err) || !cuda_stream_wait_event(stream_, ev_lg_join_, err)) {
+            void* g = nullptr;
+            std::string e2;
+            (void) cuda_stream_end_capture_graph(stream_, g, e2);
+            cuda_graph_destroy(g);
+            lg_failed_ = true;
+            return false;
+        }
+    }
+    void* g = nullptr;
+    if (!cuda_stream_end_capture_graph(stream_, g, err)) {
+        lg_failed_ = true;
+        err = "EXTENSA_LAYER_GRAPH capture failed (set EXTENSA_LAYER_GRAPH=0): " + err;
+        return false;
+    }
+    LayerGraphSlot& sl = lg_slots_[lg_layer_];
+    ++lg_tick_;
+    int use = -1;
+    for (int tries = 0; tries < 4 && use < 0; ++tries) {  // most recently used exec first
+        int best = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (sl.exec[i] == nullptr || sl.age[i] == 0u) continue;
+            if (best < 0 || sl.age[i] > sl.age[best]) best = i;
+        }
+        if (best < 0) break;
+        if (cuda_graph_exec_update(sl.exec[best], g)) {
+            use = best;
+            ++lg_updates_;
+        } else {
+            sl.age[best] = 0u;  // skip in this search; restored below if kept
+        }
+    }
+    // restore ages of refused (still valid) execs so they stay in the LRU order
+    for (int i = 0; i < 4; ++i) {
+        if (sl.exec[i] != nullptr && sl.age[i] == 0u && i != use) sl.age[i] = 1u;
+    }
+    if (use < 0) {
+        int victim = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (sl.exec[i] == nullptr) { victim = i; break; }
+            if (sl.age[i] < sl.age[victim]) victim = i;
+        }
+        if (sl.exec[victim] != nullptr) {
+            // the victim may still be queued from an earlier layer call: only the stream order guards it
+            if (!cuda_stream_sync(stream_, err)) { cuda_graph_destroy(g); return false; }
+            cuda_graph_exec_destroy(sl.exec[victim]);
+            sl.exec[victim] = nullptr;
+        }
+        if (!cuda_graph_instantiate(g, sl.exec[victim], err)) {
+            cuda_graph_destroy(g);
+            lg_failed_ = true;
+            err = "EXTENSA_LAYER_GRAPH instantiate failed (set EXTENSA_LAYER_GRAPH=0): " + err;
+            return false;
+        }
+        use = victim;
+        ++lg_instantiations_;
+    }
+    sl.age[use] = lg_tick_;
+    lg_nodes_ += cuda_graph_node_count(g);
+    cuda_graph_destroy(g);
+    ++lg_launches_;
+    return cuda_graph_launch(sl.exec[use], stream_, err);
+}
+
+void Qwen4Engine::layer_graph_abort() {
+    if (!lg_capturing_) return;
+    lg_capturing_ = false;
+    cuda_capture_external_events(false);
+    std::string e;
+    if (lg_fork_stream_ != nullptr) {
+        (void) cuda_event_record_internal(ev_lg_join_, lg_fork_stream_, e);
+        (void) cuda_stream_wait_event(stream_, ev_lg_join_, e);
+        lg_fork_stream_ = nullptr;
+    }
+    void* g = nullptr;
+    (void) cuda_stream_end_capture_graph(stream_, g, e);  // an error path left the segment: drop its launches
+    cuda_graph_destroy(g);
+}
+
+void Qwen4Engine::layer_graph_release() {
+    layer_graph_abort();
+    for (auto& sl : lg_slots_) {
+        for (int i = 0; i < 4; ++i) {
+            cuda_graph_exec_destroy(sl.exec[i]);
+            sl.exec[i] = nullptr;
+            sl.age[i] = 0u;
+        }
+    }
+    if (ev_lg_join_ != nullptr) {
+        cuda_event_destroy(ev_lg_join_);
+        ev_lg_join_ = nullptr;
+    }
+}
+
 void Qwen4Engine::finish_cpu_async() {
     if (!cpu_pool_.async_pending()) return;
     const double ms = cpu_pool_.finish_async();
     stats_.miss_h2d_ms += ms;
     if (g_round_trace.on()) g_round_trace.cpu_us += ms * 1000.0;
+    if (g_round_trace.hon && g_round_trace.on() && g_round_trace.cpu_layer < 64u)
+        g_round_trace.lh[g_round_trace.cpu_layer][5] = static_cast<float>(ms * 1000.0);
     if (h_cpu_done_flag_ != nullptr && h_cpu_done_flag_[1] != 0u) {
         std::fprintf(stderr, "[extensa] warning: GPU wait for CPU expert result %u timed out\n", h_cpu_done_flag_[1]);
         h_cpu_done_flag_[1] = 0u;
