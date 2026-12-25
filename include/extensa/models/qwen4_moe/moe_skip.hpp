@@ -39,8 +39,8 @@ struct MoeSkipPolicy {
     bool enabled() const { return tau > 0.0f || mass > 0.0f || rank_cap < 8u || max_cpu < 8u; }
 };
 
-// Shipped presets (SKIP.md, teacher-forced 16K): light skips ~15% of the CPU experts (top-1 agreement with exact 99.7%
-// of the exact-vs-exact repeat, PPL +0.2%), fast ~21% (98.9%, PPL +1.0%).
+// Shipped presets, measured teacher-forced at 16K against a bit-exact reference (EXTENSA_MOE_DET on): light skips
+// ~15% of the CPU experts (mean KL 0.017, top-1 agreement 97.1%, PPL +1.3%), fast ~21% (KL 0.016, 97.3%, PPL +0.6%).
 inline MoeSkipPolicy moe_skip_preset_light() {
     MoeSkipPolicy p;
     p.rank_cap = 7u;
