@@ -127,26 +127,28 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 
 | Prompt | Read (tok/s) | Time to first token | Write (tok/s) | Experts on GPU / on CPU | Basis |
 |---|---|---|---|---|---|
-| 1920x1080 image + short question (~2K tokens) | - | **15.7 s** (11.5 s image encoding) | 91 | 2,990 (29%) / 71% | measured, 2 runs |
-| Same image in a new chat | - | 4.2 s (image encoding reused) | 113 | 2,990 (29%) / 71% | measured, 2 runs |
-| Follow-up question about the same image | - | **0.40 s** (cached) | 76 | 2,990 (29%) / 71% | measured, 3 runs |
-| Second image added later in the chat | - | 14 s (only the new image is encoded) | 86 | 2,976 (29%) / 71% | measured, 3 runs |
-| Same 16K prompt sent again (retry) | - | **0.05 s** (cached) | 95 | 2,892 (28%) / 72% | measured, 3 runs |
-| 1K | 474 | 2.1 s | 88 (86 at T 0.7) | 2,997 (29%) / 71% | measured, 4+4 runs |
-| 16K | 574 | 28 s | 76 (74 at T 0.7) | 2,892 (28%) / 72% | measured, 4+4 runs |
-| 64K | 559 | 1.9 min | 68 (76 at T 0.7) | 2,570 (25%) / 75% | measured, 4+4 runs |
-| 128K | 541 | 4.0 min | 65 (58 at T 0.7) | 2,129 (21%) / 79% | measured, 6 runs (read) and 2+2 runs (write) |
-| 250K | 512 | 8.1 min | 58 (55 at T 0.7) | 1,296 (13%) / 87% | measured, 5+4 runs |
-| **264K (max, picked automatically)** | 510 | 8.6 min | 54 (56 at T 0.7) | 1,205 (12%) / 88% | measured, 4+4 runs |
+| 1920x1080 image + short question (~2K tokens) | - | **15.8 s** (11.7 s image encoding) | 84 | 2,990 (29%) / 71% | measured, 2 runs |
+| Same image in a new chat | - | 4.0 s (image encoding reused) | 92 | 2,990 (29%) / 71% | measured, 2 runs |
+| Follow-up question about the same image | - | **0.37 s** (cached) | 72 | 2,990 (29%) / 71% | measured, 3 runs |
+| Second image added later in the chat | - | 14 s (only the new image is encoded) | 81 | 2,976 (29%) / 71% | measured, 3 runs |
+| Same 16K prompt sent again (retry) | - | **0.06 s** (cached) | 65 | 2,892 (28%) / 72% | measured, 5 runs |
+| 1K | 472 | 2.1 s | 84 (88 at T 0.7) | 2,997 (29%) / 71% | measured, 12+12 runs |
+| 16K | 571 | 28 s | 71 (80 at T 0.7) | 2,892 (28%) / 72% | measured, 9+9 runs |
+| 64K | 557 | 1.9 min | 63 (73 at T 0.7) | 2,570 (25%) / 75% | measured, 4+4 runs |
+| 128K | 540 | 4.0 min | 66 (70 at T 0.7) | 2,129 (21%) / 79% | measured, 4+4 runs |
+| 250K | 512 | 8.1 min | 54 (60 at T 0.7) | 1,296 (13%) / 87% | measured, 6+6 runs |
+| **264K (max, picked automatically)** | 509 | 8.6 min | 55 (55 at T 0.7) | 1,205 (12%) / 88% | measured, 6+6 runs |
 
 Medians of cold requests (no cached prefix) with 400-token answers (image answers stopped at 200-320 tokens);
-needle recall was 3/3 in every long-context request. Model load takes about 23 s; VRAM peak was 7.7 GB of 8 GB.
-**Compared with the previous release's table:** writing is 24-45% faster (1K 68 -> 88, 128K 45 -> 65, 264K
-39 -> 54 tok/s), reading is 2-15% faster (128K 510 -> 541, 250K 445 -> 512), and every changed kernel gives bit-identical results.
+needle recall was 3/3 in every long-context request. Model load takes about 23 s; VRAM peak was 7.8 GB of 8 GB.
+Absolute write speeds move about +/-10% from day to day on this machine; same-day runs against the previous
+table's build were about 5-10% faster at 16K-128K and equal at 1K.
+**Compared with the previous release's table:** writing is 24-47% faster (1K 68 -> 84, 128K 45 -> 66, 264K
+39 -> 55 tok/s), reading is 2-15% faster (128K 510 -> 540, 250K 445 -> 512), and every changed kernel gives bit-identical results.
 **SSD speed matters:** part of the model (per-layer embeddings) is read from the SSD for every prompt chunk, so a slow
 or busy SSD lowers read speed. The engine uses about 19-22 GB of RAM (16.9 GB of it the expert copy); keep about
 4 GB free for Windows and other programs. Write speeds are for chat-style
-text. Code is more predictable and writes faster: 101 tok/s at 1K, 97 at 16K and 91 at 64K (greedy, 4 runs each).
+text. Code is more predictable and writes faster: 101 tok/s at 1K, 89 at 16K and 84 at 64K (greedy, 4 runs each).
 
 The GTX 1080 and 1080 Ti tables below were scaled from the previous 1070 numbers and have not been updated for
 the newer kernels. For a rough current estimate, multiply the 1070 table above by the factors listed under them.
@@ -260,7 +262,7 @@ All changes are measured on the GTX 1070; the full list with file names is in
   drafter runs, small copies go through a copy kernel, the attention, indexer, router and norm kernels used to check
   drafted tokens were reworked for sm_61, and the DFlash2 drafter's own kernels were rewritten (its pass went from
   4.05 to about 2.5 ms per step), and host work between drafting and checking was cut in half. Writing is
-  24-45% faster than the previous release (1K 68 -> 88 tok/s, 128K 45 -> 65, 264K 39 -> 54).
+  24-47% faster than the previous release (1K 68 -> 84 tok/s, 128K 45 -> 66, 264K 39 -> 55).
 - **Faster long-context writing:** CPU experts run asynchronously and signal the GPU when done, the fused MoE
   combine kernel now runs (an initializer bug had disabled it), the drafter's prompt index is built during prompt
   reading instead of stalling the first step (0.8 s at 264K), and from 96K context expert copies into VRAM are
