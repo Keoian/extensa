@@ -905,13 +905,21 @@ nvfp4_grouped_down_q8_dp4a_sm61_kernel(const uint8_t* const* __restrict__ unique
                 moe_down_acc(out, det, static_cast<size_t>(s_tok[t]) * hidden_size + row0, s0 * s_w[t]);
                 moe_down_acc(out, det, static_cast<size_t>(s_tok[t]) * hidden_size + row1, s1 * s_w[t]);
             }
-        } else
-        for (uint32_t t = 0; t < tc; ++t) {
-            const float red0 = warp_sum(acc0[t]) * s_w[t];
-            const float red1 = warp_sum(acc1[t]) * s_w[t];
-            if (lane == 0u) {
-                moe_down_acc(out, det, static_cast<size_t>(s_tok[t]) * hidden_size + row0, red0);
-                moe_down_acc(out, det, static_cast<size_t>(s_tok[t]) * hidden_size + row1, red1);
+        } else {
+            // Unrolled over TC_MAX with a guard instead of `t < tc`, so acc0/acc1 stay in registers. With the
+            // runtime-bounded loop, the EXTENSA_MOE_DET branch made ptxas move both arrays to a 256-byte local stack in
+            // the <true, 32, 1> instantiation (verify windows 9-16; V=16 rounds 85 -> 178 ms at 1K, DET on or off).
+            // Same per-lane order of the sums and atomics.
+#pragma unroll
+            for (uint32_t t = 0; t < TC_MAX; ++t) {
+                if (t < tc) {
+                    const float red0 = warp_sum(acc0[t]) * s_w[t];
+                    const float red1 = warp_sum(acc1[t]) * s_w[t];
+                    if (lane == 0u) {
+                        moe_down_acc(out, det, static_cast<size_t>(s_tok[t]) * hidden_size + row0, red0);
+                        moe_down_acc(out, det, static_cast<size_t>(s_tok[t]) * hidden_size + row1, red1);
+                    }
+                }
             }
         }
         if (t0 + TC_MAX < cnt) __syncthreads();
