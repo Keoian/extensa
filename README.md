@@ -242,7 +242,8 @@ output is not bit-reproducible (the expert cache and the drafted-token window de
 ## What this fork changes
 
 All changes are measured on the GTX 1070; the full list with file names is in
-[docs/WINDOWS_PASCAL.md](docs/WINDOWS_PASCAL.md).
+[docs/WINDOWS_PASCAL.md](docs/WINDOWS_PASCAL.md). Ideas that were measured on this card and did not help are in
+[docs/DEAD_ENDS.md](docs/DEAD_ENDS.md) (entries 29-38).
 
 - **Builds and runs on Windows with MSVC** (stack size, CUDA graph guards, static runtime).
 - **Long prompts work under Windows' pinned-memory limit:** fixed a crash on prompts over 4K tokens, and pinned RAM
@@ -280,6 +281,9 @@ All changes are measured on the GTX 1070; the full list with file names is in
   `EXTENSA_LAYER_GRAPH=0` and `EXTENSA_TAIL_GRAPH=0` turn them off.
 - **Optional RAM lock:** `EXTENSA_LOCK_TAIL=1` keeps the 2.1 GB of the expert copy that is not pinned from being
   paged out. Off by default: with at least 1 GB of RAM free, Windows did not page it out in testing.
+- **Optional expert skipping for very long prompts (lossy):** `EXTENSA_MOE_SKIP=fast` skips low-weight experts that
+  would run on the CPU. Writing was about 5-6% faster at 250K and 264K, with no clear gain below that; perplexity
+  rises 0.6% (`light`: 1.3%). Off by default.
 - **Steadier CPU expert threads:** when Windows pauses one worker thread, the others take over its share instead
   of waiting.
 - **Zero-config start:** `--ctx auto` and int8-first KV; int4 (lossy) only when you ask for more context than fits.
