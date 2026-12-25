@@ -269,7 +269,7 @@ All changes are measured on the GTX 1070; the full list with file names is in
   spread across the layers instead of queuing behind other transfers.
 - **Better choice of how many drafted tokens to check (greedy):** a small model fitted on traced runs predicts
   which drafted tokens will be accepted, using the drafter's confidence and its spread. Writing is about 1-1.5%
-  faster in live tests at 1K-128K, with no slowdown found up to 264K; output is unchanged. `EXTENSA_SPEC_ACC=0`
+  faster in live tests at 1K-128K, with no slowdown found up to 264K; greedy verification stays exact. `EXTENSA_SPEC_ACC=0`
   restores the previous rule.
 - **Repeatable expert sums:** the GPU expert kernels added each token's expert outputs with floating-point atomics,
   so the order, and the last bits, changed from run to run; they now use an order-independent fixed-point sum with no

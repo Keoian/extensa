@@ -210,6 +210,87 @@ A permanent graveyard of optimization ideas that look appealing on paper (or wor
 
 ---
 
+## sm_61 / GTX 1070 (Windows fork)
+
+Entries 29-38 were measured on the fork's reference system: GTX 1070 8 GB (sm_61, no tensor cores, WDDM), Core
+i5-12400, 32 GB RAM, Qwen4-35B-A3B NVFP4 + DFlash2. "Step" is the verify round time at equal window.
+
+## 29. int4 KV Cache (`--kv-mode int4`) for Speed
+
+- **Idea:** Use int4 KV instead of int8 to save VRAM and bandwidth at long context.
+- **Observed Result:** Lossy: KL vs int8 0.135 (16K) and 0.100 (64K), top-1 88-90% (int8 vs int8: 0 and 100%). Controlled A/B at 64K: no faster (read 334 vs 326 tok/s).
+- **Root Cause:** KV reads are not what limits speed here; prefill on sm_61 is compute-bound (SM busy 90-100%, VRAM bandwidth 18-24%).
+- **Rule:** Keep int8 KV by default; use int4 only when the requested `--ctx` does not fit at int8, with a warning.
+
+## 30. Fusing Small Verify Kernels into Their Neighbours
+
+- **Idea:** Save launches by fusing small kernels: GDN conv preprocess into the GDN recurrent kernel's prologue, post-residual norm as a ticket-ordered prologue of the HC down kernel, GDN conv as the tail of the input Q6 GEMV, q8 quantize into the drafter's row-norm kernels.
+- **Observed Result:** All exact, all slower. Conv + recurrent 896 -> 1036-1287 us per step; post_res_norm 340 -> 78 us but HC down 1571 -> 1918 us (net +85 us); GDN input + conv 3930 -> 4170 us at window 3; row-norm kernels +2.8 us each for 2.2 us saved.
+- **Root Cause:** The extra CTAs or the per-wave prologue (serial DRAM latency, more registers, one more wave) cost more than the 3-8 us launch they replace.
+- **Rule:** On sm_61 remove launch cost with CUDA graphs (per-layer verify graphs: step -1 to -4%), not with fusion.
+
+## 31. Extra Streams for the q8 Copy and Promotion Copies (`EXTENSA_Q8_STREAM=1`, `EXTENSA_PROMO_STREAM=1`)
+
+- **Idea:** Give the CPU-expert activation D2H and the expert promotion copies their own streams so neither queues behind the other on `copy_stream_`.
+- **Observed Result:** Live A/B/B/A x2: step +1.9 / +0.7 / +1.4 / +1.6% at 1K / 16K / 64K / 128K (se ~0.4), write 0.985x (32 pairs).
+- **Root Cause:** Under WDDM, extra streams cost more in submission and scheduling than the copy overlap saves. The host's wait for the q8 copy is mostly GPU work ahead of the router, not copy queueing.
+- **Rule:** Kept opt-in, off by default.
+
+## 32. Reworking the Verify-Window Cost Model for Long Context
+
+- **Idea:** The chooser's online step-time line is steeper than the measured forced-window cost (4.6-6.3 vs 3.1-4.6 ms per verified token); use the measured line, the measured curve or a context-scaled slope.
+- **Observed Result:** Exact greedy replay over 6,669 + 705 full-window rounds: -0.1 to +0.6% at every context from 1K to 264K. A hindsight-oracle window would give +13-14%.
+- **Root Cause:** Tokens per step divided by step time is flat near its optimum, so the cost shape barely moves the choice. The steeper online slope is real: wide windows come on copy-like text with about 3x the CPU misses. The headroom is in predicting acceptance.
+- **Rule:** Leave the cost model alone; work on acceptance prediction.
+
+## 33. Verifying More Than 8 Drafted Tokens per Step
+
+- **Idea:** Longer draft blocks, so a step can accept more tokens.
+- **Observed Result:** Replay estimate about +3% on code only, and optimistic; nothing for chat. Measured: a 16-token suffix-cache round (~85 ms for ~8 accepted tokens) earns less than an 8-token round (~41 ms for ~4.8 tokens).
+- **Root Cause:** DFlash2 drafts blocks of 8; longer blocks need a retrained drafter.
+- **Rule:** Not worth pursuing without a longer-block drafter.
+
+## 34. Merging the MoE Tail into the Next Layer's Graph (`EXTENSA_LAYER_GRAPH_TAIL=1`)
+
+- **Idea:** Capture each layer's MoE tail (combine) together with the next layer's pre-router work, for one graph launch per layer.
+- **Observed Result:** At 16K, GPU idle waiting on the host 0.68 vs 0.22 ms per step, 587 graph instantiations, step 32.1 vs 30.6 ms.
+- **Root Cause:** The merged graph reaches the GPU later (GPU idle on the host tripled) and has to be re-instantiated far more often (~97 us per instantiation in a microbenchmark).
+- **Rule:** Graph the tail on its own (`EXTENSA_TAIL_GRAPH`, default on); keep the merge opt-in.
+
+## 35. Writing the q8 Packet Straight to Pinned Memory (`EXTENSA_Q8_ZC=1`, `EXTENSA_Q8PKT_FOLD=1`)
+
+- **Idea:** The kernel that makes the int8 activation packet for the CPU experts writes it into mapped pinned host memory, so no D2H copy is needed.
+- **Observed Result:** Host time from router-ready to CPU dispatch 1.27 -> 0.42 ms per step, but with layer graphs the step was 2.2% slower at 64K and 2.0% slower at 128K than with the copy. The fold into the HC up/mix kernel: +1.8% at window 6.
+- **Root Cause:** The kernel's own writes over PCIe slow it down (the fold: ~5 us more per call) by more than the removed copy saves.
+- **Rule:** Kept opt-in, off by default.
+
+## 36. lm_head and Deferred-Commit CUDA Graphs (`EXTENSA_LMHEAD_GRAPH=1`, `EXTENSA_COMMIT_GRAPH=1`)
+
+- **Idea:** Capture the final HC + lm_head (6 launches) and the deferred commit (4 launches) as graphs.
+- **Observed Result:** lm_head graph step +0.22% (se 0.21), commit graph +0.29% (se 0.22).
+- **Root Cause:** Few launches, a bandwidth-bound lm_head, and a commit that already overlaps the draft: there is no launch cost left to remove.
+- **Rule:** Kept opt-in, off by default.
+
+## 37. Expert Skipping as a Default (`EXTENSA_MOE_SKIP`)
+
+- **Idea:** Drop low-weight routed experts that would run on the CPU (`light`: a token's 8th-ranked expert; `fast`: routed weight < 0.09).
+- **Observed Result:** Against the exact (deterministic) reference at 16K: light KL 0.017, top-1 97.1%, PPL +1.3%; fast KL 0.016, top-1 97.3%, PPL +0.6%. Write +1-10%, beyond noise only at 250K / max (+5-10%).
+- **Root Cause:** CPU experts run in parallel with the GPU hits, so each adds only 17-44 us to the critical path; dropping 15-25% of them saves 1-3 ms of a 40-60 ms step.
+- **Rule:** Lossy for a small gain: keep it opt-in.
+
+## 38. Router Lookahead for Expert Copies (sm_61 check of #2)
+
+- **Idea:** Predict layer L+1's experts by running its router on layer L's MoE input, and copy the predicted CPU misses into VRAM ahead of time.
+- **Observed Result:** Offline on 128K and max traces: CPU-miss recall / precision 0.54 / 0.40 (128K) and 0.56 / 0.47 (max), against 0.31 / 0.31 for last round's misses. Estimated net -8 to +2 ms per step at max. Not built.
+- **Root Cause:** As in #2: each copy reads the same RAM the CPU expert would and competes with the CPU experts for it (67 us per extra copy in flight); at precision <= 0.5 the wasted copies cost more than the hits save.
+- **Rule:** As #2.
+
+### Not tried on sm_61
+
+- **Large pages for the expert arena:** untested. Windows needs SeLockMemoryPrivilege ("Lock pages in memory") to allocate large pages, and the arena is registered with `cudaHostRegister`. Soft page faults are already 1-2 per step.
+
+---
+
 ## Logging Future Dead Ends
 
 When a candidate optimization fails its kill line under `tools/bench_ab.py`, append a numbered section above with:
