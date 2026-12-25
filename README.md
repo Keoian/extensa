@@ -132,7 +132,7 @@ those that fit in VRAM run on the GPU, the rest run on the CPU from system RAM (
 | Follow-up question about the same image | - | **0.37 s** (cached) | 72 | 2,990 (29%) / 71% | measured, 3 runs |
 | Second image added later in the chat | - | 14 s (only the new image is encoded) | 81 | 2,976 (29%) / 71% | measured, 3 runs |
 | Same 16K prompt sent again (retry) | - | **0.06 s** (cached) | 65 | 2,892 (28%) / 72% | measured, 5 runs |
-| 1K | 472 | 2.1 s | 84 (88 at T 0.7) | 2,997 (29%) / 71% | measured, 12+12 runs |
+| 1K | 472 | 2.1 s | 85 (87 at T 0.7) | 2,997 (29%) / 71% | measured, 12+12 runs |
 | 16K | 571 | 28 s | 71 (80 at T 0.7) | 2,892 (28%) / 72% | measured, 9+9 runs |
 | 64K | 557 | 1.9 min | 63 (73 at T 0.7) | 2,570 (25%) / 75% | measured, 4+4 runs |
 | 128K | 540 | 4.0 min | 66 (70 at T 0.7) | 2,129 (21%) / 79% | measured, 4+4 runs |
@@ -143,7 +143,7 @@ Medians of cold requests (no cached prefix) with 400-token answers (image answer
 needle recall was 3/3 in every long-context request. Model load takes about 23 s; VRAM peak was 7.8 GB of 8 GB.
 Absolute write speeds move about +/-10% from day to day on this machine; same-day runs against the previous
 table's build were about 5-10% faster at 16K-128K and equal at 1K.
-**Compared with the previous release's table:** writing is 24-47% faster (1K 68 -> 84, 128K 45 -> 66, 264K
+**Compared with the previous release's table:** writing is 25-47% faster (1K 68 -> 85, 128K 45 -> 66, 264K
 39 -> 55 tok/s), reading is 2-15% faster (128K 510 -> 540, 250K 445 -> 512), and every changed kernel gives bit-identical results.
 **SSD speed matters:** part of the model (per-layer embeddings) is read from the SSD for every prompt chunk, so a slow
 or busy SSD lowers read speed. The engine uses about 19-22 GB of RAM (16.9 GB of it the expert copy); keep about
@@ -262,7 +262,7 @@ All changes are measured on the GTX 1070; the full list with file names is in
   drafter runs, small copies go through a copy kernel, the attention, indexer, router and norm kernels used to check
   drafted tokens were reworked for sm_61, and the DFlash2 drafter's own kernels were rewritten (its pass went from
   4.05 to about 2.5 ms per step), and host work between drafting and checking was cut in half. Writing is
-  24-47% faster than the previous release (1K 68 -> 84 tok/s, 128K 45 -> 66, 264K 39 -> 55).
+  25-47% faster than the previous release (1K 68 -> 85 tok/s, 128K 45 -> 66, 264K 39 -> 55).
 - **Faster long-context writing:** CPU experts run asynchronously and signal the GPU when done, the fused MoE
   combine kernel now runs (an initializer bug had disabled it), the drafter's prompt index is built during prompt
   reading instead of stalling the first step (0.8 s at 264K), and from 96K context expert copies into VRAM are
