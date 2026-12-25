@@ -272,6 +272,9 @@ All changes are measured on the GTX 1070; the full list with file names is in
 - **Repeatable expert sums:** the GPU expert kernels added each token's expert outputs with floating-point atomics,
   so the order, and the last bits, changed from run to run; they now use an order-independent fixed-point sum with no
   measured speed cost. `EXTENSA_MOE_DET=0` restores the old kernels.
+- **Fewer kernel launches when checking drafted tokens:** most of each layer's work before routing is replayed as a
+  recorded CUDA graph instead of about 30 separate launches, which cost extra on the GPU under Windows. Each check step
+  is 1-4% faster from 1K to 250K, with identical output. `EXTENSA_LAYER_GRAPH=0` turns it off.
 - **Optional RAM lock:** `EXTENSA_LOCK_TAIL=1` keeps the 2.1 GB of the expert copy that is not pinned from being
   paged out. Off by default: with at least 1 GB of RAM free, Windows did not page it out in testing.
 - **Steadier CPU expert threads:** when Windows pauses one worker thread, the others take over its share instead
